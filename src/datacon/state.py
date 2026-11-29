@@ -1313,6 +1313,20 @@ def unadmitted_round_children(
     return [dict(row) for row in rows]
 
 
+def unarchived_blocked_families(dsn: str) -> list[dict[str, Any]]:
+    """v2 families that ended BLOCKED without their blocked bundle."""
+    with _connect(dsn) as connection:
+        return [
+            dict(row)
+            for row in connection.execute(
+                "SELECT job_id, generation, reason_code, last_error FROM jobs "
+                "WHERE job_contract_version = 2 AND job_kind = 'family' "
+                "AND state = 'BLOCKED' AND evidence_status IS NULL "
+                "ORDER BY submitted_at, job_id"
+            ).fetchall()
+        ]
+
+
 def unarchived_blocked_round_children(dsn: str) -> list[dict[str, Any]]:
     """List BLOCKED v2 rounds with a frozen plan whose blocked bundle was not archived (B4).
 
@@ -1729,6 +1743,7 @@ def block_job(
     message: str,
     state: str = "BLOCKED",
     event_type: str = "blocked",
+    audit_detail: Mapping[str, Any] | None = None,
 ) -> None:
     with _connect(dsn) as connection:
         _locked_job(connection, job_id, generation=generation)
@@ -1750,7 +1765,11 @@ def block_job(
             event_type,
             stage="blocked",
             reason_code=reason_code,
-            detail={"message": _truncate(message), "generation": generation},
+            detail={
+                **{str(key): value for key, value in (audit_detail or {}).items()},
+                "message": _truncate(message),
+                "generation": generation,
+            },
         )
 
 
@@ -6631,7 +6650,10 @@ def _family_terminal_state(child: Mapping[str, Any]) -> tuple[str, str]:
         fallback = "INVALID_STATE"
     else:
         family_state = "FAILED"
-        allowed = verdict.V2_FAILED_REASONS
+        # ANALYSIS_ERROR is the registered v0.1 job reason of a failed
+        # preparation; a family whose first plan could not be analysed ends
+        # with it (no bundle carries it, so the evidence sets are unchanged).
+        allowed = verdict.V2_FAILED_REASONS | {"ANALYSIS_ERROR"}
         fallback = "EVIDENCE_WRITE_FAILED"
     reason = child["reason_code"]
     if not isinstance(reason, str) or reason not in allowed:
@@ -7104,13 +7126,14 @@ def archive_family(
                 if not children:
                     raise StateError("family has no children")
                 approval = _family_approval_chain_tail(connection, family_id)
+                # A family whose first plan never got a human approval has
+                # no ledger yet (P2 #73 B1). Its terminal child is decided
+                # first; only an index-writing archive needs the ledger.
                 ledger = connection.execute(
                     "SELECT " + _BUDGET_LEDGER_COLUMNS +
                     " FROM budget_ledger WHERE family_id = %s",
                     (family_id,),
                 ).fetchone()
-                if ledger is None:
-                    raise StateError("budget ledger does not exist")
                 charges = connection.execute(
                     "SELECT seconds, fuzz_seconds FROM budget_charges "
                     "WHERE family_id = %s",
@@ -7154,6 +7177,8 @@ def archive_family(
                         family_state=disposition[1],
                         reason_code=disposition[2],
                     )
+                if ledger is None:
+                    raise StateError("budget ledger does not exist")
                 db_now = connection.execute(
                     "SELECT clock_timestamp() AS db_now"
                 ).fetchone()["db_now"]
