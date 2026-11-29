@@ -704,6 +704,8 @@ def analyze_case(
             "SOURCE_CONFLICT", "the patch does not change the analysed source path"
         )
 
+    # read_snapshot already refuses a digest other than the registered one
+    # (MATERIAL_MISSING/DIGEST_MISMATCH), so advisory_digest is the pinned one.
     advisory_bytes, advisory_digest = _read_snapshot(
         case, advisory_entry["path"], advisory_entry["digest"]
     )
@@ -713,13 +715,6 @@ def analyze_case(
         registry_commits=repository["commits"],
         resolved_commits={"vulnerable": vulnerable, "fixed": fixed},
     )
-    if advisory_digest != advisory_entry["digest"]:
-        raise AnalysisBlocked(
-            "MATERIAL_MISSING",
-            "advisory snapshot digest does not match the registry",
-            sub_reason="DIGEST_MISMATCH",
-        )
-
     added, removed = _diff_counts(patch)
     git_added, git_removed = _diff_counts(diff.patch)
     if (added, removed) != (git_added, git_removed):

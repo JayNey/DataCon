@@ -620,19 +620,29 @@ def _blocked_detail(database, job_id):
 
 
 def _advisory_open_raises(monkeypatch, root, error, *, when=lambda: True):
-    """Opening ``root``'s advisory.json raises ``error`` while ``when()`` holds."""
-    real_open = Path.open
+    """Opening ``root``'s advisory.json raises ``error`` while ``when()`` holds.
 
-    def _open(self, *args, **kwargs):
+    Injected at ``cases._open_snapshot``, where the fixed-snapshot reader opens
+    the file (P2 #73 R4-S1). The returned list records each injected fault, so
+    a test can prove the patch still reaches the reader.
+    """
+    from datacon import cases as cases_module
+
+    real_open = cases_module._open_snapshot
+    fired = []
+
+    def _open(path):
         if (
-            self.name == "advisory.json"
-            and str(self).startswith(str(root))
+            Path(path).name == "advisory.json"
+            and str(path).startswith(str(root))
             and when()
         ):
+            fired.append(path)
             raise error
-        return real_open(self, *args, **kwargs)
+        return real_open(path)
 
-    monkeypatch.setattr(Path, "open", _open)
+    monkeypatch.setattr(cases_module, "_open_snapshot", _open)
+    return fired
 
 
 def _assert_material_missing_with(database, family_id, campaign_id, worker, expected):
@@ -671,7 +681,9 @@ def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
     if fault == "missing":
         advisory.unlink()
     elif fault == "unreadable":
-        _advisory_open_raises(monkeypatch, root, PermissionError(13, "permission denied"))
+        fired = _advisory_open_raises(
+            monkeypatch, root, PermissionError(13, "permission denied")
+        )
     elif fault == "empty":
         advisory.write_bytes(b"")
     else:
@@ -682,6 +694,8 @@ def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
     worker = _worker_for(isolated_database, run_root, root)
     worker()
     worker()
+    if fault == "unreadable":
+        assert fired, "the injected PermissionError never reached the reader"
     _assert_material_missing_with(
         isolated_database, family_id, campaign_id, worker, _SNAPSHOT_FAULTS[fault]
     )
@@ -727,7 +741,7 @@ def test_freeze_transient_snapshot_error_stays_retryable(
     calls = _count_analyses(monkeypatch)
     inside = _during_freeze(monkeypatch)
     failing = [True]
-    _advisory_open_raises(
+    fired = _advisory_open_raises(
         monkeypatch,
         root,
         OSError(errno.EIO, "I/O error"),
@@ -735,6 +749,7 @@ def test_freeze_transient_snapshot_error_stays_retryable(
     )
     worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
     worker()
+    assert fired, "the injected EIO never reached the freeze-time read"
     child, family = _rows(isolated_database, family_id, campaign_id)
     assert child[0] == "PREPARING" and family[0] == "AGGREGATING", (child, family)
     db = isolated_database.connection
@@ -770,26 +785,63 @@ def test_freeze_snapshot_fault_keeps_material_missing_sub_reason(
     run_root, root = _env(tmp_path, monkeypatch, root)
     family_id, campaign_id = _submit(isolated_database, _raw_request())
     calls = _count_analyses(monkeypatch)
-    real_freeze = workflow.state_store.freeze_plan
+    fired = []
+    if fault == "missing":
+        real_freeze = workflow.state_store.freeze_plan
 
-    def _freeze(*args, **kwargs):
-        # The snapshot breaks between the completed draft and the freeze.
-        if fault == "missing":
+        def _freeze(*args, **kwargs):
+            # The snapshot disappears between the completed draft and the freeze.
             advisory.unlink(missing_ok=True)
-        else:
-            _advisory_open_raises(
-                monkeypatch, root, PermissionError(13, "permission denied")
-            )
-        return real_freeze(*args, **kwargs)
+            fired.append(1)
+            return real_freeze(*args, **kwargs)
 
-    monkeypatch.setattr(workflow.state_store, "freeze_plan", _freeze)
+        monkeypatch.setattr(workflow.state_store, "freeze_plan", _freeze)
+    else:
+        inside = _during_freeze(monkeypatch)
+        fired = _advisory_open_raises(
+            monkeypatch,
+            root,
+            PermissionError(13, "permission denied"),
+            when=lambda: bool(inside),
+        )
     worker = _worker_for(isolated_database, run_root, root)
     worker()
     worker()
+    assert fired, "the freeze-time fault was never injected"
     assert len(calls) == 1, calls
     expected = "SNAPSHOT_MISSING" if fault == "missing" else "SNAPSHOT_UNREADABLE"
     _assert_material_missing_with(
         isolated_database, family_id, campaign_id, worker, expected
+    )
+
+
+def test_freeze_persistent_snapshot_io_error_ends_at_the_deadline(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R4 N3: freeze-time EIO retries stay bounded by the prepare deadline."""
+    import errno
+
+    root = _case_root_copy(tmp_path)
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    request = _raw_request()
+    request["limits"]["prepare_seconds"] = 1
+    family_id, campaign_id = _submit(isolated_database, request)
+    calls = _count_analyses(monkeypatch)
+    inside = _during_freeze(monkeypatch)
+    fired = _advisory_open_raises(
+        monkeypatch, root, OSError(errno.EIO, "I/O error"), when=lambda: bool(inside)
+    )
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    for _ in range(3):
+        worker()
+        time.sleep(1.1)
+    assert fired, "the injected EIO never reached the freeze-time read"
+    assert len(calls) == 1, calls
+    assert isolated_database.connection.execute(
+        "SELECT count(*) FROM plans WHERE job_id = %s", (campaign_id,)
+    ).fetchone()[0] == 0
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "DEADLINE_EXCEEDED", worker
     )
 
 

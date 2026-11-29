@@ -9,9 +9,11 @@ checkout. ``tests/fixtures/cases`` mirrors that directory for the test baseline.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import math
 import os
 from pathlib import Path
+import stat
 from typing import Any
 
 from datacon import jsonutil
@@ -511,6 +513,29 @@ def _load_json(path: Path, label: str) -> dict[str, Any]:
     return document
 
 
+# Opening something that is not a regular file fails with one of these on
+# Linux (ENXIO for a socket) or macOS (EOPNOTSUPP for a socket); ELOOP is
+# O_NOFOLLOW meeting a symlink.
+_NOT_A_REGULAR_FILE_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.ELOOP,
+        errno.ENXIO,
+        errno.ENODEV,
+        errno.ENOTDIR,
+        errno.EOPNOTSUPP,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+    )
+)
+
+
+def _open_snapshot(path: Path) -> int:
+    """Open the fixed snapshot read-only without following or blocking."""
+    return os.open(
+        path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    )
+
+
 def _read_snapshot_bytes(
     material_root: Path,
     case_id: str,
@@ -526,8 +551,10 @@ def _read_snapshot_bytes(
     cap (``intel_fetch.MAX_WIRE_BYTES``) ``SIZE_LIMIT_EXCEEDED``; digest not
     the registered one ``DIGEST_MISMATCH``. Only another, genuinely
     transient ``OSError`` (``EIO``, ``EAGAIN``) is a ``TransientCaseError``
-    without a sub-reason. The read is bounded, so a snapshot that grows
-    after ``stat`` is never read whole.
+    without a sub-reason. The snapshot is opened once (``O_NONBLOCK``,
+    ``O_NOFOLLOW``), must be a regular file by ``fstat`` (else
+    ``SNAPSHOT_UNREADABLE``), and is read through that descriptor with a
+    bound, so a snapshot that grows after ``fstat`` is never read whole.
     """
     from datacon.tools import intel_fetch
 
@@ -544,17 +571,37 @@ def _read_snapshot_bytes(
         path = jsonutil.resolve_inside(material_root, relative)
     except ValueError as error:
         raise CaseConfigurationError("MATERIAL_MISSING", str(error)) from error
+    data: bytes | None = None
     try:
-        size = path.stat().st_size
-        data: bytes | None = None
-        if size <= cap:
-            with path.open("rb") as handle:
-                data = handle.read(cap + 1)
+        descriptor = _open_snapshot(path)
+        try:
+            # P2 #73 R4-S1: the type is checked on the opened descriptor (no
+            # stat/open race), and O_NONBLOCK means a FIFO cannot block the
+            # reader, which may hold freeze_plan's family and child row locks.
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise _missing("is not a regular file", "SNAPSHOT_UNREADABLE")
+            if info.st_size <= cap:
+                chunks: list[bytes] = []
+                remaining = cap + 1
+                while remaining > 0:
+                    chunk = os.read(descriptor, remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
+        finally:
+            os.close(descriptor)
     except FileNotFoundError as error:
         raise _missing("is missing", "SNAPSHOT_MISSING") from error
     except (PermissionError, IsADirectoryError) as error:
         raise _missing("is not readable", "SNAPSHOT_UNREADABLE") from error
     except OSError as error:
+        if error.errno in _NOT_A_REGULAR_FILE_ERRNOS:
+            # A symlink (O_NOFOLLOW), socket, device or non-directory parent:
+            # deterministic, so never a retryable I/O error.
+            raise _missing("is not a regular file", "SNAPSHOT_UNREADABLE") from error
         raise TransientCaseError(
             "MATERIAL_IO_ERROR",
             f"case {case_id} advisory snapshot cannot be read: {error}",

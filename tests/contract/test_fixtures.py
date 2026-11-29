@@ -329,24 +329,56 @@ def test_case_checks_are_per_case_with_snapshot_sub_reasons(tmp_path, monkeypatc
     import errno
 
     registry = load_registry(str(CASES))
-    _advisory_open_raises(monkeypatch, OSError(errno.EIO, "temporarily unreadable"))
+    fired = _advisory_open_raises(
+        monkeypatch, OSError(errno.EIO, "temporarily unreadable")
+    )
     with pytest.raises(TransientCaseError) as caught:
         registry.case("fixture-c-parser")
+    assert fired, "the injected EIO never reached the reader"
     assert caught.value.reason_code == "MATERIAL_IO_ERROR"
     assert caught.value.sub_reason is None
 
 
 def _advisory_open_raises(monkeypatch, error):
-    """Make opening any ``advisory.json`` raise ``error`` (other files untouched)."""
-    real_open = Path.open
+    """Make opening any ``advisory.json`` snapshot raise ``error``.
 
-    def _open(self, *args, **kwargs):
-        if self.name == "advisory.json":
+    The fault is injected at ``cases._open_snapshot``, the one place the
+    fixed-snapshot reader opens its file (P2 #73 R4-S1), so other files are
+    untouched. The returned list counts the injected faults: a caller asserts
+    it is non-empty, so a patch that no longer reaches the reader fails
+    instead of passing vacuously.
+    """
+    from datacon import cases as cases_module
+
+    real_open = cases_module._open_snapshot
+    fired = []
+
+    def _open(path):
+        if Path(path).name == "advisory.json":
+            fired.append(path)
             raise error
-        return real_open(self, *args, **kwargs)
+        return real_open(path)
 
-    monkeypatch.setattr(Path, "open", _open)
-    return real_open
+    monkeypatch.setattr(cases_module, "_open_snapshot", _open)
+    return fired
+
+
+def _in_thread(call, timeout=3.0):
+    """Run ``call`` in a daemon thread; return (finished, result, error)."""
+    import threading
+
+    outcome = {}
+
+    def _run():
+        try:
+            outcome["result"] = call()
+        except BaseException as error:  # noqa: BLE001 - reported to the test
+            outcome["error"] = error
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return not thread.is_alive(), outcome.get("result"), outcome.get("error")
 
 
 def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatch):
@@ -363,23 +395,75 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
     from datacon.cases import TransientCaseError
     from datacon.tools import intel_fetch
 
+    import os
+    import socket
+    import tempfile
+
+    from datacon import cases as cases_module
+
+    # R4-S1: a snapshot path that is not a regular file is SNAPSHOT_UNREADABLE
+    # at once: a FIFO must not block the reader (it may hold freeze_plan's row
+    # locks), and a socket's ENXIO is not a transient I/O error.
+    def _special_root(make):
+        # A short root: AF_UNIX socket paths are limited (~104 bytes on macOS).
+        root = Path(tempfile.mkdtemp(dir="/tmp", prefix="dcs"))
+        shutil.rmtree(root)
+        shutil.copytree(CASES, root)
+        (root / "advisory.json").chmod(0o644)
+        (root / "advisory.json").unlink()
+        return root, make(root / "advisory.json")
+
+    def _fifo(path):
+        os.mkfifo(path)
+
+    def _socket(path):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(path))
+        return server
+
+    for name, make in (("fifo", _fifo), ("socket", _socket)):
+        root, handle = _special_root(make)
+        finished = False
+        try:
+            finished, _, error = _in_thread(
+                lambda: load_registry(str(root)).case("fixture-c-parser")
+            )
+            assert finished, f"{name}: reading the snapshot blocked"
+            assert isinstance(error, CaseConfigurationError), (name, error)
+            assert not isinstance(error, TransientCaseError), (name, error)
+            assert (error.reason_code, error.sub_reason) == (
+                "MATERIAL_MISSING",
+                "SNAPSHOT_UNREADABLE",
+            ), name
+        finally:
+            if handle is not None:
+                handle.close()
+            if name == "fifo" and not finished:
+                # Unblock the stuck reader so the daemon thread can exit.
+                writer = os.open(root / "advisory.json", os.O_WRONLY | os.O_NONBLOCK)
+                os.close(writer)
+            shutil.rmtree(root, ignore_errors=True)
+
     registry = load_registry(str(CASES))
 
-    real_open = _advisory_open_raises(monkeypatch, PermissionError(13, "denied"))
+    real_open = cases_module._open_snapshot
+    fired = _advisory_open_raises(monkeypatch, PermissionError(13, "denied"))
     with pytest.raises(CaseConfigurationError) as caught:
         registry.case("fixture-c-parser")
+    assert fired, "the injected PermissionError never reached the reader"
     assert not isinstance(caught.value, TransientCaseError)
     assert (caught.value.reason_code, caught.value.sub_reason) == (
         "MATERIAL_MISSING",
         "SNAPSHOT_UNREADABLE",
     )
 
-    _advisory_open_raises(monkeypatch, OSError(errno.EIO, "I/O error"))
+    fired = _advisory_open_raises(monkeypatch, OSError(errno.EIO, "I/O error"))
     with pytest.raises(TransientCaseError) as caught:
         registry.case("fixture-c-parser")
+    assert fired, "the injected EIO never reached the reader"
     assert caught.value.reason_code == "MATERIAL_IO_ERROR"
     assert caught.value.sub_reason is None
-    monkeypatch.setattr(Path, "open", real_open)
+    monkeypatch.setattr(cases_module, "_open_snapshot", real_open)
 
     def _case_root(name, write):
         root = tmp_path / name
