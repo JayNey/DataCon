@@ -41,10 +41,15 @@ MAX_MANIFEST_NESTING = 128
 class CaseConfigurationError(ValueError):
     """The local case registry or one of its materials is unusable."""
 
-    def __init__(self, reason_code: str, message: str):
+    def __init__(
+        self, reason_code: str, message: str, *, sub_reason: str | None = None
+    ):
         super().__init__(message)
         self.reason_code = reason_code
         self.message = message
+        # §10 fine-grained cause for the audit detail; never a new top-level
+        # reason code.
+        self.sub_reason = sub_reason
 
 
 class TransientCaseError(CaseConfigurationError):
@@ -325,6 +330,25 @@ class CaseRegistry:
                 f"manifest case {benchmark_id} is registered for a different case",
             )
         _validate_manifest_for_case(self.manifest, manifest_case, benchmark_id)
+        # T12 (改9 增补, P2 #73 S3): per-case checks run when the case is used,
+        # so one broken case never stops the registry (or v1) from loading.
+        if "build_spec" in entry:
+            from datacon import build_provenance
+
+            decision = build_provenance.validate_build_spec_for_freeze(
+                entry["build_spec"]
+            )
+            if not decision.ok:
+                raise CaseConfigurationError(
+                    "MATERIAL_MISSING",
+                    f"case {case_id} build_spec is invalid: {decision.error_detail}",
+                )
+        _require_snapshot_source(
+            self.material_root,
+            case_id,
+            entry["advisory"]["path"],
+            entry["advisory"]["source_url"],
+        )
         return CaseDefinition(
             case_id=case_id,
             cve_id=entry["cve_id"],
@@ -488,23 +512,51 @@ def _require_snapshot_source(
         return
     try:
         path = jsonutil.resolve_inside(material_root, relative)
-        if path.stat().st_size > MAX_MATERIAL_BYTES:
-            raise ValueError(
-                f"material {relative} exceeds the {MAX_MATERIAL_BYTES} byte cap"
-            )
-        document = jsonutil.loads_strict(path.read_bytes())
-    except (OSError, ValueError) as error:
+    except ValueError as error:
+        raise CaseConfigurationError("MATERIAL_MISSING", str(error)) from error
+    try:
+        size = path.stat().st_size
+        data = None if size > MAX_MATERIAL_BYTES else path.read_bytes()
+    except FileNotFoundError as error:
         raise CaseConfigurationError(
             "MATERIAL_MISSING",
-            f"case {case_id} advisory snapshot is not readable: {error}",
+            f"case {case_id} advisory snapshot is missing",
+            sub_reason="SNAPSHOT_MISSING",
         ) from error
+    except OSError as error:
+        raise TransientCaseError(
+            "MATERIAL_IO_ERROR",
+            f"case {case_id} advisory snapshot cannot be read: {error}",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        ) from error
+    if data is None:
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"material {relative} exceeds the {MAX_MATERIAL_BYTES} byte cap",
+        )
+    try:
+        document = jsonutil.loads_strict(data)
+    except ValueError as error:
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot is not valid JSON: {error}",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        ) from error
+    from datacon.tools.intel_fetch import strip_url_credentials
+
+    def _normalized(url: Any) -> Any:
+        try:
+            return strip_url_credentials(url) if isinstance(url, str) else url
+        except ValueError:
+            return url
+
     sources = document.get("sources") if isinstance(document, dict) else None
     urls = {
-        item.get("url")
+        _normalized(item.get("url"))
         for item in (sources if isinstance(sources, list) else [])
         if isinstance(item, dict)
     }
-    if source_url not in urls:
+    if _normalized(source_url) not in urls:
         raise CaseConfigurationError(
             "SOURCE_CONFLICT",
             f"case {case_id} advisory source_url is not one of the advisory "
@@ -621,29 +673,11 @@ def load_registry(
             jsonutil.require_digest(
                 advisory["digest"], f"{case_id}.advisory.digest"
             )
-            # T12 (改9 增补): the case's reviewed BuildSpec, the only source a
-            # v2 plan takes its build_spec from. Freeze rules apply verbatim.
-            if "build_spec" in entry:
-                from datacon import build_provenance
-
-                decision = build_provenance.validate_build_spec_for_freeze(
-                    entry["build_spec"]
-                )
-                if not decision.ok:
-                    raise ValueError(
-                        f"{case_id}.build_spec is invalid: {decision.error_detail}"
-                    )
         except ValueError as error:
             raise CaseConfigurationError(
                 "MATERIAL_MISSING", f"case {case_id} is invalid: {error}"
             ) from error
 
-        _require_snapshot_source(
-            material_root,
-            case_id,
-            entry["advisory"]["path"],
-            entry["advisory"]["source_url"],
-        )
         if entry["benchmark_id"] not in manifest_cases:
             raise CaseConfigurationError(
                 "MATERIAL_MISSING",

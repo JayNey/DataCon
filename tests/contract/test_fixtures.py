@@ -276,7 +276,64 @@ def test_registry_advisory_source_url_is_one_of_the_snapshot_sources(tmp_path):
         "https://elsewhere.invalid/not-in-the-snapshot"
     )
     registry_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    # Per-case (P2 #73 S3 option a): the registry still loads and the other
+    # case still works; only using the broken case is refused.
+    registry = load_registry(str(root))
+    registry.case("fixture-c-parser-clean")
     with pytest.raises(CaseConfigurationError) as caught:
-        load_registry(str(root))
+        registry.case("fixture-c-parser")
     assert caught.value.reason_code == "SOURCE_CONFLICT"
     assert "source_url" in caught.value.message
+
+
+def test_case_checks_are_per_case_with_snapshot_sub_reasons(tmp_path, monkeypatch):
+    """P2 #73 S3: build_spec and snapshot checks fail one case, not the registry."""
+    from datacon.cases import TransientCaseError
+
+    def _root(name, mutate):
+        root = tmp_path / name
+        shutil.copytree(CASES, root)
+        path = root / "registry.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        mutate(document, root)
+        path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        return root
+
+    # A shell build_spec missing any reviewed face field is refused for that case.
+    for field in ("shell_face_review", "shell_face_digest", "shell_recipe_digest"):
+        root = _root(
+            f"spec-{field}",
+            lambda doc, _root, field=field: doc["cases"]["fixture-c-parser"][
+                "build_spec"
+            ].update({field: None}),
+        )
+        registry = load_registry(str(root))
+        registry.case("fixture-c-parser-clean")
+        with pytest.raises(CaseConfigurationError) as caught:
+            registry.case("fixture-c-parser")
+        assert caught.value.reason_code == "MATERIAL_MISSING", field
+
+    # A missing snapshot: MATERIAL_MISSING with sub_reason SNAPSHOT_MISSING.
+    def _point_elsewhere(doc, _root):
+        doc["cases"]["fixture-c-parser"]["advisory"]["path"] = "missing-advisory.json"
+
+    registry = load_registry(str(_root("missing", _point_elsewhere)))
+    with pytest.raises(CaseConfigurationError) as caught:
+        registry.case("fixture-c-parser")
+    assert caught.value.reason_code == "MATERIAL_MISSING"
+    assert caught.value.sub_reason == "SNAPSHOT_MISSING"
+    registry.case("fixture-c-parser-clean")
+
+    # A transient read error (not ENOENT) is a TransientCaseError.
+    registry = load_registry(str(CASES))
+    real_read = Path.read_bytes
+
+    def _flaky(self):
+        if self.name == "advisory.json":
+            raise PermissionError(13, "temporarily unreadable")
+        return real_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _flaky)
+    with pytest.raises(TransientCaseError) as caught:
+        registry.case("fixture-c-parser")
+    assert caught.value.sub_reason == "SNAPSHOT_UNREADABLE"
