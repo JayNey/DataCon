@@ -341,7 +341,7 @@ shell legacy 的核对面必须显式审核并归档：
 
 核对面原文（CMake 的 `compile_commands.json`、Make shim 日志、shell 审核日志）以 `build_provenance` 角色随证据归档，两版各一份；`build_metadata` 只存结构化摘要。
 
-**BuildSpec 来源（改9 增补）**。v2 plan 的 `build_spec` 只取自案例注册表 `cases.<case_id>.build_spec`（可选字段，加载注册表时按冻结规则校验；shell 需同时登记 `shell_recipe_digest`、预审基线 `shell_face_digest` 与 `shell_face_review`）。注册表条目进入 `case_config`，因此 BuildSpec 同时被 `case_config_digest` 与 `build_recipe_digest` 绑定；未登记 BuildSpec 的案例不能生成 v2 首份计划（`POLICY_DENIED`）。guided campaign 计划的 `outputs` 为 parser 与 fuzzer 两个产物。
+**BuildSpec 来源（改9 增补）**。v2 plan 的 `build_spec` 只取自案例注册表 `cases.<case_id>.build_spec`（可选字段，按 case 在使用时按冻结规则校验，一个案例登记错误不影响其他案例与 v1；`freeze_plan` 对 guided campaign 首份计划断言 `build_spec` 与当前注册表逐字相等、`build_recipe_digest = digest_json(build_spec)`，验包对 campaign 与复用型 validation 断言 `metadata/case.json` 的 `registry_entry.build_spec` 与 `plan.build_spec` 相等；shell 需同时登记 `shell_recipe_digest`、预审基线 `shell_face_digest` 与 `shell_face_review`）。注册表条目进入 `case_config`，因此 BuildSpec 同时被 `case_config_digest` 与 `build_recipe_digest` 绑定；未登记 BuildSpec 的案例不能生成 v2 首份计划（`POLICY_DENIED`）。guided campaign 计划的 `outputs` 为 parser 与 fuzzer 两个产物。
 
 ### 多编译单元解析与 compile_flags 归一化
 
@@ -888,7 +888,7 @@ v2 `execution` 恰好包含 `review` 或 `admission` 之一，不得两者都缺
 
 验包绑定（`execution`/`campaign` 调用，`blocked` 不携带这两份文档）：两份文档的五个共享字段一致；`report.intel` 是封闭三字段摘要且与快照文档一致；`plan.intel` 按 `contracts` 的封闭规则校验（四字段、`sources` 非空且全 https、无未知键）后绑定 `content_digest` 与 `collected_at`，且 `sources`（本次分析采信的来源）必须包含快照的 `source_url`（两侧去凭据后比较；plan 生成侧负责把线上抓取的来源加进 `sources`，而不是放宽验包）。最后仅凭归档的许可授予离线重推许可判定：不覆盖系统用途 → `POLICY_DENIED`/`LICENSE_REJECTED`。验包可出现的细因记号：`SNAPSHOT_DOCUMENT_INVALID`、`LICENSE_DOCUMENT_INVALID`、`INTEL_REGISTRATION_INVALID`、`INTEL_BINDING_MISMATCH`、`SOURCE_URL_MISMATCH`、`LICENSE_MISMATCH`（后两者为构造时记录与注册矛盾的细因）；`SOURCE_CASE_MISMATCH` 沿用 §10 既有记号。
 
-**注册来源与快照来源一致（改9 增补）**。离线 plan 的 `intel.sources` 取自固定快照自身的 `sources`，因此案例注册表 `advisory.source_url` 必须是该快照 `sources[].url` 之一；加载注册表时校验，不符以 `SOURCE_CONFLICT` 拒绝加载（`source_url` 为 null 时留给 T15 门禁处理）。
+**注册来源与快照来源一致（改9 增补）**。离线 plan 的 `intel.sources` 取自固定快照自身的 `sources`，因此案例注册表 `advisory.source_url` 必须是该快照 `sources[].url` 之一（两侧先去除 URL 凭据再比较）；按 case 在使用时校验，不符以 `SOURCE_CONFLICT` 拒绝该案例；快照缺失归 `MATERIAL_MISSING`（审计 `detail.sub_reason=SNAPSHOT_MISSING`），非缺失的读取错误为可重试的 `MATERIAL_IO_ERROR`（`SNAPSHOT_UNREADABLE`）；`source_url` 为 null 时留给 T15 门禁处理。
 
 ### report
 
@@ -1057,7 +1057,7 @@ v2 `execution` 恰好包含 `review` 或 `admission` 之一，不得两者都缺
 
 | 命令 | v0.2 行为 |
 | --- | --- |
-| `datacon submit --request request.json` | 接受 Request v2；`exploration` 缺省为 fixed；**返回 family job_id**，而不是首份 child 的 job_id。guided 请求在同一事务中同时建 `QUEUED` 的 campaign child（改9 增补）；worker 的 v2 prepare 入口对它做离线分析，按案例注册表与请求生成首份 campaign plan 与信封（信封规则见第 2 节），经 `freeze_plan` 进入 `AWAITING_REVIEW` 并写入待审信封，之后由 `datacon review` 人批 |
+| `datacon submit --request request.json` | 接受 Request v2；`exploration` 缺省为 fixed；**返回 family job_id**，而不是首份 child 的 job_id。guided 请求在同一事务中同时建 `QUEUED` 的 campaign child（改9 增补）；worker 的 v2 prepare 入口对它做离线分析，按案例注册表与请求生成首份 campaign plan 与信封（信封规则见第 2 节），经 `freeze_plan` 进入 `AWAITING_REVIEW` 并写入待审信封，之后由 `datacon review` 人批。prepare 与 v1 prepare 节点同语义：每次分析前检查 prepare 时限（过期 `BLOCKED/DEADLINE_EXCEEDED`），分析 attempt 跨 generation 至多 2 次（耗尽或未知异常 `FAILED/ANALYSIS_ERROR`），已冻结的 plan 或已持久化的草稿在重入时复用；campaign 在首份计划人批前进入 `BLOCKED`/`FAILED` 时，family 经收敛以同一终态与原因码结束并归档 blocked 包 |
 | `datacon status JOB_ID` | family job 返回 `family`、`campaign`、`rounds` 与 `budget`，运行中 `state` 为 `AGGREGATING`、归档后为 `COMPLETED`；child job 返回单轮视图 |
 | `datacon export JOB_ID --out DIR` | 导出单个轮次或 campaign 的 v2 包；v1 包仍按 v1 导出 |
 | `datacon export --family FAMILY_ID --out DIR` | 聚合导出 family；每个轮次目录仍是独立 bundle，campaign 单独目录归档；根 `family.json` 是 family index（D43），与 family 归档件字节一致 |
