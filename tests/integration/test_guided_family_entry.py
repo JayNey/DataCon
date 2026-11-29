@@ -166,3 +166,390 @@ def test_guided_submit_runs_end_to_end_through_human_review(
     assert validation.manifest["reuse_origin"]["source_job_id"] == str(campaign_id)
     # One sandbox per executed child; the validation round never rebuilt.
     assert len(sandboxes) == 2 and sandboxes[1].build_calls == []
+
+
+# ---------------------------------------------------------------------------
+# P2 review of #73 (改9 增补): B1, B2, S1, S2, S4.
+# ---------------------------------------------------------------------------
+
+import shutil  # noqa: E402
+import time  # noqa: E402
+from uuid import UUID  # noqa: E402
+
+from datacon.agents.analysis import RetryableAnalysisError  # noqa: E402
+
+
+def _raw_request(**exploration_overrides) -> dict:
+    """A guided request without parse_request, so out-of-ceiling values pass."""
+    manifest = json.loads((FIXTURE_CASES / "manifest.json").read_text())
+    exploration = {
+        "mode": "guided",
+        "allowed_mutation_families": ["byte_flip", "length_boundary"],
+        "max_rounds": 8,
+        "max_total_seconds": 900,
+        "max_fuzz_seconds": 60,
+        **exploration_overrides,
+    }
+    return {
+        "schema_version": 2,
+        "cve_id": manifest["cve_id"],
+        "target": {"kind": "source", "case_id": "fixture-c-parser", "goal": "fuzz"},
+        "limits": dict(manifest["limits"]),
+        "exploration": exploration,
+    }
+
+
+def _case_root_copy(tmp_path, mutate=None) -> Path:
+    root = tmp_path / "cases"
+    shutil.copytree(FIXTURE_CASES, root)
+    if mutate is not None:
+        path = root / "registry.json"
+        document = json.loads(path.read_text())
+        mutate(document)
+        path.write_text(json.dumps(document, indent=2) + "\n")
+    return root
+
+
+def _rows(database, family_id, campaign_id):
+    def one(job_id):
+        row = database.connection.execute(
+            "SELECT state, reason_code, evidence_status, workflow_synced FROM jobs "
+            "WHERE job_id = %s",
+            (job_id,),
+        ).fetchone()
+        return tuple(row)
+
+    return one(campaign_id), one(family_id)
+
+
+def _submit(database, request):
+    family_id = UUID(store.submit(database.dsn, request)["job_id"])
+    campaign_id = database.connection.execute(
+        "SELECT job_id FROM jobs WHERE parent_job_id = %s AND job_kind = 'campaign'",
+        (family_id,),
+    ).fetchone()[0]
+    return family_id, campaign_id
+
+
+def _worker_for(database, run_root, case_root, **kwargs):
+    def _run():
+        return workflow.run_worker(
+            database.dsn,
+            once=True,
+            case_root=str(case_root),
+            run_root=str(run_root),
+            **kwargs,
+        )
+
+    return _run
+
+
+def _assert_blocked_together(database, family_id, campaign_id, reason, worker):
+    child, family = _rows(database, family_id, campaign_id)
+    assert child[:3] == ("BLOCKED", reason, "archived"), child
+    assert family[:3] == ("BLOCKED", reason, "archived"), family
+    worker()
+    assert _rows(database, family_id, campaign_id) == (child, family)
+
+
+def _env(tmp_path, monkeypatch, case_root=None):
+    run_root, _ = _configure_isolated_roots(tmp_path, monkeypatch)
+    root = case_root or FIXTURE_CASES
+    monkeypatch.setenv("DATACON_CASE_ROOT", str(root))
+    return run_root, root
+
+
+def test_prepare_block_without_build_spec_converges_the_family(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 B1: a campaign blocked before its first approval ends the family too."""
+    root = _case_root_copy(
+        tmp_path, lambda doc: doc["cases"]["fixture-c-parser"].pop("build_spec")
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "POLICY_DENIED", worker)
+
+
+def test_prepare_block_on_an_unregistered_mutation_family_converges(
+    isolated_database, tmp_path, monkeypatch
+):
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(
+        isolated_database,
+        _raw_request(allowed_mutation_families=["byte_flip", "havoc"]),
+    )
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "POLICY_DENIED", worker)
+
+
+@pytest.mark.parametrize(
+    "field,value", [("max_rounds", 99), ("max_total_seconds", 5000), ("max_fuzz_seconds", 899)]
+)
+def test_prepare_block_on_budgets_over_the_registered_ceiling(
+    isolated_database, tmp_path, monkeypatch, field, value
+):
+    """S4: request rounds/budgets above the registry ceiling are POLICY_DENIED."""
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request(**{field: value}))
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "POLICY_DENIED", worker)
+
+
+def test_prepare_block_on_a_foreign_source_url_is_source_conflict(
+    isolated_database, tmp_path, monkeypatch
+):
+    def _foreign(doc):
+        doc["cases"]["fixture-c-parser"]["advisory"]["source_url"] = (
+            "https://elsewhere.invalid/not-in-the-snapshot"
+        )
+
+    root = _case_root_copy(tmp_path, _foreign)
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "SOURCE_CONFLICT", worker)
+
+
+def test_prepare_deadline_inside_freeze_converges_the_family(
+    isolated_database, tmp_path, monkeypatch
+):
+    """B1: the freeze_plan timeout branch blocks the child and then the family."""
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    real_analyze = workflow.analyze_case
+
+    def _slow(request, **kwargs):
+        analyzed = real_analyze(request, **kwargs)
+        isolated_database.connection.execute(
+            "UPDATE jobs SET prepare_deadline_at = clock_timestamp() - interval '1 second' "
+            "WHERE job_id = %s",
+            (campaign_id,),
+        )
+        return analyzed
+
+    monkeypatch.setattr(workflow, "analyze_case", _slow)
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "DEADLINE_EXCEEDED", worker)
+
+
+def test_family_converges_after_a_crash_between_child_block_and_family(
+    isolated_database, tmp_path, monkeypatch
+):
+    """B1: child BLOCKED while the family is still AGGREGATING heals on the next sweep."""
+    root = _case_root_copy(
+        tmp_path, lambda doc: doc["cases"]["fixture-c-parser"].pop("build_spec")
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    real_converge = workflow.state_store.converge_families_detailed
+    monkeypatch.setattr(
+        workflow.state_store,
+        "converge_families_detailed",
+        lambda *a, **k: state.FamilyConvergenceResult(converged=[], terminated=[]),
+    )
+    monkeypatch.setattr(workflow, "_converge_after_prepare_block", lambda *a, **k: None, raising=False)
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert child[0] == "BLOCKED" and family[0] == "AGGREGATING", (child, family)
+    monkeypatch.setattr(workflow.state_store, "converge_families_detailed", real_converge)
+    worker()
+    worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "POLICY_DENIED", worker)
+
+
+def test_prepare_retries_are_bounded_by_attempts_and_deadline(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 B2: transient analysis errors retry at most twice, within the deadline."""
+    run_root, root = _env(tmp_path, monkeypatch)
+    request = _raw_request()
+    request["limits"]["prepare_seconds"] = 1
+    family_id, campaign_id = _submit(isolated_database, request)
+    calls = []
+
+    def _flaky(*_args, **_kwargs):
+        calls.append(1)
+        raise RetryableAnalysisError("the source tool is temporarily unavailable")
+
+    monkeypatch.setattr(workflow, "analyze_case", _flaky)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    for _ in range(5):
+        worker()
+        time.sleep(1.1)
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert (child[0], child[1]) in (("BLOCKED", "DEADLINE_EXCEEDED"), ("FAILED", "ANALYSIS_ERROR")), child
+    assert (family[0], family[1]) == (child[0], child[1]), family
+    assert len(calls) <= 2, calls
+
+
+def test_prepare_unexpected_error_fails_closed_without_escaping_the_worker(
+    isolated_database, tmp_path, monkeypatch
+):
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("analysis bug")
+
+    monkeypatch.setattr(workflow, "analyze_case", _boom)
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()  # must not raise
+    worker()
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert (child[0], child[1]) == ("FAILED", "ANALYSIS_ERROR"), child
+    assert (family[0], family[1]) == ("FAILED", "ANALYSIS_ERROR"), family
+    worker()
+    assert _rows(isolated_database, family_id, campaign_id) == (child, family)
+
+
+def test_crash_between_freeze_and_finalize_reenters_without_reanalysis(
+    isolated_database, tmp_path, monkeypatch
+):
+    """B2: a frozen plan is reused; one plan row, one pending envelope."""
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    real_analyze = workflow.analyze_case
+    calls = []
+
+    def _counting(*args, **kwargs):
+        calls.append(1)
+        return real_analyze(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "analyze_case", _counting)
+    real_finalize = workflow.state_store.finalize_workflow
+    monkeypatch.setattr(workflow.state_store, "finalize_workflow", lambda *a, **k: False)
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    monkeypatch.setattr(workflow.state_store, "finalize_workflow", real_finalize)
+    isolated_database.connection.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE job_id = %s",
+        (campaign_id,),
+    )
+    for _ in range(3):
+        worker()
+    assert len(calls) == 1
+    assert isolated_database.connection.execute(
+        "SELECT count(*) FROM plans WHERE job_id = %s", (campaign_id,)
+    ).fetchone()[0] == 1
+    assert isolated_database.connection.execute(
+        "SELECT count(*) FROM family_envelopes WHERE family_id = %s AND status = 'pending'",
+        (family_id,),
+    ).fetchone()[0] == 1
+    campaign = state.load_job(isolated_database.dsn, campaign_id)
+    assert campaign["state"] == "AWAITING_REVIEW" and campaign["workflow_synced"] is True
+    outcome = state.record_review(
+        isolated_database.dsn,
+        family_id,
+        plan_digest=state.get_plan(isolated_database.dsn, campaign_id)["plan_digest"],
+        decision="approve",
+        reviewer_id="reviewer-01",
+    )
+    assert outcome.status == "applied"
+
+
+def test_envelope_ceiling_check_uses_the_same_registry_as_the_builder(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 S1: case_root is the registry both building and checking the envelope."""
+    narrow = _case_root_copy(
+        tmp_path,
+        lambda doc: doc["exploration_ceilings"]["fixture-c-parser"].update(
+            {"allowed_mutation_families": ["byte_flip"]}
+        ),
+    )
+    run_root, _ = _configure_isolated_roots(tmp_path, monkeypatch)
+    # DATACON_CASE_ROOT points at the wider default registry.
+    monkeypatch.setenv("DATACON_CASE_ROOT", str(FIXTURE_CASES))
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    worker = _worker_for(isolated_database, run_root, narrow)
+    worker()
+    worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "POLICY_DENIED", worker)
+
+
+def test_freeze_refuses_a_campaign_build_spec_that_is_not_the_registered_one(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 S2: the campaign plan's build_spec must be the registry's, verbatim."""
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    real_plan = workflow.campaign_plan_for
+
+    def _tampered(analysis_plan, *, build_spec, **kwargs):
+        forged = json.loads(json.dumps(dict(build_spec)))
+        forged["env"] = {"CC": "clang", "CFLAGS": "-O3"}
+        return real_plan(analysis_plan, build_spec=forged, **kwargs)
+
+    monkeypatch.setattr(workflow, "campaign_plan_for", _tampered)
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    assert isolated_database.connection.execute(
+        "SELECT count(*) FROM plans WHERE job_id = %s", (campaign_id,)
+    ).fetchone()[0] == 0
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "POLICY_DENIED", worker)
+
+
+def test_guided_review_expiry_blocks_campaign_and_family(
+    isolated_database, tmp_path, monkeypatch
+):
+    """S4: AWAITING_REVIEW that times out ends both as REVIEW_EXPIRED, archived."""
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    claims_before = isolated_database.connection.execute(
+        "SELECT count(*) FROM audit_events WHERE job_id = %s AND event_type = 'claim'",
+        (campaign_id,),
+    ).fetchone()[0]
+    for _ in range(3):
+        worker()
+    # Waiting for the human: no claim at all while the window is open.
+    assert isolated_database.connection.execute(
+        "SELECT count(*) FROM audit_events WHERE job_id = %s AND event_type = 'claim'",
+        (campaign_id,),
+    ).fetchone()[0] == claims_before
+    assert state.load_job(isolated_database.dsn, campaign_id)["state"] == "AWAITING_REVIEW"
+    isolated_database.connection.execute(
+        "UPDATE jobs SET review_deadline_at = clock_timestamp() - interval '1 second' "
+        "WHERE job_id = %s",
+        (campaign_id,),
+    )
+    for _ in range(4):
+        worker()
+    _assert_blocked_together(isolated_database, family_id, campaign_id, "REVIEW_EXPIRED", worker)
+
+
+def test_fixed_and_v1_submits_create_no_campaign(isolated_database):
+    """S4 regression: only a guided v2 submit queues a campaign child."""
+    fixed = _raw_request()
+    fixed["exploration"] = {"mode": "fixed"}
+    family_id = store.submit(isolated_database.dsn, fixed)["job_id"]
+    assert isolated_database.connection.execute(
+        "SELECT count(*) FROM jobs WHERE parent_job_id = %s", (family_id,)
+    ).fetchone()[0] == 0
+    v1 = {key: value for key, value in _raw_request().items() if key != "exploration"}
+    v1["schema_version"] = 1
+    v1_job = store.submit(isolated_database.dsn, v1)
+    row = isolated_database.connection.execute(
+        "SELECT state, job_contract_version, job_kind FROM jobs WHERE job_id = %s",
+        (v1_job["job_id"],),
+    ).fetchone()
+    assert tuple(row) == ("QUEUED", 1, None)
+    assert isolated_database.connection.execute(
+        "SELECT count(*) FROM jobs WHERE parent_job_id = %s", (v1_job["job_id"],)
+    ).fetchone()[0] == 0
