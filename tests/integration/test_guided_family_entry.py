@@ -655,6 +655,8 @@ def _assert_material_missing_with(database, family_id, campaign_id, worker, expe
 _SNAPSHOT_FAULTS = {
     "missing": "SNAPSHOT_MISSING",
     "unreadable": "SNAPSHOT_UNREADABLE",
+    "empty": "EMPTY_CONTENT",
+    "digest_mismatch": "DIGEST_MISMATCH",
 }
 
 
@@ -662,7 +664,7 @@ _SNAPSHOT_FAULTS = {
 def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
     isolated_database, tmp_path, monkeypatch, fault
 ):
-    """P2 #73 R2-S1/S2: snapshot faults → MATERIAL_MISSING + sub_reason in the audit."""
+    """P2 #73 R2-S1/S2, R3-S2: snapshot faults → MATERIAL_MISSING + §10 sub_reason."""
     root = _case_root_copy(tmp_path)
     advisory = root / "advisory.json"
     advisory.chmod(0o644)

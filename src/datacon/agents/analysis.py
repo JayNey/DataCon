@@ -139,6 +139,23 @@ def _read_pinned(
         ) from error
 
 
+def _read_snapshot(
+    case: CaseDefinition, relative: str, expected: str
+) -> tuple[bytes, str]:
+    """Read the advisory snapshot with the §10 fixed-snapshot classes (R3-S2)."""
+    try:
+        data = case.read_snapshot(relative, expected)
+    except TransientCaseError as error:
+        raise RetryableAnalysisError(error.message) from error
+    except CaseConfigurationError as error:
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
+    return data, jsonutil.digest_bytes(data)
+
+
 def _advisory(
     case: CaseDefinition,
     advisory_bytes: bytes,
@@ -146,15 +163,22 @@ def _advisory(
     registry_commits: dict[str, str],
     resolved_commits: dict[str, str],
 ) -> dict[str, Any]:
+    # The analysis parses at most MAX_ADVISORY_BYTES, a stricter cap than the
+    # wire cap the snapshot read enforces; both are SIZE_LIMIT_EXCEEDED (§10).
     if len(advisory_bytes) > MAX_ADVISORY_BYTES:
         raise AnalysisBlocked(
             "MATERIAL_MISSING",
             f"advisory snapshot exceeds the {MAX_ADVISORY_BYTES} byte cap",
+            sub_reason="SIZE_LIMIT_EXCEEDED",
         )
     try:
         advisory = jsonutil.loads_strict(advisory_bytes)
     except jsonutil.StrictJsonError as error:
-        raise AnalysisBlocked("MATERIAL_MISSING", f"advisory snapshot is invalid: {error}")
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            f"advisory snapshot is invalid: {error}",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        )
     if not isinstance(advisory, dict):
         raise AnalysisBlocked("MATERIAL_MISSING", "advisory snapshot must be an object")
     advisory_version = advisory.get("schema_version")
@@ -680,11 +704,8 @@ def analyze_case(
             "SOURCE_CONFLICT", "the patch does not change the analysed source path"
         )
 
-    advisory_bytes, advisory_digest = _read_pinned(
-        case,
-        advisory_entry["path"],
-        advisory_entry["digest"],
-        "advisory snapshot",
+    advisory_bytes, advisory_digest = _read_snapshot(
+        case, advisory_entry["path"], advisory_entry["digest"]
     )
     advisory = _advisory(
         case,
@@ -694,7 +715,9 @@ def analyze_case(
     )
     if advisory_digest != advisory_entry["digest"]:
         raise AnalysisBlocked(
-            "MATERIAL_MISSING", "advisory snapshot digest does not match the registry"
+            "MATERIAL_MISSING",
+            "advisory snapshot digest does not match the registry",
+            sub_reason="DIGEST_MISMATCH",
         )
 
     added, removed = _diff_counts(patch)

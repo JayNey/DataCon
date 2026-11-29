@@ -329,43 +329,43 @@ def test_case_checks_are_per_case_with_snapshot_sub_reasons(tmp_path, monkeypatc
     import errno
 
     registry = load_registry(str(CASES))
-    real_read = Path.read_bytes
-
-    def _flaky(self):
-        if self.name == "advisory.json":
-            raise OSError(errno.EIO, "temporarily unreadable")
-        return real_read(self)
-
-    monkeypatch.setattr(Path, "read_bytes", _flaky)
+    _advisory_open_raises(monkeypatch, OSError(errno.EIO, "temporarily unreadable"))
     with pytest.raises(TransientCaseError) as caught:
         registry.case("fixture-c-parser")
     assert caught.value.reason_code == "MATERIAL_IO_ERROR"
     assert caught.value.sub_reason is None
 
 
-def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatch):
-    """P2 #73 R2-S1: permission/corrupt/oversize → MATERIAL_MISSING(SNAPSHOT_UNREADABLE).
+def _advisory_open_raises(monkeypatch, error):
+    """Make opening any ``advisory.json`` raise ``error`` (other files untouched)."""
+    real_open = Path.open
 
-    Only a genuinely transient OSError (EIO) is a TransientCaseError, and it
-    carries no SNAPSHOT_UNREADABLE sub-reason.
+    def _open(self, *args, **kwargs):
+        if self.name == "advisory.json":
+            raise error
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _open)
+    return real_open
+
+
+def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatch):
+    """P2 #73 R2-S1 / R3-S2: the fixed-snapshot read classes of delta §10.
+
+    Permission and corrupt JSON are MATERIAL_MISSING/SNAPSHOT_UNREADABLE, an
+    empty snapshot EMPTY_CONTENT, one above the wire cap (MAX_WIRE_BYTES)
+    SIZE_LIMIT_EXCEEDED and a digest mismatch DIGEST_MISMATCH. Only a
+    genuinely transient OSError (EIO) is a TransientCaseError, and it carries
+    no sub-reason.
     """
     import errno
 
-    from datacon import cases as cases_module
     from datacon.cases import TransientCaseError
+    from datacon.tools import intel_fetch
 
     registry = load_registry(str(CASES))
-    real_read = Path.read_bytes
 
-    def _raising(error):
-        def _read(self):
-            if self.name == "advisory.json":
-                raise error
-            return real_read(self)
-
-        return _read
-
-    monkeypatch.setattr(Path, "read_bytes", _raising(PermissionError(13, "denied")))
+    real_open = _advisory_open_raises(monkeypatch, PermissionError(13, "denied"))
     with pytest.raises(CaseConfigurationError) as caught:
         registry.case("fixture-c-parser")
     assert not isinstance(caught.value, TransientCaseError)
@@ -374,28 +374,52 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
         "SNAPSHOT_UNREADABLE",
     )
 
-    monkeypatch.setattr(Path, "read_bytes", _raising(OSError(errno.EIO, "I/O error")))
+    _advisory_open_raises(monkeypatch, OSError(errno.EIO, "I/O error"))
     with pytest.raises(TransientCaseError) as caught:
         registry.case("fixture-c-parser")
     assert caught.value.reason_code == "MATERIAL_IO_ERROR"
-    assert caught.value.sub_reason != "SNAPSHOT_UNREADABLE"
-    monkeypatch.setattr(Path, "read_bytes", real_read)
+    assert caught.value.sub_reason is None
+    monkeypatch.setattr(Path, "open", real_open)
 
-    root = tmp_path / "corrupt"
-    shutil.copytree(CASES, root)
-    (root / "advisory.json").chmod(0o644)
-    (root / "advisory.json").write_text("{not json")
-    with pytest.raises(CaseConfigurationError) as caught:
-        load_registry(str(root)).case("fixture-c-parser")
-    assert (caught.value.reason_code, caught.value.sub_reason) == (
-        "MATERIAL_MISSING",
-        "SNAPSHOT_UNREADABLE",
-    )
+    def _case_root(name, write):
+        root = tmp_path / name
+        shutil.copytree(CASES, root)
+        (root / "advisory.json").chmod(0o644)
+        write(root / "advisory.json")
+        return root
 
-    monkeypatch.setattr(cases_module, "MAX_MATERIAL_BYTES", 8)
-    with pytest.raises(CaseConfigurationError) as caught:
-        load_registry(str(CASES)).case("fixture-c-parser")
-    assert (caught.value.reason_code, caught.value.sub_reason) == (
+    def _class_of(root, call=None):
+        with pytest.raises(CaseConfigurationError) as caught:
+            if call is None:
+                load_registry(str(root)).case("fixture-c-parser")
+            else:
+                call(load_registry(str(root)))
+        assert not isinstance(caught.value, TransientCaseError)
+        return caught.value.reason_code, caught.value.sub_reason
+
+    corrupt = _case_root("corrupt", lambda path: path.write_text("{not json"))
+    assert _class_of(corrupt) == ("MATERIAL_MISSING", "SNAPSHOT_UNREADABLE")
+
+    empty = _case_root("empty", lambda path: path.write_bytes(b""))
+    assert _class_of(empty) == ("MATERIAL_MISSING", "EMPTY_CONTENT")
+
+    # The fixed snapshot's size cap is the online wire cap, not the 64 MiB
+    # material cap: anything above MAX_WIRE_BYTES is SIZE_LIMIT_EXCEEDED.
+    size = (CASES / "advisory.json").stat().st_size
+    monkeypatch.setattr(intel_fetch, "MAX_WIRE_BYTES", size - 1)
+    assert _class_of(CASES) == ("MATERIAL_MISSING", "SIZE_LIMIT_EXCEEDED")
+    monkeypatch.setattr(intel_fetch, "MAX_WIRE_BYTES", size)
+    load_registry(str(CASES)).case("fixture-c-parser")
+
+    # The pinned digest is checked when the snapshot is read for analysis.
+    def _read_with_wrong_digest(registry):
+        case = registry.case("fixture-c-parser")
+        case.read_snapshot(case.advisory["path"], "sha256:" + "0" * 64)
+
+    assert _class_of(CASES, _read_with_wrong_digest) == (
         "MATERIAL_MISSING",
-        "SNAPSHOT_UNREADABLE",
+        "DIGEST_MISMATCH",
     )
+    case = load_registry(str(CASES)).case("fixture-c-parser")
+    data = case.read_snapshot(case.advisory["path"], case.advisory["digest"])
+    assert data == (CASES / case.advisory["path"]).read_bytes()

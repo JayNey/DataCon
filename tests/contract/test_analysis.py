@@ -547,6 +547,8 @@ def test_oversized_advisory_is_material_missing(case_root, monkeypatch):
         analyze_case(request(), case_root=case_root)
     assert caught.value.reason_code == "MATERIAL_MISSING"
     assert "advisory" in caught.value.message
+    # P2 #73 R3-S2: the analysis cap is a §10 size limit, only in the audit.
+    assert caught.value.sub_reason == "SIZE_LIMIT_EXCEEDED"
 
 
 def test_git_blob_size_is_checked_before_the_blob_is_read(

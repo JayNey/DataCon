@@ -117,6 +117,20 @@ class CaseDefinition:
             )
         return data, digest
 
+    def read_snapshot(self, relative: str, expected_digest: str | None) -> bytes:
+        """Read the fixed advisory snapshot with the §10 fixed-snapshot classes.
+
+        Unlike ``read_material`` (shared by every other material), each
+        deterministic fault carries its §10 ``sub_reason``; see
+        ``_read_snapshot_bytes``.
+        """
+        return _read_snapshot_bytes(
+            self.material_root,
+            self.case_id,
+            relative,
+            expected_digest=expected_digest,
+        )
+
 
 def _validate_json_string(value: str, label: str) -> None:
     try:
@@ -497,6 +511,63 @@ def _load_json(path: Path, label: str) -> dict[str, Any]:
     return document
 
 
+def _read_snapshot_bytes(
+    material_root: Path,
+    case_id: str,
+    relative: str,
+    *,
+    expected_digest: str | None = None,
+) -> bytes:
+    """Read the fixed advisory snapshot; faults follow delta §10 (P2 #73 R3-S2).
+
+    Deterministic faults are ``MATERIAL_MISSING`` with ``sub_reason``:
+    missing ``SNAPSHOT_MISSING``; no read permission (or not a file)
+    ``SNAPSHOT_UNREADABLE``; empty ``EMPTY_CONTENT``; above the online wire
+    cap (``intel_fetch.MAX_WIRE_BYTES``) ``SIZE_LIMIT_EXCEEDED``; digest not
+    the registered one ``DIGEST_MISMATCH``. Only another, genuinely
+    transient ``OSError`` (``EIO``, ``EAGAIN``) is a ``TransientCaseError``
+    without a sub-reason. The read is bounded, so a snapshot that grows
+    after ``stat`` is never read whole.
+    """
+    from datacon.tools import intel_fetch
+
+    cap = intel_fetch.MAX_WIRE_BYTES
+
+    def _missing(message: str, sub_reason: str) -> CaseConfigurationError:
+        return CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot {message}",
+            sub_reason=sub_reason,
+        )
+
+    try:
+        path = jsonutil.resolve_inside(material_root, relative)
+    except ValueError as error:
+        raise CaseConfigurationError("MATERIAL_MISSING", str(error)) from error
+    try:
+        size = path.stat().st_size
+        data: bytes | None = None
+        if size <= cap:
+            with path.open("rb") as handle:
+                data = handle.read(cap + 1)
+    except FileNotFoundError as error:
+        raise _missing("is missing", "SNAPSHOT_MISSING") from error
+    except (PermissionError, IsADirectoryError) as error:
+        raise _missing("is not readable", "SNAPSHOT_UNREADABLE") from error
+    except OSError as error:
+        raise TransientCaseError(
+            "MATERIAL_IO_ERROR",
+            f"case {case_id} advisory snapshot cannot be read: {error}",
+        ) from error
+    if data is None or len(data) > cap:
+        raise _missing(f"exceeds the {cap} byte cap", "SIZE_LIMIT_EXCEEDED")
+    if not data:
+        raise _missing("is empty", "EMPTY_CONTENT")
+    if expected_digest is not None and jsonutil.digest_bytes(data) != expected_digest:
+        raise _missing("digest does not match the case registry", "DIGEST_MISMATCH")
+    return data
+
+
 def _require_snapshot_source(
     material_root: Path, case_id: str, relative: str, source_url: Any
 ) -> None:
@@ -510,40 +581,7 @@ def _require_snapshot_source(
     """
     if source_url is None:
         return
-    try:
-        path = jsonutil.resolve_inside(material_root, relative)
-    except ValueError as error:
-        raise CaseConfigurationError("MATERIAL_MISSING", str(error)) from error
-    try:
-        size = path.stat().st_size
-        data = None if size > MAX_MATERIAL_BYTES else path.read_bytes()
-    except FileNotFoundError as error:
-        raise CaseConfigurationError(
-            "MATERIAL_MISSING",
-            f"case {case_id} advisory snapshot is missing",
-            sub_reason="SNAPSHOT_MISSING",
-        ) from error
-    except PermissionError as error:
-        # §10 fixed snapshot: unreadable is MATERIAL_MISSING/SNAPSHOT_UNREADABLE,
-        # the same class read_material gives a permission error.
-        raise CaseConfigurationError(
-            "MATERIAL_MISSING",
-            f"case {case_id} advisory snapshot is not readable",
-            sub_reason="SNAPSHOT_UNREADABLE",
-        ) from error
-    except OSError as error:
-        # Only a genuinely transient I/O failure is retryable; like
-        # read_material it carries no snapshot sub-reason.
-        raise TransientCaseError(
-            "MATERIAL_IO_ERROR",
-            f"case {case_id} advisory snapshot cannot be read: {error}",
-        ) from error
-    if data is None:
-        raise CaseConfigurationError(
-            "MATERIAL_MISSING",
-            f"material {relative} exceeds the {MAX_MATERIAL_BYTES} byte cap",
-            sub_reason="SNAPSHOT_UNREADABLE",
-        )
+    data = _read_snapshot_bytes(material_root, case_id, relative)
     try:
         document = jsonutil.loads_strict(data)
     except ValueError as error:
