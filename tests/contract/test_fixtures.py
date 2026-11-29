@@ -324,16 +324,78 @@ def test_case_checks_are_per_case_with_snapshot_sub_reasons(tmp_path, monkeypatc
     assert caught.value.sub_reason == "SNAPSHOT_MISSING"
     registry.case("fixture-c-parser-clean")
 
-    # A transient read error (not ENOENT) is a TransientCaseError.
+    # A genuinely transient read error (EIO) is a TransientCaseError
+    # (R2-S1: no snapshot sub-reason, like read_material).
+    import errno
+
     registry = load_registry(str(CASES))
     real_read = Path.read_bytes
 
     def _flaky(self):
         if self.name == "advisory.json":
-            raise PermissionError(13, "temporarily unreadable")
+            raise OSError(errno.EIO, "temporarily unreadable")
         return real_read(self)
 
     monkeypatch.setattr(Path, "read_bytes", _flaky)
     with pytest.raises(TransientCaseError) as caught:
         registry.case("fixture-c-parser")
-    assert caught.value.sub_reason == "SNAPSHOT_UNREADABLE"
+    assert caught.value.reason_code == "MATERIAL_IO_ERROR"
+    assert caught.value.sub_reason is None
+
+
+def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatch):
+    """P2 #73 R2-S1: permission/corrupt/oversize → MATERIAL_MISSING(SNAPSHOT_UNREADABLE).
+
+    Only a genuinely transient OSError (EIO) is a TransientCaseError, and it
+    carries no SNAPSHOT_UNREADABLE sub-reason.
+    """
+    import errno
+
+    from datacon import cases as cases_module
+    from datacon.cases import TransientCaseError
+
+    registry = load_registry(str(CASES))
+    real_read = Path.read_bytes
+
+    def _raising(error):
+        def _read(self):
+            if self.name == "advisory.json":
+                raise error
+            return real_read(self)
+
+        return _read
+
+    monkeypatch.setattr(Path, "read_bytes", _raising(PermissionError(13, "denied")))
+    with pytest.raises(CaseConfigurationError) as caught:
+        registry.case("fixture-c-parser")
+    assert not isinstance(caught.value, TransientCaseError)
+    assert (caught.value.reason_code, caught.value.sub_reason) == (
+        "MATERIAL_MISSING",
+        "SNAPSHOT_UNREADABLE",
+    )
+
+    monkeypatch.setattr(Path, "read_bytes", _raising(OSError(errno.EIO, "I/O error")))
+    with pytest.raises(TransientCaseError) as caught:
+        registry.case("fixture-c-parser")
+    assert caught.value.reason_code == "MATERIAL_IO_ERROR"
+    assert caught.value.sub_reason != "SNAPSHOT_UNREADABLE"
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+
+    root = tmp_path / "corrupt"
+    shutil.copytree(CASES, root)
+    (root / "advisory.json").chmod(0o644)
+    (root / "advisory.json").write_text("{not json")
+    with pytest.raises(CaseConfigurationError) as caught:
+        load_registry(str(root)).case("fixture-c-parser")
+    assert (caught.value.reason_code, caught.value.sub_reason) == (
+        "MATERIAL_MISSING",
+        "SNAPSHOT_UNREADABLE",
+    )
+
+    monkeypatch.setattr(cases_module, "MAX_MATERIAL_BYTES", 8)
+    with pytest.raises(CaseConfigurationError) as caught:
+        load_registry(str(CASES)).case("fixture-c-parser")
+    assert (caught.value.reason_code, caught.value.sub_reason) == (
+        "MATERIAL_MISSING",
+        "SNAPSHOT_UNREADABLE",
+    )

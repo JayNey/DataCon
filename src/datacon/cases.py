@@ -523,16 +523,26 @@ def _require_snapshot_source(
             f"case {case_id} advisory snapshot is missing",
             sub_reason="SNAPSHOT_MISSING",
         ) from error
+    except PermissionError as error:
+        # §10 fixed snapshot: unreadable is MATERIAL_MISSING/SNAPSHOT_UNREADABLE,
+        # the same class read_material gives a permission error.
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot is not readable",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        ) from error
     except OSError as error:
+        # Only a genuinely transient I/O failure is retryable; like
+        # read_material it carries no snapshot sub-reason.
         raise TransientCaseError(
             "MATERIAL_IO_ERROR",
             f"case {case_id} advisory snapshot cannot be read: {error}",
-            sub_reason="SNAPSHOT_UNREADABLE",
         ) from error
     if data is None:
         raise CaseConfigurationError(
             "MATERIAL_MISSING",
             f"material {relative} exceeds the {MAX_MATERIAL_BYTES} byte cap",
+            sub_reason="SNAPSHOT_UNREADABLE",
         )
     try:
         document = jsonutil.loads_strict(data)
