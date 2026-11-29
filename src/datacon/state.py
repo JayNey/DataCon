@@ -53,6 +53,44 @@ class PlanConflict(StateError):
     """A different plan was already frozen for this job."""
 
 
+class RegistryMaterialError(StateError):
+    """The case registry re-read inside a state operation failed on its material.
+
+    It keeps the registry's own §10 ``reason_code`` and ``sub_reason`` (for
+    example ``MATERIAL_MISSING``/``SNAPSHOT_MISSING``) so a caller can end the
+    job with that class instead of rewriting it as ``POLICY_DENIED``
+    (P2 #73 R3-S1). It is a ``StateError``, so a caller that does not
+    distinguish it still refuses the operation.
+    """
+
+    def __init__(self, context: str, error: case_registry.CaseConfigurationError):
+        super().__init__(f"{context}: {error.message}")
+        self.reason_code = error.reason_code
+        self.sub_reason = error.sub_reason
+        self.message = error.message
+
+
+class RegistryTransientError(StateError):
+    """A transient I/O error re-reading case material; the operation may retry.
+
+    Raised (from ``TransientCaseError``) before anything is written, so the
+    surrounding transaction rolls back and leaves no partial state.
+    """
+
+    def __init__(self, context: str, error: case_registry.CaseConfigurationError):
+        super().__init__(f"{context}: {error.message}")
+        self.reason_code = error.reason_code
+        self.message = error.message
+
+
+def _registry_error(
+    context: str, error: case_registry.CaseConfigurationError
+) -> StateError:
+    if isinstance(error, case_registry.TransientCaseError):
+        return RegistryTransientError(context, error)
+    return RegistryMaterialError(context, error)
+
+
 @dataclass(frozen=True)
 class ReviewOutcome:
     status: str
@@ -2755,7 +2793,9 @@ def _assert_registered_build_spec(
     try:
         case = case_registry.load_registry(case_root).case(str(plan.get("case_id")))
     except case_registry.CaseConfigurationError as error:
-        raise StateError(f"the case registry is unavailable: {error.message}") from error
+        # P2 #73 R3-S1: .case() re-reads the advisory snapshot, so a transient
+        # I/O error stays retryable and a snapshot fault keeps its §10 class.
+        raise _registry_error("the case registry is unavailable", error) from error
     registered = case.entry.get("build_spec")
     if not isinstance(registered, Mapping):
         raise StateError("the case registry declares no reviewed build_spec")
@@ -2781,9 +2821,7 @@ def _assert_envelope_within_case_registry(
     try:
         ceilings = case_registry.load_registry(case_root).exploration_ceilings(case_id)
     except case_registry.CaseConfigurationError as error:
-        raise StateError(
-            f"case registry ceilings are unavailable: {error.message}"
-        ) from error
+        raise _registry_error("case registry ceilings are unavailable", error) from error
 
     families = ceilings.get("allowed_mutation_families")
     if isinstance(families, list):

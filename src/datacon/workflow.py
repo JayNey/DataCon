@@ -1747,9 +1747,33 @@ def _prepare_v2_campaign_steps(
             envelope=draft["envelope"],
             case_root=case_root,
         )
+    except state_store.StaleGeneration:
+        raise
+    except state_store.RegistryTransientError as error:
+        # P2 #73 R3-S1: a transient snapshot read inside freeze_plan (its
+        # transaction rolled back) is a retry like a transient database error:
+        # the campaign stays PREPARING, the lease expires, and the re-entry
+        # reuses the completed draft. The prepare deadline bounds the retries.
+        logger.warning("v2 campaign freeze for %s will retry: %s", job_id, error)
+        if state_store.prepare_deadline_passed(dsn, job_id, generation=generation):
+            return _terminal(
+                "BLOCKED",
+                "DEADLINE_EXCEEDED",
+                "preparation deadline passed while the case material was unreadable",
+            )
+        return _prepare_result(dsn, job_id, "retry")
+    except state_store.RegistryMaterialError as error:
+        # The registry's own class (e.g. MATERIAL_MISSING/SNAPSHOT_MISSING), the
+        # same verdict the analysis would give, never POLICY_DENIED.
+        return _terminal(
+            "BLOCKED",
+            error.reason_code,
+            f"the campaign plan cannot be frozen: {error}",
+            audit_detail=(
+                {"sub_reason": error.sub_reason} if error.sub_reason else None
+            ),
+        )
     except (state_store.PlanConflict, state_store.StateError) as error:
-        if isinstance(error, state_store.StaleGeneration):
-            raise
         return _terminal(
             "BLOCKED", "POLICY_DENIED", f"the campaign plan cannot be frozen: {error}"
         )

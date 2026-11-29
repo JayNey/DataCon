@@ -619,44 +619,176 @@ def _blocked_detail(database, job_id):
     return row[0], row[1]
 
 
-@pytest.mark.parametrize("fault", ["missing", "unreadable"])
+def _advisory_open_raises(monkeypatch, root, error, *, when=lambda: True):
+    """Opening ``root``'s advisory.json raises ``error`` while ``when()`` holds."""
+    real_open = Path.open
+
+    def _open(self, *args, **kwargs):
+        if (
+            self.name == "advisory.json"
+            and str(self).startswith(str(root))
+            and when()
+        ):
+            raise error
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _open)
+
+
+def _assert_material_missing_with(database, family_id, campaign_id, worker, expected):
+    """BLOCKED/MATERIAL_MISSING, archived; the sub-reason only in the audit."""
+    _assert_blocked_together(
+        database, family_id, campaign_id, "MATERIAL_MISSING", worker
+    )
+    reason, detail = _blocked_detail(database, campaign_id)
+    assert reason == "MATERIAL_MISSING"
+    assert (detail or {}).get("sub_reason") == expected, detail
+    # The sub-reason never becomes a job or report reason code.
+    job = state.load_job(database.dsn, campaign_id)
+    assert job["reason_code"] == "MATERIAL_MISSING"
+    report = json.loads(
+        evidence.verify_bundle(job["evidence_path"]).file_data["report.json"]
+    )
+    assert report["reason_code"] == "MATERIAL_MISSING"
+
+
+_SNAPSHOT_FAULTS = {
+    "missing": "SNAPSHOT_MISSING",
+    "unreadable": "SNAPSHOT_UNREADABLE",
+}
+
+
+@pytest.mark.parametrize("fault", sorted(_SNAPSHOT_FAULTS))
 def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
     isolated_database, tmp_path, monkeypatch, fault
 ):
     """P2 #73 R2-S1/S2: snapshot faults → MATERIAL_MISSING + sub_reason in the audit."""
     root = _case_root_copy(tmp_path)
     advisory = root / "advisory.json"
+    advisory.chmod(0o644)
     if fault == "missing":
-        advisory.chmod(0o644)
         advisory.unlink()
+    elif fault == "unreadable":
+        _advisory_open_raises(monkeypatch, root, PermissionError(13, "permission denied"))
+    elif fault == "empty":
+        advisory.write_bytes(b"")
     else:
-        real_read = Path.read_bytes
-
-        def _denied(self):
-            if self.name == "advisory.json" and str(self).startswith(str(root)):
-                raise PermissionError(13, "permission denied")
-            return real_read(self)
-
-        monkeypatch.setattr(Path, "read_bytes", _denied)
+        # Still the same JSON document (same sources), different bytes.
+        advisory.write_bytes(advisory.read_bytes() + b"\n")
     run_root, root = _env(tmp_path, monkeypatch, root)
     family_id, campaign_id = _submit(isolated_database, _raw_request())
     worker = _worker_for(isolated_database, run_root, root)
     worker()
     worker()
-    _assert_blocked_together(
-        isolated_database, family_id, campaign_id, "MATERIAL_MISSING", worker
+    _assert_material_missing_with(
+        isolated_database, family_id, campaign_id, worker, _SNAPSHOT_FAULTS[fault]
     )
-    reason, detail = _blocked_detail(isolated_database, campaign_id)
+
+
+def _during_freeze(monkeypatch):
+    """Return a flag that is true only while the worker is inside freeze_plan."""
+    inside = []
+    real_freeze = workflow.state_store.freeze_plan
+
+    def _freeze(*args, **kwargs):
+        inside.append(1)
+        try:
+            return real_freeze(*args, **kwargs)
+        finally:
+            inside.pop()
+
+    monkeypatch.setattr(workflow.state_store, "freeze_plan", _freeze)
+    return inside
+
+
+def _count_analyses(monkeypatch):
+    real_analyze = workflow.analyze_case
+    calls = []
+
+    def _counting(*args, **kwargs):
+        calls.append(1)
+        return real_analyze(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "analyze_case", _counting)
+    return calls
+
+
+def test_freeze_transient_snapshot_error_stays_retryable(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R3-S1: EIO reading the snapshot inside freeze_plan is a retry."""
+    import errno
+
+    root = _case_root_copy(tmp_path)
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    calls = _count_analyses(monkeypatch)
+    inside = _during_freeze(monkeypatch)
+    failing = [True]
+    _advisory_open_raises(
+        monkeypatch,
+        root,
+        OSError(errno.EIO, "I/O error"),
+        when=lambda: bool(inside) and failing[0],
+    )
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    worker()
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert child[0] == "PREPARING" and family[0] == "AGGREGATING", (child, family)
+    db = isolated_database.connection
+    assert db.execute(
+        "SELECT count(*) FROM plans WHERE job_id = %s", (campaign_id,)
+    ).fetchone()[0] == 0
+    assert db.execute(
+        "SELECT count(*) FROM family_envelopes WHERE family_id = %s", (family_id,)
+    ).fetchone()[0] == 0
+    failing[0] = False
+    time.sleep(1.1)
+    worker()
+    assert state.load_job(isolated_database.dsn, campaign_id)["state"] == "AWAITING_REVIEW"
+    assert db.execute(
+        "SELECT count(*) FROM plans WHERE job_id = %s", (campaign_id,)
+    ).fetchone()[0] == 1
+    assert db.execute(
+        "SELECT count(*) FROM family_envelopes WHERE family_id = %s AND status = 'pending'",
+        (family_id,),
+    ).fetchone()[0] == 1
+    # The completed draft is reused: the campaign is analysed exactly once.
+    assert len(calls) == 1, calls
+
+
+@pytest.mark.parametrize("fault", ["missing", "unreadable"])
+def test_freeze_snapshot_fault_keeps_material_missing_sub_reason(
+    isolated_database, tmp_path, monkeypatch, fault
+):
+    """P2 #73 R3-S1: a snapshot fault first seen in freeze is not POLICY_DENIED."""
+    root = _case_root_copy(tmp_path)
+    advisory = root / "advisory.json"
+    advisory.chmod(0o644)
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    calls = _count_analyses(monkeypatch)
+    real_freeze = workflow.state_store.freeze_plan
+
+    def _freeze(*args, **kwargs):
+        # The snapshot breaks between the completed draft and the freeze.
+        if fault == "missing":
+            advisory.unlink(missing_ok=True)
+        else:
+            _advisory_open_raises(
+                monkeypatch, root, PermissionError(13, "permission denied")
+            )
+        return real_freeze(*args, **kwargs)
+
+    monkeypatch.setattr(workflow.state_store, "freeze_plan", _freeze)
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    assert len(calls) == 1, calls
     expected = "SNAPSHOT_MISSING" if fault == "missing" else "SNAPSHOT_UNREADABLE"
-    assert reason == "MATERIAL_MISSING"
-    assert detail.get("sub_reason") == expected, detail
-    # The sub-reason never becomes a job or report reason code.
-    job = state.load_job(isolated_database.dsn, campaign_id)
-    assert job["reason_code"] == "MATERIAL_MISSING"
-    report = json.loads(
-        evidence.verify_bundle(job["evidence_path"]).file_data["report.json"]
+    _assert_material_missing_with(
+        isolated_database, family_id, campaign_id, worker, expected
     )
-    assert report["reason_code"] == "MATERIAL_MISSING"
 
 
 def test_prepare_transient_db_error_stays_retryable(
