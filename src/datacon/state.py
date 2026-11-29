@@ -6678,9 +6678,12 @@ def _family_terminal_state(child: Mapping[str, Any]) -> tuple[str, str]:
         fallback = "INVALID_STATE"
     else:
         family_state = "FAILED"
-        # ANALYSIS_ERROR is the registered v0.1 job reason of a failed
-        # preparation; a family whose first plan could not be analysed ends
-        # with it (no bundle carries it, so the evidence sets are unchanged).
+        # ANALYSIS_ERROR is the existing job reason of a failed preparation:
+        # security-design-delta.md (model outlet: "当前分析标记为
+        # ANALYSIS_ERROR") and the v1 prepare node's FAILED/ANALYSIS_ERROR
+        # (workflow.py). A family whose first plan could not be analysed ends
+        # with it; no bundle carries it, so the evidence reason sets and the
+        # §10 top-level codes are unchanged (interface-contract-delta §10).
         allowed = verdict.V2_FAILED_REASONS | {"ANALYSIS_ERROR"}
         fallback = "EVIDENCE_WRITE_FAILED"
     reason = child["reason_code"]

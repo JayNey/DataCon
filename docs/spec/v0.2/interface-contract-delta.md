@@ -341,7 +341,7 @@ shell legacy 的核对面必须显式审核并归档：
 
 核对面原文（CMake 的 `compile_commands.json`、Make shim 日志、shell 审核日志）以 `build_provenance` 角色随证据归档，两版各一份；`build_metadata` 只存结构化摘要。
 
-**BuildSpec 来源（改9 增补）**。v2 plan 的 `build_spec` 只取自案例注册表 `cases.<case_id>.build_spec`（可选字段，按 case 在使用时按冻结规则校验，一个案例登记错误不影响其他案例与 v1；`freeze_plan` 对 guided campaign 首份计划断言 `build_spec` 与当前注册表逐字相等、`build_recipe_digest = digest_json(build_spec)`，验包对 campaign 与复用型 validation 断言 `metadata/case.json` 的 `registry_entry.build_spec` 与 `plan.build_spec` 相等；shell 需同时登记 `shell_recipe_digest`、预审基线 `shell_face_digest` 与 `shell_face_review`）。注册表条目进入 `case_config`，因此 BuildSpec 同时被 `case_config_digest` 与 `build_recipe_digest` 绑定；未登记 BuildSpec 的案例不能生成 v2 首份计划（`POLICY_DENIED`）。guided campaign 计划的 `outputs` 为 parser 与 fuzzer 两个产物。
+**BuildSpec 来源（改9 增补）**。v2 plan 的 `build_spec` 只取自案例注册表 `cases.<case_id>.build_spec`（当前 freeze 与验包的注册表绑定只覆盖 guided：campaign 首份计划与复用型 validation；fixed v2 首份计划入口接入时补同等的 freeze 与验包校验；可选字段，按 case 在使用时按冻结规则校验，一个案例登记错误不影响其他案例与 v1；`freeze_plan` 对 guided campaign 首份计划断言 `build_spec` 与当前注册表逐字相等、`build_recipe_digest = digest_json(build_spec)`，验包对 campaign 与复用型 validation 断言 `metadata/case.json` 的 `registry_entry.build_spec` 与 `plan.build_spec` 相等；shell 需同时登记 `shell_recipe_digest`、预审基线 `shell_face_digest` 与 `shell_face_review`）。注册表条目进入 `case_config`，因此 BuildSpec 同时被 `case_config_digest` 与 `build_recipe_digest` 绑定；未登记 BuildSpec 的案例不能生成 v2 首份计划（`POLICY_DENIED`）。guided campaign 计划的 `outputs` 为 parser 与 fuzzer 两个产物。
 
 ### 多编译单元解析与 compile_flags 归一化
 
@@ -1210,6 +1210,8 @@ record_family_transition_decision(
 - 域名不在白名单、私网/回环/CGNAT/元数据/IPv4-mapped IPv6 被拒、缺许可或许可用途不符：归属 `POLICY_DENIED`（`BLOCKED`），其中许可拒绝的 `detail.sub_reason` 记录 `LICENSE_REJECTED`。
 
 **corpus 超限细因（改9）**：种子语料或 fuzz 语料超过总 64 MiB、单文件 8 MiB 或 4096 个文件时归属 `POLICY_DENIED`（`BLOCKED`），审计 `detail.sub_reason` 分别为 `CORPUS_TOTAL_BYTES_EXCEEDED`、`CORPUS_FILE_BYTES_EXCEEDED`、`CORPUS_FILE_COUNT_EXCEEDED`；不用 `MATERIAL_MISSING`，不新增顶层原因码。
+
+**首份计划准备失败（改9 增补）**：guided campaign 在首份计划人批前因分析失败落 `FAILED/ANALYSIS_ERROR` 时，family 沿用 `ANALYSIS_ERROR` 收敛为 `FAILED`（v1 prepare 既有作业码，不新增顶层码，也不进入任何证据包的原因码集合）；首份计划准备阶段的阻断细因（如 `SNAPSHOT_MISSING`/`SNAPSHOT_UNREADABLE`）只写入阻断审计的 `detail.sub_reason`。
 
 family 转移决策子码 `NO_CANDIDATE_SEED`、`NO_REMAINING_SEEDS`（见 §9.2）不是本节原因码：它们只出现在 `family_transition_decided` 审计事件的 `detail.reason_code`，不进入 `jobs.reason_code`、审计 `reason_code` 列或任何终态封闭集合。
 
