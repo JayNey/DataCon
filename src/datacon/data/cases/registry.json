@@ -36,7 +36,7 @@
       "advisory": {
         "path": "advisory.json",
         "digest": "sha256:0ae4a1322297c7416970967cc3e6e511b1019341068dd21c448b120854adaf91",
-        "source_url": "https://example.invalid/datacon/B01",
+        "source_url": "https://nvd.invalid/vuln/detail/CVE-2099-0001",
         "license": "CC0-1.0",
         "permitted_uses": [
           "reproduction"
@@ -92,7 +92,7 @@
       "advisory": {
         "path": "advisory.json",
         "digest": "sha256:0ae4a1322297c7416970967cc3e6e511b1019341068dd21c448b120854adaf91",
-        "source_url": "https://example.invalid/datacon/B02",
+        "source_url": "https://vendor.invalid/advisories/CVE-2099-0001",
         "license": "CC0-1.0",
         "permitted_uses": [
           "reproduction"

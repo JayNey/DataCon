@@ -888,6 +888,8 @@ v2 `execution` 恰好包含 `review` 或 `admission` 之一，不得两者都缺
 
 验包绑定（`execution`/`campaign` 调用，`blocked` 不携带这两份文档）：两份文档的五个共享字段一致；`report.intel` 是封闭三字段摘要且与快照文档一致；`plan.intel` 按 `contracts` 的封闭规则校验（四字段、`sources` 非空且全 https、无未知键）后绑定 `content_digest` 与 `collected_at`，且 `sources`（本次分析采信的来源）必须包含快照的 `source_url`（两侧去凭据后比较；plan 生成侧负责把线上抓取的来源加进 `sources`，而不是放宽验包）。最后仅凭归档的许可授予离线重推许可判定：不覆盖系统用途 → `POLICY_DENIED`/`LICENSE_REJECTED`。验包可出现的细因记号：`SNAPSHOT_DOCUMENT_INVALID`、`LICENSE_DOCUMENT_INVALID`、`INTEL_REGISTRATION_INVALID`、`INTEL_BINDING_MISMATCH`、`SOURCE_URL_MISMATCH`、`LICENSE_MISMATCH`（后两者为构造时记录与注册矛盾的细因）；`SOURCE_CASE_MISMATCH` 沿用 §10 既有记号。
 
+**注册来源与快照来源一致（改9 增补）**。离线 plan 的 `intel.sources` 取自固定快照自身的 `sources`，因此案例注册表 `advisory.source_url` 必须是该快照 `sources[].url` 之一；加载注册表时校验，不符以 `SOURCE_CONFLICT` 拒绝加载（`source_url` 为 null 时留给 T15 门禁处理）。
+
 ### report
 
 ```json

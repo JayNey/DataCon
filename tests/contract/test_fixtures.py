@@ -197,8 +197,9 @@ def test_b03_admission_record_is_traceable_and_pending_or_frozen():
 
 
 FIXTURE_SOURCE_URLS = {
-    "fixture-c-parser": "https://example.invalid/datacon/B01",
-    "fixture-c-parser-clean": "https://example.invalid/datacon/B02",
+    # Each registered source is one the pinned advisory snapshot names.
+    "fixture-c-parser": "https://nvd.invalid/vuln/detail/CVE-2099-0001",
+    "fixture-c-parser-clean": "https://vendor.invalid/advisories/CVE-2099-0001",
 }
 
 
@@ -252,3 +253,30 @@ def test_registry_advisory_requires_intel_license_fields(tmp_path):
         assert advisory["source_url"] == FIXTURE_SOURCE_URLS[case_id]
         assert advisory["license"] == "CC0-1.0"
         assert advisory["permitted_uses"] == ["reproduction"]
+
+
+def test_registry_advisory_source_url_is_one_of_the_snapshot_sources(tmp_path):
+    """T12 (改9 增补): the registered source_url is a source the snapshot names.
+
+    Delta §8 binds ``plan.intel.sources`` (taken from the advisory snapshot)
+    to the archived snapshot's registered ``source_url``. A registry whose
+    ``source_url`` is not among the pinned advisory's own sources would make
+    every analysed v2 bundle unarchivable, so it is refused at load.
+    """
+    advisory = json.loads((CASES / "advisory.json").read_text(encoding="utf-8"))
+    snapshot_sources = {source["url"] for source in advisory["sources"]}
+    for case_id, url in FIXTURE_SOURCE_URLS.items():
+        assert url in snapshot_sources, case_id
+
+    root = tmp_path / "foreign-source"
+    shutil.copytree(CASES, root)
+    registry_path = root / "registry.json"
+    document = json.loads(registry_path.read_text(encoding="utf-8"))
+    document["cases"]["fixture-c-parser"]["advisory"]["source_url"] = (
+        "https://elsewhere.invalid/not-in-the-snapshot"
+    )
+    registry_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(CaseConfigurationError) as caught:
+        load_registry(str(root))
+    assert caught.value.reason_code == "SOURCE_CONFLICT"
+    assert "source_url" in caught.value.message

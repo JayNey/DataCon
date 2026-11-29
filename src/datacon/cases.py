@@ -473,6 +473,45 @@ def _load_json(path: Path, label: str) -> dict[str, Any]:
     return document
 
 
+def _require_snapshot_source(
+    material_root: Path, case_id: str, relative: str, source_url: Any
+) -> None:
+    """The registered ``source_url`` must be one of the snapshot's own sources.
+
+    Delta §8 binds ``plan.intel.sources`` (read from the pinned advisory) to
+    the archived snapshot's registered ``source_url``; a registry naming a
+    source the snapshot does not list could never archive an analysed v2
+    bundle, so it is refused as ``SOURCE_CONFLICT`` at load (T12 改9 增补).
+    A null ``source_url`` is left to the T15 gate, which refuses it there.
+    """
+    if source_url is None:
+        return
+    try:
+        path = jsonutil.resolve_inside(material_root, relative)
+        if path.stat().st_size > MAX_MATERIAL_BYTES:
+            raise ValueError(
+                f"material {relative} exceeds the {MAX_MATERIAL_BYTES} byte cap"
+            )
+        document = jsonutil.loads_strict(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot is not readable: {error}",
+        ) from error
+    sources = document.get("sources") if isinstance(document, dict) else None
+    urls = {
+        item.get("url")
+        for item in (sources if isinstance(sources, list) else [])
+        if isinstance(item, dict)
+    }
+    if source_url not in urls:
+        raise CaseConfigurationError(
+            "SOURCE_CONFLICT",
+            f"case {case_id} advisory source_url is not one of the advisory "
+            "snapshot's sources",
+        )
+
+
 def load_registry(
     path: str | os.PathLike[str] | None = None,
     *,
@@ -599,6 +638,12 @@ def load_registry(
                 "MATERIAL_MISSING", f"case {case_id} is invalid: {error}"
             ) from error
 
+        _require_snapshot_source(
+            material_root,
+            case_id,
+            entry["advisory"]["path"],
+            entry["advisory"]["source_url"],
+        )
         if entry["benchmark_id"] not in manifest_cases:
             raise CaseConfigurationError(
                 "MATERIAL_MISSING",

@@ -1408,20 +1408,13 @@ def campaign_plan_for(
     family_id: str,
     envelope: Mapping[str, Any],
     build_spec: Mapping[str, Any],
-    advisory_source_url: str | None = None,
 ) -> dict[str, Any]:
     """Turn the offline analysis plan into the family's first (campaign) plan.
 
-    Delta §8 binds ``plan.intel.sources`` to the archived snapshot's
-    registered ``source_url``; the offline analysis lists the advisory's own
-    sources, so the registered source is added when it is missing.
+    ``plan.intel.sources`` stays the analysis's own list: the case registry
+    guarantees at load that the registered ``source_url`` is one of them.
     """
     plan = deepcopy(dict(analysis_plan))
-    intel = plan.get("intel")
-    if isinstance(advisory_source_url, str) and isinstance(intel, dict):
-        sources = list(intel.get("sources") or [])
-        if advisory_source_url not in sources:
-            intel["sources"] = [*sources, advisory_source_url]
     plan.update(
         {
             "schema_version": contracts.SCHEMA_VERSION_V2,
@@ -1506,7 +1499,6 @@ def _prepare_v2_campaign(
             family_id=str(job["family_id"]),
             envelope=envelope,
             build_spec=build_spec,
-            advisory_source_url=case.advisory.get("source_url"),
         )
         plan_digest = contracts.plan_digest(plan)
     except CaseConfigurationError as error:
