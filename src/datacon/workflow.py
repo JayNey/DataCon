@@ -1707,6 +1707,7 @@ def _prepare_v2_campaign_steps(
             plan_digest=draft["plan_digest"],
             summary=dict(draft["summary"]),
             envelope=draft["envelope"],
+            case_root=case_root,
         )
     except (state_store.PlanConflict, state_store.StateError) as error:
         if isinstance(error, state_store.StaleGeneration):

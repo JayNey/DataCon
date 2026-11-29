@@ -3946,6 +3946,30 @@ def _verify_v2_reuse_plan(
         )
 
 
+def _verify_v2_registered_build_spec(
+    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+) -> None:
+    """The plan's BuildSpec is the one the archived case registry entry names.
+
+    Delta §5 (改9 增补): a v2 plan takes ``build_spec`` verbatim from
+    ``cases.<case_id>.build_spec``. When the archived ``metadata/case.json``
+    carries a registered BuildSpec, ``plan.json`` must carry exactly it.
+    """
+    if "metadata/case.json" not in listed or "plan.json" not in listed:
+        return
+    document = _parse_json_file(data, "metadata/case.json")
+    case_config = document.get("case_config") if isinstance(document, Mapping) else None
+    entry = case_config.get("registry_entry") if isinstance(case_config, Mapping) else None
+    if not isinstance(entry, Mapping) or "build_spec" not in entry:
+        return
+    plan = _parse_json_file(data, "plan.json")
+    if plan.get("build_spec") != entry["build_spec"]:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "plan build_spec does not match the archived registry entry build_spec",
+        )
+
+
 def _verify_v2_non_reuse(data: Mapping[str, bytes], bundle_kind: str) -> None:
     """A fixed/non-reuse plan and report must not claim a reused campaign."""
     plan = _parse_json_file(data, "plan.json")
@@ -4885,6 +4909,12 @@ def _verify_bundle_v2(
             bundle_kind=bundle_kind,
             partial_execution=partial_execution,
         )
+    if bundle_kind == "campaign" or (
+        bundle_kind == "execution" and manifest.get("reuse_origin") is not None
+    ):
+        # Guided plans (the campaign and its reuse rounds) are the v2 plans
+        # built from the registry today; a fixed v2 entry is not wired yet.
+        _verify_v2_registered_build_spec(listed, data)
     if bundle_kind == "execution":
         if manifest.get("reuse_origin") is not None:
             _verify_v2_reuse_plan(manifest, data)

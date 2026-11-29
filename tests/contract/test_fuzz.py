@@ -22,8 +22,6 @@ from datacon.verdict import RunObservation, VerdictPolicy, decide_verdict
 
 from test_build_spec_execution import (
     FIXTURE_CASES,
-    _cmake_compile_commands_bytes,
-    _cmake_spec,
     _configure_isolated_roots,
     _FakeSandbox,
     _InMemoryState,
@@ -31,6 +29,9 @@ from test_build_spec_execution import (
 )
 
 CAMPAIGN_OUTPUTS = ["parser", "fuzzer"]
+# The fixture build's reviewed shell face (both versions, normalized); the
+# registered build_spec's shell_face_digest is its digest.
+FIXTURE_SHELL_FACE = b"datacon-build-runner: warning: chmod -R u+w /work failed\n"
 FACE_FLAGS = ["-fsanitize=address", "-g", "-O1", "-I../include", "-D_GNU_SOURCE"]
 
 
@@ -121,12 +122,14 @@ def guided_campaign_plan(
     Shared with the postgres worker coordinates: the fixture case's real
     materials, the reviewed shim pair and the registered seed corpus.
     """
+    registry = json.loads((FIXTURE_CASES / "registry.json").read_text())
     job, plan, _plan_digest, review = _setup_fixture_plan_and_job(
         version=2,
         build_spec=(
             deepcopy(build_spec)
             if build_spec is not None
-            else _cmake_spec(outputs=list(CAMPAIGN_OUTPUTS))
+            # The campaign plan's BuildSpec is the registered one (delta §5).
+            else deepcopy(registry["cases"]["fixture-c-parser"]["build_spec"])
         ),
         round_no=None,
         job_kind="campaign",
@@ -205,11 +208,8 @@ def _sandbox(setup, *, crashes: tuple[bytes, ...] = ()) -> _FakeCampaignSandbox:
         clock=setup["clock"],
         image_digest=setup["plan"]["image_digest"],
         build_recipe_digest=setup["plan"]["build_recipe_digest"],
-        faces={
-            version: _cmake_compile_commands_bytes(flags=list(FACE_FLAGS))
-            for version in ("vulnerable", "fixed")
-        },
-        face_name="compile_commands.json",
+        faces={version: FIXTURE_SHELL_FACE for version in ("vulnerable", "fixed")},
+        face_name="shell-face.log",
     )
 
 
@@ -594,4 +594,55 @@ def test_crash_seed_record_rejects_traversal_unknown_fields_and_oversize():
             campaign_job_id="job",
             fuzz_log_digest=good["fuzz_log_digest"],
             rng_seed=7,
+        )
+
+
+def test_campaign_bundle_build_spec_is_bound_to_the_registry_entry(tmp_path, monkeypatch):
+    """P2 #73 S2: verify_bundle refuses a plan/case.json BuildSpec disagreement."""
+    import hashlib as _hashlib
+
+    setup = _campaign_setup(tmp_path, monkeypatch)
+    result = _run(setup, _sandbox(setup))
+    assert result.state == "COMPLETED", result
+    evidence.verify_bundle(result.evidence_path)
+
+    def _tampered_copy(name, relative, mutate):
+        copy = tmp_path / name
+        shutil.copytree(result.evidence_path, copy)
+        for path in copy.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        target = copy / relative
+        document = json.loads(target.read_text())
+        mutate(document)
+        data = jsonutil.canonical_bytes(document) + b"\n"
+        target.write_bytes(data)
+        manifest = json.loads((copy / "manifest.json").read_text())
+        for entry in manifest["files"]:
+            if entry["path"] == relative:
+                entry["sha256"] = _hashlib.sha256(data).hexdigest()
+                entry["size_bytes"] = len(data)
+        (copy / "manifest.json").write_bytes(
+            evidence.canonical_manifest_bytes(manifest) + b"\n"
+        )
+        return copy
+
+    def _forge_case(document):
+        document["case_config"]["registry_entry"]["build_spec"]["env"] = {
+            "CC": "clang",
+            "CFLAGS": "-O3",
+        }
+
+    def _forge_plan(document):
+        document["build_spec"]["env"] = {"CC": "clang", "CFLAGS": "-O3"}
+
+    for name, relative, mutate in (
+        ("forged-case", "metadata/case.json", _forge_case),
+        ("forged-plan", "plan.json", _forge_plan),
+    ):
+        with pytest.raises(evidence.BundleError):
+            evidence.verify_bundle(_tampered_copy(name, relative, mutate))
+    # The forged case.json alone is caught by the new registry binding.
+    with pytest.raises(evidence.BundleError, match="registry entry build_spec"):
+        evidence.verify_bundle(
+            _tampered_copy("forged-case-only", "metadata/case.json", _forge_case)
         )

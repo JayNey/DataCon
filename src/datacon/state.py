@@ -614,8 +614,13 @@ def freeze_plan(
     plan_digest: str,
     summary: dict[str, Any],
     envelope: Mapping[str, Any] | None = None,
+    case_root: str | None = None,
 ) -> bool:
     """Freeze one plan unless the database clock says preparation expired.
+
+    ``case_root`` names the case registry the caller built the plan and the
+    envelope from; the ceiling and BuildSpec checks below read the same one
+    (``None`` keeps the default registry for existing callers).
 
     The review window is computed from the database clock inside this
     transaction, so a skewed worker process clock cannot lengthen or shorten
@@ -796,8 +801,10 @@ def freeze_plan(
             # never authorized.
             _assert_envelope_not_expanded(normalized_envelope, job["request"])
             _assert_envelope_within_case_registry(
-                normalized_envelope, job["request"]
+                normalized_envelope, job["request"], case_root=case_root
             )
+            if job.get("job_kind") == "campaign":
+                _assert_registered_build_spec(plan, case_root=case_root)
         elif envelope is not None:
             raise StateError("only the first plan may freeze an envelope")
         if job["state"] not in ("PREPARING", "AWAITING_REVIEW"):
@@ -2737,8 +2744,29 @@ def _request_execute_seconds(request: Any) -> int:
     return execute_seconds
 
 
+def _assert_registered_build_spec(
+    plan: Mapping[str, Any], *, case_root: str | None
+) -> None:
+    """A v2 campaign first plan takes its BuildSpec verbatim from the registry.
+
+    The case registry's ``cases.<case_id>.build_spec`` is the only source
+    (delta §5 改9 增补); ``build_recipe_digest`` must be its canonical digest.
+    """
+    try:
+        case = case_registry.load_registry(case_root).case(str(plan.get("case_id")))
+    except case_registry.CaseConfigurationError as error:
+        raise StateError(f"the case registry is unavailable: {error.message}") from error
+    registered = case.entry.get("build_spec")
+    if not isinstance(registered, Mapping):
+        raise StateError("the case registry declares no reviewed build_spec")
+    if plan.get("build_spec") != registered:
+        raise StateError("plan build_spec is not the registered case build_spec")
+    if plan.get("build_recipe_digest") != jsonutil.digest_json(dict(registered)):
+        raise StateError("plan build_recipe_digest does not match the registered build_spec")
+
+
 def _assert_envelope_within_case_registry(
-    envelope: dict[str, Any], request: Any
+    envelope: dict[str, Any], request: Any, *, case_root: str | None = None
 ) -> None:
     """Reject an envelope that widens the registered case ceilings.
 
@@ -2751,7 +2779,7 @@ def _assert_envelope_within_case_registry(
     if not isinstance(case_id, str) or not case_id:
         raise StateError("family request does not name a registered case")
     try:
-        ceilings = case_registry.load_registry().exploration_ceilings(case_id)
+        ceilings = case_registry.load_registry(case_root).exploration_ceilings(case_id)
     except case_registry.CaseConfigurationError as error:
         raise StateError(
             f"case registry ceilings are unavailable: {error.message}"

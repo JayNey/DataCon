@@ -105,7 +105,7 @@ def _plan_body(
             "harness_digest": harness_digest,
             "build_ref": None,
             "build_spec": deepcopy(BUILD_SPEC),
-            "compile_flags": ["-g"],
+            "compile_flags": list(BUILD_SPEC["declared_compile_flags"]),
             "experiment_digest": experiment_digest,
             "build_provenance_rules_version": "build-provenance-v1",
             "build_recipe_digest": PLAN_BUILD_RECIPE_DIGEST,
