@@ -45,12 +45,19 @@ class AnalysisBlocked(Exception):
     """Analysis cannot produce a contract-compliant plan."""
 
     def __init__(
-        self, reason_code: str, message: str, details: dict[str, Any] | None = None
+        self,
+        reason_code: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+        *,
+        sub_reason: str | None = None,
     ):
         super().__init__(message)
         self.reason_code = reason_code
         self.message = message
         self.details = details or {}
+        # §10 fine-grained cause for the audit detail only (never a reason code).
+        self.sub_reason = sub_reason
 
 
 class RetryableAnalysisError(Exception):
@@ -110,7 +117,11 @@ def _material(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
 
 
 def _read_pinned(
@@ -121,7 +132,11 @@ def _read_pinned(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
 
 
 def _advisory(
@@ -433,7 +448,11 @@ def analyze_case(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
     if case.cve_id != request["cve_id"]:
         raise AnalysisBlocked(
             "INVALID_REQUEST", "request cve_id does not match the registered case"
@@ -499,7 +518,11 @@ def analyze_case(
     try:
         bundle_path = case.material(repository["bundle"])
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
     _, bundle_digest = _read_pinned(
         case, repository["bundle"], repository["bundle_digest"], "repository bundle"
     )
@@ -637,7 +660,11 @@ def analyze_case(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
 
     if not definitions["vulnerable"] or not definitions["fixed"]:
         raise AnalysisBlocked(

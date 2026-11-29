@@ -140,6 +140,7 @@ def _block_job(
     message: str,
     state: str = "BLOCKED",
     event_type: str = "blocked",
+    audit_detail: Mapping[str, Any] | None = None,
 ) -> None:
     """Commit a block and, when it is a terminal business block, archive it."""
     state_store.block_job(
@@ -150,6 +151,7 @@ def _block_job(
         message=message,
         state=state,
         event_type=event_type,
+        audit_detail=audit_detail,
     )
     if state == "BLOCKED" and reason_code in _BLOCKED_EVIDENCE_REASONS:
         execution.record_blocked(
@@ -522,6 +524,11 @@ def build_graph(
                         generation=job["generation"],
                         reason_code=error.reason_code,
                         message=error.message,
+                        audit_detail=(
+                            {"sub_reason": error.sub_reason}
+                            if error.sub_reason
+                            else None
+                        ),
                     )
                     return {}
                 except (
@@ -1656,7 +1663,14 @@ def _prepare_v2_campaign_steps(
         try:
             draft = _campaign_draft(job, case_root=case_root)
         except AnalysisBlocked as error:
-            return _terminal("BLOCKED", error.reason_code, error.message)
+            return _terminal(
+                "BLOCKED",
+                error.reason_code,
+                error.message,
+                audit_detail=(
+                    {"sub_reason": error.sub_reason} if error.sub_reason else None
+                ),
+            )
         except (
             RetryableAnalysisError,
             TransientSourceToolError,
