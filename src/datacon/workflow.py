@@ -1510,6 +1510,30 @@ def _prepare_v2_campaign(
         )
     except state_store.StaleGeneration:
         return _prepare_result(dsn, job_id, "stale")
+    except (psycopg.OperationalError, psycopg.InterfaceError) as error:
+        # A transient database error outside the analysis is not a verdict on
+        # the campaign: leave it PREPARING; the lease expires and a later
+        # claim re-enters under the same deadline and attempt cap.
+        logger.warning("v2 campaign prepare for %s will retry: %r", job_id, error)
+        # The retries stay bounded by the prepare deadline: once it passed,
+        # the campaign ends BLOCKED/DEADLINE_EXCEEDED (and the family with it).
+        try:
+            expired = state_store.prepare_deadline_passed(
+                dsn, job_id, generation=generation
+            )
+        except (state_store.StateError, psycopg.Error):
+            expired = False
+        if expired:
+            return _prepare_terminal(
+                dsn,
+                job_id,
+                generation,
+                state="BLOCKED",
+                reason_code="DEADLINE_EXCEEDED",
+                message="preparation deadline passed while the database was unavailable",
+                run_root=run_root,
+            )
+        return _prepare_result(dsn, job_id, "retry")
     except Exception as error:  # noqa: BLE001 - fail closed, never escape run_worker
         logger.warning("v2 campaign prepare for %s failed: %r", job_id, error)
         return _prepare_terminal(
