@@ -370,10 +370,65 @@ def test_family_converges_after_a_crash_between_child_block_and_family(
     _assert_blocked_together(isolated_database, family_id, campaign_id, "POLICY_DENIED", worker)
 
 
-def test_prepare_retries_are_bounded_by_attempts_and_deadline(
+def _settled(database, family_id, campaign_id, worker):
+    """Another poll changes nothing: no state, attempt or audit drift."""
+    def snapshot():
+        rows = _rows(database, family_id, campaign_id)
+        attempts = database.connection.execute(
+            "SELECT count(*) FROM attempts WHERE job_id IN (%s, %s)",
+            (campaign_id, family_id),
+        ).fetchone()[0]
+        events = database.connection.execute(
+            "SELECT count(*) FROM audit_events WHERE job_id IN (%s, %s)",
+            (campaign_id, family_id),
+        ).fetchone()[0]
+        return rows, attempts, events
+
+    before = snapshot()
+    worker()
+    assert snapshot() == before
+
+
+def _assert_failed_together(database, family_id, campaign_id, worker):
+    child, family = _rows(database, family_id, campaign_id)
+    for row in (child, family):
+        assert row[:2] == ("FAILED", "ANALYSIS_ERROR"), row
+        # 007: a FAILED row without a bundle carries no archived pointer.
+        assert row[2] in (None, "failed"), row
+        assert row[3] is True, row
+    _settled(database, family_id, campaign_id, worker)
+
+
+def test_prepare_retries_exhaust_two_attempts_then_fail(
     isolated_database, tmp_path, monkeypatch
 ):
-    """P2 B2: transient analysis errors retry at most twice, within the deadline."""
+    """P2 #73 R2-S4(a): transient analysis errors use exactly two attempts."""
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    calls = []
+
+    def _flaky(*_args, **_kwargs):
+        calls.append(1)
+        raise RetryableAnalysisError("the source tool is temporarily unavailable")
+
+    monkeypatch.setattr(workflow, "analyze_case", _flaky)
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    assert len(calls) == 2, calls
+    infra = isolated_database.connection.execute(
+        "SELECT count(*) FROM attempts WHERE job_id = %s AND stage = 'prepare' "
+        "AND step_key = 'v2.campaign.analysis' AND status = 'infra_error'",
+        (campaign_id,),
+    ).fetchone()[0]
+    assert infra == 2
+    _assert_failed_together(isolated_database, family_id, campaign_id, worker)
+
+
+def test_prepare_past_its_deadline_blocks_before_analysis(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R2-S4(b): an expired prepare deadline blocks without analysing."""
     run_root, root = _env(tmp_path, monkeypatch)
     request = _raw_request()
     request["limits"]["prepare_seconds"] = 1
@@ -382,17 +437,21 @@ def test_prepare_retries_are_bounded_by_attempts_and_deadline(
 
     def _flaky(*_args, **_kwargs):
         calls.append(1)
+        isolated_database.connection.execute(
+            "UPDATE jobs SET prepare_deadline_at = clock_timestamp() - interval '1 second' "
+            "WHERE job_id = %s",
+            (campaign_id,),
+        )
         raise RetryableAnalysisError("the source tool is temporarily unavailable")
 
     monkeypatch.setattr(workflow, "analyze_case", _flaky)
-    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
-    for _ in range(5):
-        worker()
-        time.sleep(1.1)
-    child, family = _rows(isolated_database, family_id, campaign_id)
-    assert (child[0], child[1]) in (("BLOCKED", "DEADLINE_EXCEEDED"), ("FAILED", "ANALYSIS_ERROR")), child
-    assert (family[0], family[1]) == (child[0], child[1]), family
-    assert len(calls) <= 2, calls
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    assert len(calls) <= 1, calls
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "DEADLINE_EXCEEDED", worker
+    )
 
 
 def test_prepare_unexpected_error_fails_closed_without_escaping_the_worker(
@@ -408,11 +467,7 @@ def test_prepare_unexpected_error_fails_closed_without_escaping_the_worker(
     worker = _worker_for(isolated_database, run_root, root)
     worker()  # must not raise
     worker()
-    child, family = _rows(isolated_database, family_id, campaign_id)
-    assert (child[0], child[1]) == ("FAILED", "ANALYSIS_ERROR"), child
-    assert (family[0], family[1]) == ("FAILED", "ANALYSIS_ERROR"), family
-    worker()
-    assert _rows(isolated_database, family_id, campaign_id) == (child, family)
+    _assert_failed_together(isolated_database, family_id, campaign_id, worker)
 
 
 def test_crash_between_freeze_and_finalize_reenters_without_reanalysis(
@@ -553,3 +608,109 @@ def test_fixed_and_v1_submits_create_no_campaign(isolated_database):
     assert isolated_database.connection.execute(
         "SELECT count(*) FROM jobs WHERE parent_job_id = %s", (v1_job["job_id"],)
     ).fetchone()[0] == 0
+
+
+def _blocked_detail(database, job_id):
+    row = database.connection.execute(
+        "SELECT reason_code, detail FROM audit_events WHERE job_id = %s "
+        "AND event_type = 'blocked' ORDER BY event_id DESC LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    return row[0], row[1]
+
+
+@pytest.mark.parametrize("fault", ["missing", "unreadable"])
+def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
+    isolated_database, tmp_path, monkeypatch, fault
+):
+    """P2 #73 R2-S1/S2: snapshot faults → MATERIAL_MISSING + sub_reason in the audit."""
+    root = _case_root_copy(tmp_path)
+    advisory = root / "advisory.json"
+    if fault == "missing":
+        advisory.chmod(0o644)
+        advisory.unlink()
+    else:
+        real_read = Path.read_bytes
+
+        def _denied(self):
+            if self.name == "advisory.json" and str(self).startswith(str(root)):
+                raise PermissionError(13, "permission denied")
+            return real_read(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _denied)
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "MATERIAL_MISSING", worker
+    )
+    reason, detail = _blocked_detail(isolated_database, campaign_id)
+    expected = "SNAPSHOT_MISSING" if fault == "missing" else "SNAPSHOT_UNREADABLE"
+    assert reason == "MATERIAL_MISSING"
+    assert detail.get("sub_reason") == expected, detail
+    # The sub-reason never becomes a job or report reason code.
+    job = state.load_job(isolated_database.dsn, campaign_id)
+    assert job["reason_code"] == "MATERIAL_MISSING"
+    report = json.loads(
+        evidence.verify_bundle(job["evidence_path"]).file_data["report.json"]
+    )
+    assert report["reason_code"] == "MATERIAL_MISSING"
+
+
+def test_prepare_transient_db_error_stays_retryable(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R2-S3: a one-off OperationalError outside analysis is not terminal."""
+    import psycopg
+
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    real_get_plan = workflow.state_store.get_plan
+    failures = []
+
+    def _once(*args, **kwargs):
+        if not failures:
+            failures.append(1)
+            raise psycopg.OperationalError("connection reset")
+        return real_get_plan(*args, **kwargs)
+
+    monkeypatch.setattr(workflow.state_store, "get_plan", _once)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    worker()
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert child[0] == "PREPARING" and family[0] == "AGGREGATING", (child, family)
+    time.sleep(1.1)
+    worker()
+    assert state.load_job(isolated_database.dsn, campaign_id)["state"] == "AWAITING_REVIEW"
+
+
+def test_prepare_persistent_db_error_ends_at_the_deadline(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R2-S3: retries stay bounded by the prepare deadline."""
+    import psycopg
+
+    run_root, root = _env(tmp_path, monkeypatch)
+    request = _raw_request()
+    request["limits"]["prepare_seconds"] = 1
+    family_id, campaign_id = _submit(isolated_database, request)
+    real_get_plan = workflow.state_store.get_plan
+
+    def _always(dsn, job_id):
+        # The database stays unreachable for the whole preparation window.
+        if str(job_id) == str(campaign_id) and isolated_database.connection.execute(
+            "SELECT state FROM jobs WHERE job_id = %s", (campaign_id,)
+        ).fetchone()[0] in ("QUEUED", "PREPARING"):
+            raise psycopg.OperationalError("connection reset")
+        return real_get_plan(dsn, job_id)
+
+    monkeypatch.setattr(workflow.state_store, "get_plan", _always)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    for _ in range(3):
+        worker()
+        time.sleep(1.1)
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "DEADLINE_EXCEEDED", worker
+    )
