@@ -33,6 +33,7 @@ from datacon.contracts import (
     plan_digest,
     plan_summary,
 )
+from datacon.tools.intel_fetch import IntelFetchError, public_source_url
 from datacon.tools.source import (
     GitRepository,
     SourceToolError,
@@ -844,6 +845,11 @@ def analyze_case(
         if optional in manifest["asan_signature"]:
             plan_signature[optional] = manifest["asan_signature"][optional]
 
+    try:
+        registered_source_url = public_source_url(advisory_entry["source_url"])
+    except IntelFetchError as error:
+        raise AnalysisBlocked(error.sub_reason, error.message) from error
+
     plan = {
         "case_id": case.case_id,
         "cve_id": case.cve_id,
@@ -870,7 +876,13 @@ def analyze_case(
             "snapshot": advisory_entry["path"],
             "collected_at": advisory["collected_at"],
             "content_digest": advisory_digest,
-            "sources": [source["url"] for source in advisory["sources"]],
+            # Archive binding matches plan.intel.sources against the snapshot's
+            # registered source_url, so the registry-pinned origin joins the
+            # advisory body's own sources here.
+            "sources": [
+                *(source["url"] for source in advisory["sources"]),
+                registered_source_url,
+            ],
         },
         "analysis": normalized_analysis,
         "analysis_digest": normalized_analysis_digest,

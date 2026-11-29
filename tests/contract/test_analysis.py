@@ -165,8 +165,10 @@ def test_plan_is_traceable_frozen_and_stable(case_root):
     assert plan["intel"]["snapshot"] == "advisory.json"
     assert plan["intel"]["collected_at"] == "2026-01-02T00:00:00Z"
     assert plan["intel"]["content_digest"].startswith("sha256:")
-    assert len(plan["intel"]["sources"]) == 2
+    # The registry-pinned source joins the advisory body's own sources.
+    assert len(plan["intel"]["sources"]) == 3
     assert all(url.startswith("https://") for url in plan["intel"]["sources"])
+    assert "https://example.invalid/datacon/B01" in plan["intel"]["sources"]
     assert plan["isolation"]["network"] == "none"
     assert plan["isolation"]["read_only_root"] is True
     assert plan["limits"] == DEFAULT_LIMITS
@@ -220,6 +222,19 @@ def test_default_fixture_plan_freezes_the_full_asan_signature(case_root):
     }
     assert result.plan["asan_signature"] == manifest["asan_signature"]
     assert result.summary["asan_signature"] == manifest["asan_signature"]
+
+
+def test_plan_intel_sources_include_the_registered_source_url(case_root):
+    result = analyze_case(request(), case_root=case_root)
+    sources = result.plan["intel"]["sources"]
+    assert "https://nvd.invalid/vuln/detail/CVE-2099-0001" in sources
+    assert "https://vendor.invalid/advisories/CVE-2099-0001" in sources
+    assert "https://example.invalid/datacon/B01" in sources
+    assert result.plan_digest == plan_digest(result.plan)
+
+    clean = analyze_case(request("fixture-c-parser-clean"), case_root=case_root)
+    assert "https://example.invalid/datacon/B02" in clean.plan["intel"]["sources"]
+    assert clean.plan_digest == plan_digest(clean.plan)
 
 
 @pytest.mark.parametrize(
