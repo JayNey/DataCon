@@ -975,8 +975,17 @@ def recover_unarchived_blocked_rounds(
     ``execution.record_blocked`` leaves a derived round ``BLOCKED`` with
     ``evidence_status IS NULL``. Running this scan before ``converge_families``
     guarantees every blocked round gets its archived blocked bundle before the
-    family is evaluated for convergence. Transient database errors propagate
-    consistently with the other worker sweeps.
+    family is evaluated for convergence. This includes a planned fixed round 1
+    blocked by a review reject or expiry (T12 改9 增补).
+
+    Two kinds of error are told apart, as in the campaign and family sweeps.
+    A ``StateError`` from the blocked bundle write (the bundle could not be
+    written or recorded for that row) is logged with the row's ``job_id`` and
+    ``round_no`` and the row is skipped: it stays ``BLOCKED`` with
+    ``evidence_status IS NULL`` (and in the D38 drain set), its family does
+    not converge, and the next poll retries it; the other rows and the rest
+    of the poll go on. Transient database errors (``psycopg.Error``) are not
+    caught: they propagate consistently with the other worker sweeps.
     """
     archived = 0
     for row in state_store.unarchived_blocked_round_children(dsn):
@@ -985,15 +994,23 @@ def recover_unarchived_blocked_rounds(
             row.get("last_error")
             or f"round {row.get('round_no')} blocked: {reason_code}"
         )
-        if execution.record_blocked(
-            dsn,
-            row["job_id"],
-            reason_code=reason_code,
-            message=message,
-            generation=row["generation"],
-            run_root=run_root,
-        ):
-            archived += 1
+        try:
+            if execution.record_blocked(
+                dsn,
+                row["job_id"],
+                reason_code=reason_code,
+                message=message,
+                generation=row["generation"],
+                run_root=run_root,
+            ):
+                archived += 1
+        except state_store.StateError as error:
+            logger.warning(
+                "round %s (round_no=%s) blocked bundle deferred: %s",
+                row["job_id"],
+                row.get("round_no"),
+                error,
+            )
     return archived
 
 
@@ -1531,6 +1548,19 @@ def _first_plan_kind(job: Mapping[str, Any]) -> _FirstPlanKind:
     if job.get("job_kind") == "campaign":
         return _FirstPlanKind("campaign", V2_PREPARE_STEP, _campaign_draft)
     if job.get("job_kind") == "round" and job.get("round_no") == 1:
+        # N-3: only a fixed family's round 1 is a first plan; an omitted
+        # exploration block is the fixed mode.
+        request = job.get("request")
+        exploration = request.get("exploration") if isinstance(request, Mapping) else None
+        mode = (
+            exploration.get("mode", "fixed")
+            if isinstance(exploration, Mapping)
+            else "fixed"
+        )
+        if mode != "fixed":
+            raise state_store.StateError(
+                f"round 1 of a {mode!r} family is not a fixed first plan"
+            )
         return _FirstPlanKind("fixed round 1", V2_FIXED_PREPARE_STEP, _fixed_round_draft)
     raise state_store.StateError("the v2 job has no first plan to prepare")
 
@@ -1549,10 +1579,12 @@ def _converge_after_prepare_block(dsn: str, *, run_root: str | None) -> None:
 def recover_unarchived_blocked_campaigns(
     dsn: str, *, run_root: str | None = None
 ) -> int:
-    """Archive campaigns blocked before their first approval without a bundle.
+    """Archive first children blocked before their first approval without a bundle.
 
-    P2 #73 R5-S3: a failed ``record_blocked`` after a prepare-time block
-    leaves the campaign ``BLOCKED`` with ``evidence_status IS NULL``. Once
+    A first child is the guided campaign or a fixed family's round 1 that has
+    no plan yet (T12 改9 增补). P2 #73 R5-S3: a failed ``record_blocked``
+    after a prepare-time block leaves the child ``BLOCKED`` with
+    ``evidence_status IS NULL``. Once
     its lease expired this sweep archives it idempotently (before
     ``converge_families``, which waits for it); the claim path then
     finalizes it. A write that fails again is retried on the next poll.
@@ -1564,14 +1596,14 @@ def recover_unarchived_blocked_campaigns(
                 dsn,
                 row["job_id"],
                 reason_code=row.get("reason_code") or "INVALID_STATE",
-                message=row.get("last_error") or "campaign blocked",
+                message=row.get("last_error") or "first child blocked",
                 generation=row["generation"],
                 run_root=run_root,
             ):
                 archived += 1
         except state_store.StateError as error:
             logger.warning(
-                "campaign %s blocked bundle deferred: %s", row["job_id"], error
+                "first child %s blocked bundle deferred: %s", row["job_id"], error
             )
     return archived
 
@@ -1659,11 +1691,8 @@ def _prepare_v2_first_plan(
         return _prepare_result(dsn, job_id, "retry")
     except Exception as error:  # noqa: BLE001 - fail closed, never escape run_worker
         logger.warning("v2 first-plan prepare for %s failed: %r", job_id, error)
-        try:
-            current = state_store.load_job(dsn, job_id) or {}
-        except (state_store.StateError, psycopg.Error):
-            current = {}
-        label = "campaign" if current.get("job_kind") == "campaign" else "fixed round 1"
+        # The claimed row already names its kind: no second load_job here.
+        label = "campaign" if claimed.get("job_kind") == "campaign" else "fixed round 1"
         return _prepare_terminal(
             dsn,
             job_id,
@@ -2079,6 +2108,7 @@ def _sync_v2_claim(
     """
     job_id = claimed["job_id"]
     generation = claimed["generation"]
+    blocked_without_bundle = False
     if claimed["state"] == "AWAITING_REVIEW":
         # Same entry as the v1 Supervisor's await_review node: an expired
         # first-plan window converges to REVIEW_EXPIRED (and its family).
@@ -2086,6 +2116,13 @@ def _sync_v2_claim(
             state_store.expire_review(dsn, job_id, generation)
         except state_store.StaleGeneration:
             pass
+        except state_store.StateError as error:
+            # The expiry committed but its post-commit blocked bundle write
+            # failed: defer like any other unarchived BLOCKED row (S-1).
+            logger.warning(
+                "v2 job %s review expiry deferred: %s", job_id, error
+            )
+            blocked_without_bundle = True
     elif claimed["state"] == "BLOCKED" and claimed.get("evidence_status") is None:
         try:
             execution.record_blocked(
@@ -2098,6 +2135,8 @@ def _sync_v2_claim(
             )
         except state_store.StateError as error:
             logger.warning("v2 job %s blocked bundle deferred: %s", job_id, error)
+        blocked_without_bundle = True
+    if blocked_without_bundle:
         current = state_store.load_job(dsn, job_id)
         if (
             current is not None

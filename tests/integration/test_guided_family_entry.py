@@ -189,7 +189,12 @@ from datacon.agents.analysis import RetryableAnalysisError  # noqa: E402
 
 
 def _raw_request(**exploration_overrides) -> dict:
-    """A guided request without parse_request, so out-of-ceiling values pass."""
+    """A guided request whose values may exceed the registry ceilings.
+
+    It still goes through ``contracts.parse_request`` (``store.submit`` only
+    takes a normalized request, S-3): the request contract bounds a value by
+    the request's own limits, the registry ceilings are checked at prepare.
+    """
     manifest = json.loads((FIXTURE_CASES / "manifest.json").read_text())
     exploration = {
         "mode": "guided",
@@ -199,13 +204,17 @@ def _raw_request(**exploration_overrides) -> dict:
         "max_fuzz_seconds": 60,
         **exploration_overrides,
     }
-    return {
-        "schema_version": 2,
-        "cve_id": manifest["cve_id"],
-        "target": {"kind": "source", "case_id": "fixture-c-parser", "goal": "fuzz"},
-        "limits": dict(manifest["limits"]),
-        "exploration": exploration,
-    }
+    return contracts.parse_request(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "cve_id": manifest["cve_id"],
+                "target": {"kind": "source", "case_id": "fixture-c-parser", "goal": "fuzz"},
+                "limits": dict(manifest["limits"]),
+                "exploration": exploration,
+            }
+        )
+    )
 
 
 def _case_root_copy(tmp_path, mutate=None) -> Path:
@@ -298,7 +307,9 @@ def test_prepare_block_on_an_unregistered_mutation_family_converges(
 
 
 @pytest.mark.parametrize(
-    "field,value", [("max_rounds", 99), ("max_total_seconds", 5000), ("max_fuzz_seconds", 899)]
+    # max_total_seconds: above the registered ceiling (900) yet within the
+    # request's execute_seconds (1200), so the request itself is valid.
+    "field,value", [("max_rounds", 99), ("max_total_seconds", 1200), ("max_fuzz_seconds", 899)]
 )
 def test_prepare_block_on_budgets_over_the_registered_ceiling(
     isolated_database, tmp_path, monkeypatch, field, value
@@ -605,6 +616,7 @@ def test_fixed_and_v1_submits_create_no_campaign(isolated_database):
     """
     fixed = _raw_request()
     fixed["exploration"] = {"mode": "fixed"}
+    fixed = contracts.parse_request(json.dumps(fixed))
     family_id = store.submit(isolated_database.dsn, fixed)["job_id"]
     assert [
         tuple(row)

@@ -4000,6 +4000,55 @@ def _verify_v2_registered_build_spec(
     _require_case_config_digest(case_config, plan)
 
 
+def _verify_v2_fixed_replay_only(
+    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+) -> None:
+    """A non-reuse (fixed) execution built no fuzz target (S-2).
+
+    Delta §5 (改9 增补): ``fixed_build_spec.outputs`` lists the replay
+    product alone, so the plan's BuildSpec must pass the same replay-only
+    rule as the freeze, and neither the bundle's build files nor a build
+    record's ``files.outputs``/``file_digests.outputs`` may carry a fuzzer.
+    Any of them fails closed as ``INVALID_MANIFEST``.
+    """
+    plan = _parse_json_file(data, "plan.json")
+    outputs_error = build_provenance.replay_only_outputs_error(plan.get("build_spec"))
+    if outputs_error is not None:
+        raise BundleError(
+            "INVALID_MANIFEST", f"a fixed execution plan is not replay-only: {outputs_error}"
+        )
+    for path in listed:
+        parts = PurePosixPath(path).parts
+        if (
+            len(parts) >= 3
+            and parts[0] == "build"
+            and parts[-1] == build_provenance.FUZZER_OUTPUT_NAME
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST", f"a fixed execution bundle must not ship a fuzzer: {path}"
+            )
+    for version in _REPLAY_VERSIONS:
+        relative = f"build/{version}/metadata.json"
+        if relative not in data:
+            continue
+        record = _parse_json_file(data, relative)
+        for key in ("files", "file_digests"):
+            block = record.get(key)
+            outputs = block.get("outputs") if isinstance(block, Mapping) else None
+            if not isinstance(outputs, Mapping):
+                continue
+            for name in outputs:
+                if (
+                    isinstance(name, str)
+                    and PurePosixPath(name).name == build_provenance.FUZZER_OUTPUT_NAME
+                ):
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        f"{relative} {key}.outputs of a fixed execution must not "
+                        f"list a fuzzer: {name}",
+                    )
+
+
 def _verify_v2_non_reuse(data: Mapping[str, bytes], bundle_kind: str) -> None:
     """A fixed/non-reuse plan and report must not claim a reused campaign."""
     plan = _parse_json_file(data, "plan.json")
@@ -4948,6 +4997,7 @@ def _verify_bundle_v2(
         # A non-reuse execution is the fixed round (T12 改9 增补): its plan
         # takes the registry's fixed_build_spec. Partial bundles included.
         _verify_v2_registered_build_spec(listed, data, field="fixed_build_spec")
+        _verify_v2_fixed_replay_only(listed, data)
     if bundle_kind == "execution":
         if manifest.get("reuse_origin") is not None:
             _verify_v2_reuse_plan(manifest, data)

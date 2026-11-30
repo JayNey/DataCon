@@ -3012,3 +3012,56 @@ def test_v2_pre_build_failed_bundle_in_writer_shape_verifies(tmp_path):
     verified = verify_bundle(root)
     assert verified.manifest["verdict"] == "FAILED"
     assert not any(path.startswith("build/") for path in verified.file_data)
+
+
+def _fixed_bundle_with_fuzzer(variant):
+    """A synthetic non-reuse (fixed) execution bundle carrying a fuzzer output."""
+    files = _base_files(execution=True, campaign=False)
+    if variant == "plan_build_spec":
+        spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
+        spec["outputs"] = ["build/parser", "build/fuzzer"]
+        plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+        files["metadata/case.json"] = (
+            "case_config",
+            bind_registry_case_config(plan, spec, field="fixed_build_spec"),
+        )
+        files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
+    elif variant == "bundle_file":
+        files["build/fixed/fuzzer"] = ("build_artifact", b"fuzzer\n")
+    else:  # build metadata files.outputs
+        metadata = {
+            "files": {"outputs": {"parser": "build/fixed/parser", "fuzzer": "build/fixed/fuzzer"}},
+            "file_digests": {"outputs": {"parser": DIGEST, "fuzzer": OTHER_DIGEST}},
+        }
+        files["build/fixed/metadata.json"] = (
+            "build_metadata",
+            json.dumps(metadata).encode() + b"\n",
+        )
+    return files
+
+
+@pytest.mark.parametrize("variant", ["plan_build_spec", "bundle_file", "files_outputs"])
+def test_v2_fixed_execution_with_a_fuzzer_output_is_invalid_manifest(tmp_path, variant):
+    """S-2 (T12 改9 增补): a non-reuse execution builds the replay parser alone.
+
+    A fuzzer output in ``plan.build_spec.outputs``, in the bundle's build
+    files or in a build record's ``files.outputs`` fails closed as
+    ``INVALID_MANIFEST``. The unmodified fixed bundle still verifies.
+    """
+    clean = _write_v2_bundle(
+        tmp_path,
+        _manifest("execution"),
+        _base_files(execution=True, campaign=False),
+        name="fixed-clean",
+    )
+    assert verify_bundle(clean).manifest["bundle_kind"] == "execution"
+    root = _write_v2_bundle(
+        tmp_path,
+        _manifest("execution"),
+        _fixed_bundle_with_fuzzer(variant),
+        name=f"fixed-fuzzer-{variant}",
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert "fuzzer" in str(caught.value), caught.value

@@ -600,6 +600,52 @@ def test_fixed_freeze_refuses_a_build_spec_that_is_not_the_registered_one(
     assert "fixed_build_spec" in (state.load_job(isolated_database.dsn, round_id)["last_error"] or "")
 
 
+def _guided_spec_as_fixed(document):
+    entry = document["cases"]["fixture-c-parser"]
+    entry["fixed_build_spec"] = json.loads(json.dumps(entry["build_spec"]))
+
+
+def test_fixed_build_spec_with_a_fuzzer_output_is_build_provenance_missing(
+    isolated_database, tmp_path, monkeypatch
+):
+    """S-2: ``fixed_build_spec.outputs`` lists the replay product alone.
+
+    Registering the guided BuildSpec (``outputs: [parser, fuzzer]``) as
+    ``fixed_build_spec`` fails the fixed freeze rule: round 1 and the family
+    are ``BLOCKED/BUILD_PROVENANCE_MISSING`` and archived, no plan, no
+    approval rows. The rule reads ``fixed_build_spec`` only: a guided prepare
+    under the same registry still reaches ``AWAITING_REVIEW``. Before the fix
+    the fixed round froze a plan and waited for review.
+    """
+    root = _case_root_copy(tmp_path, _guided_spec_as_fixed)
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, round_id = _submit(isolated_database, _fixed_request())
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(
+        isolated_database, family_id, round_id, "BUILD_PROVENANCE_MISSING", worker
+    )
+    assert _count(isolated_database, "SELECT count(*) FROM plans WHERE job_id = %s", round_id) == 0
+    assert "fuzzer" in (state.load_job(isolated_database.dsn, round_id)["last_error"] or "")
+
+    guided = _fixed_request()
+    guided["exploration"] = {
+        "mode": "guided",
+        "allowed_mutation_families": ["byte_flip"],
+        "max_rounds": 2,
+        "max_total_seconds": 900,
+        "max_fuzz_seconds": 60,
+    }
+    guided_family = UUID(store.submit(isolated_database.dsn, guided)["job_id"])
+    worker()
+    campaign = isolated_database.connection.execute(
+        "SELECT state FROM jobs WHERE parent_job_id = %s AND job_kind = 'campaign'",
+        (guided_family,),
+    ).fetchone()
+    assert campaign[0] == "AWAITING_REVIEW"
+
+
 @pytest.mark.parametrize(
     "field", ["shell_face_review", "shell_face_digest", "shell_recipe_digest"]
 )
@@ -817,6 +863,83 @@ def test_fixed_freeze_eio_on_the_snapshot_stays_retryable(
     assert len(calls) == 1, calls
 
 
+@pytest.mark.parametrize(
+    "exploration,expected",
+    [
+        (None, "fixed round 1"),
+        ({"mode": "fixed"}, "fixed round 1"),
+        ({"mode": "guided"}, None),
+        ({"mode": "bogus"}, None),
+    ],
+    ids=["omitted", "fixed", "guided", "bogus"],
+)
+def test_first_plan_kind_takes_round_one_only_from_a_fixed_request(exploration, expected):
+    """N-3: round 1 is a first plan only when the request's mode is fixed.
+
+    An omitted exploration block (or mode) is fixed; any other mode raises
+    StateError instead of preparing a fixed plan for it. Before the fix every
+    round 1 was taken as a fixed first plan. (No database needed.)
+    """
+    request = {"schema_version": 2}
+    if exploration is not None:
+        request["exploration"] = exploration
+    job = {"job_kind": "round", "round_no": 1, "request": request}
+    if expected is None:
+        with pytest.raises(state.StateError, match="not a fixed first plan"):
+            workflow._first_plan_kind(job)
+    else:
+        assert workflow._first_plan_kind(job).label == expected
+
+
+@pytest.mark.parametrize("kind", ["campaign", "round"])
+def test_first_plan_fail_closed_label_comes_from_the_claimed_row(
+    isolated_database, tmp_path, monkeypatch, kind
+):
+    """N-3: the fail-closed label is the claimed row's kind, not a reload.
+
+    An unexpected prepare error while the database is briefly unreadable
+    still ends the child ``FAILED/ANALYSIS_ERROR`` with its own label
+    (``campaign`` / ``fixed round 1``). Before the fix the fallback reloaded
+    the row, fell back to ``{}`` and labelled a campaign "fixed round 1".
+    """
+    database = isolated_database
+    run_root, root = _env(tmp_path, monkeypatch)
+    request = _fixed_request()
+    if kind == "campaign":
+        request["exploration"] = {
+            "mode": "guided",
+            "allowed_mutation_families": ["byte_flip"],
+            "max_rounds": 2,
+            "max_total_seconds": 900,
+            "max_fuzz_seconds": 60,
+        }
+    family_id = UUID(store.submit(database.dsn, request)["job_id"])
+    child_id = database.connection.execute(
+        "SELECT job_id FROM jobs WHERE parent_job_id = %s", (family_id,)
+    ).fetchone()[0]
+    real_load = workflow.state_store.load_job
+    raised = []
+
+    def _steps(*_args, **_kwargs):
+        raised.append("steps")
+        raise RuntimeError("unexpected prepare error (injected)")
+
+    def _load(dsn, job_id):
+        if raised == ["steps"]:
+            raised.append("load")
+            raise psycopg.OperationalError("database briefly unreadable (injected)")
+        return real_load(dsn, job_id)
+
+    monkeypatch.setattr(workflow, "_prepare_v2_first_plan_steps", _steps)
+    monkeypatch.setattr(workflow.state_store, "load_job", _load)
+    _worker_for(database, run_root, root)()
+    monkeypatch.setattr(workflow.state_store, "load_job", real_load)
+    child = state.load_job(database.dsn, child_id)
+    label = "campaign" if kind == "campaign" else "fixed round 1"
+    assert (child["state"], child["reason_code"]) == ("FAILED", "ANALYSIS_ERROR"), child
+    assert child["last_error"] == f"{label} preparation failed with RuntimeError", child
+
+
 # ---------------------------------------------------------------------------
 # 5. record_blocked failures: claim deferral and the recovery sweep
 # ---------------------------------------------------------------------------
@@ -936,6 +1059,114 @@ def test_fixed_blocked_round_sweep_alone_archives_an_expired_lease(
     assert _rows(isolated_database, family_id, round_id)[0][3] is True
     assert releases.active_slots() == 0
     _settled(isolated_database, family_id, round_id, worker)
+
+
+def _v1_request() -> dict:
+    manifest = _manifest()
+    return contracts.parse_request(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "cve_id": manifest["cve_id"],
+                "target": {
+                    "kind": "source",
+                    "case_id": "fixture-c-parser",
+                    "goal": "an independent v1 job",
+                },
+                "limits": manifest["limits"],
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("decision", ["reject", "expire"])
+def test_fixed_review_block_defers_while_its_round_bundle_write_fails(
+    isolated_database, tmp_path, monkeypatch, decision
+):
+    """S-1: a planned round 1 blocked by reject/expire never crashes the worker.
+
+    Its blocked bundle write fails three times. Each ``run_worker(once=True)``
+    returns normally: the plan-bound round sweep logs and defers the row, the
+    round and family stay unarchived, the family does not converge, round 1
+    stays in the D38 drain set, and an independent v1 job is still claimed in
+    the same worker. Once the write works both archive with the review reason;
+    another poll changes nothing. Before the fix ``run_worker`` raised
+    ``StateError: blocked bundle write failed (injected)``.
+    """
+    database = isolated_database
+    run_root, root = _env(tmp_path, monkeypatch)
+    family_id, round_id = _submit(database, _fixed_request())
+    worker = _worker_for(database, run_root, root)
+    worker()
+    assert _rows(database, family_id, round_id)[0][0] == "AWAITING_REVIEW"
+    fired = _flaky_record_blocked(monkeypatch, round_id, 4)
+    if decision == "reject":
+        reason = "REVIEW_REJECTED"
+        plan_row = state.get_plan(database.dsn, round_id)
+        try:
+            outcome = state.record_review(
+                database.dsn,
+                family_id,
+                plan_digest=plan_row["plan_digest"],
+                decision="reject",
+                reviewer_id="reviewer-01",
+            )
+        except state.StateError:
+            # The review's own post-commit archive hit the injected failure;
+            # the decision itself is committed (checked below).
+            pass
+        else:
+            assert outcome.status == "applied", outcome
+        assert _rows(database, family_id, round_id) == (
+            ("BLOCKED", reason, None, False),
+            ("BLOCKED", reason, None, False),
+        )
+    else:
+        reason = "REVIEW_EXPIRED"
+        database.connection.execute(
+            "UPDATE jobs SET review_deadline_at = clock_timestamp() - interval '1 second' "
+            "WHERE job_id IN (%s, %s) AND review_deadline_at IS NOT NULL",
+            (round_id, family_id),
+        )
+        database.connection.execute(
+            "UPDATE family_envelopes SET review_deadline_at = "
+            "clock_timestamp() - interval '1 second' WHERE family_id = %s",
+            (family_id,),
+        )
+    v1_id = UUID(store.submit(database.dsn, _v1_request())["job_id"])
+    releases = state.ReleaseStore(database.dsn)
+    worker = _worker_for(database, run_root, root, lease_seconds=1)
+    for _ in range(10):
+        if len(fired) >= 4:
+            break
+        worker()  # must not raise
+        time.sleep(1.1)
+        child, family = _rows(database, family_id, round_id)
+        if len(fired) < 4 and child[0] == "BLOCKED":
+            # Still failing: nothing archived, family not settled, drain set.
+            assert child == ("BLOCKED", reason, None, False), child
+            assert family == ("BLOCKED", reason, None, False), family
+            assert releases.active_slots() >= 1
+        if family[2] is not None:
+            assert child[2] == "archived", (child, family)
+    assert len(fired) == 4, fired
+    v1_state = state.load_job(database.dsn, v1_id)["state"]
+    assert v1_state != "QUEUED", "the v1 job was never claimed while the write failed"
+    for _ in range(6):
+        if _rows(database, family_id, round_id) == (
+            ("BLOCKED", reason, "archived", True),
+            ("BLOCKED", reason, "archived", True),
+        ):
+            break
+        worker()
+        time.sleep(1.1)
+    child, family = _rows(database, family_id, round_id)
+    assert child == ("BLOCKED", reason, "archived", True), child
+    assert family == ("BLOCKED", reason, "archived", True), family
+    # The v1 job waits for its own human review, which is not a drain slot.
+    assert state.load_job(database.dsn, v1_id)["state"] == "AWAITING_REVIEW"
+    assert releases.active_slots() == 0
+    _settled(database, family_id, round_id, worker)
 
 
 # ---------------------------------------------------------------------------

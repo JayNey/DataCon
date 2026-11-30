@@ -333,7 +333,13 @@ def claim_next(
               AND (
                   (job_kind = 'family'
                    AND state = 'BLOCKED'
-                   AND workflow_synced = false)
+                   AND workflow_synced = false
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs unarchived_child
+                       WHERE unarchived_child.parent_job_id = jobs.job_id
+                         AND unarchived_child.state = 'BLOCKED'
+                         AND unarchived_child.evidence_status IS NULL
+                   ))
                   OR (job_kind IN ('campaign', 'round')
                       AND (
                           state = 'BLOCKED'
@@ -508,7 +514,7 @@ def claim_next(
                       prepare_deadline_at, review_deadline_at,
                       execute_deadline_at, verdict, verdict_reason,
                       evidence_digest, evidence_path, evidence_status,
-                      evidence_error
+                      evidence_error, job_kind, round_no
             """,
             (
                 worker_id,
@@ -1376,15 +1382,26 @@ def unadmitted_round_children(
 
 
 def unarchived_blocked_families(dsn: str) -> list[dict[str, Any]]:
-    """v2 families that ended BLOCKED without their blocked bundle."""
+    """v2 families that ended BLOCKED without their blocked bundle.
+
+    A family whose child is still ``BLOCKED`` without its own blocked bundle
+    (for example a review reject/expiry whose child write failed, S-1) is
+    left out until that child is archived: children archive before their
+    family, and the family stays in the D38 drain set meanwhile. The v2
+    claim gate applies the same rule to family rows.
+    """
     with _connect(dsn) as connection:
         return [
             dict(row)
             for row in connection.execute(
-                "SELECT job_id, generation, reason_code, last_error FROM jobs "
-                "WHERE job_contract_version = 2 AND job_kind = 'family' "
-                "AND state = 'BLOCKED' AND evidence_status IS NULL "
-                "ORDER BY submitted_at, job_id"
+                "SELECT f.job_id, f.generation, f.reason_code, f.last_error "
+                "FROM jobs f "
+                "WHERE f.job_contract_version = 2 AND f.job_kind = 'family' "
+                "AND f.state = 'BLOCKED' AND f.evidence_status IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM jobs c "
+                "WHERE c.parent_job_id = f.job_id AND c.state = 'BLOCKED' "
+                "AND c.evidence_status IS NULL) "
+                "ORDER BY f.submitted_at, f.job_id"
             ).fetchall()
         ]
 
@@ -3051,9 +3068,14 @@ def _assert_envelope_not_expanded(
             )
         # Missing request ceilings are treated conservatively as their fixed
         # defaults rather than as "unlimited": an absent ceiling cannot widen.
+        # A fixed request's omitted total is its execute budget (delta :102),
+        # the same default workflow.fixed_envelope_for builds the envelope
+        # with; a guided request keeps the conservative 0.
         ceiling_defaults = {
             "max_rounds": 1,
-            "max_total_seconds": 0,
+            "max_total_seconds": (
+                _request_execute_seconds(request) if original_mode == "fixed" else 0
+            ),
             "max_fuzz_seconds": 0,
         }
         original_ceilings = {}
@@ -6627,10 +6649,14 @@ def expire_review(dsn: str, job_id: UUID, generation: int) -> bool:
                     "plan_digest": job["plan_digest"],
                 },
             )
+        # Child before family, as in record_review: a failed child write
+        # stops the post-commit archive before the family, which then waits
+        # for its child (unarchived_blocked_families and the claim gate).
+        pending_blocked.append((job_id, "REVIEW_EXPIRED", expiry_message))
+        if family_id is not None and family is not None:
             pending_blocked.append(
                 (family_id, "REVIEW_EXPIRED", expiry_message)
             )
-        pending_blocked.append((job_id, "REVIEW_EXPIRED", expiry_message))
         return True
 
 

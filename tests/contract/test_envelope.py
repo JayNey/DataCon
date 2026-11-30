@@ -561,3 +561,44 @@ def test_envelope_rejects_duplicate_signatures_and_int32_overflow():
     assert at_limit["max_rounds"] == max_int32
     assert at_limit["max_total_seconds"] == max_int32
     assert at_limit["max_fuzz_seconds"] == max_int32
+
+
+def _raw_fixed_request(execute_seconds: int) -> dict:
+    """A fixed v2 request with exploration={"mode": "fixed"} and no budget fields."""
+    return {
+        "schema_version": 2,
+        "cve_id": "CVE-2099-0001",
+        "target": {"kind": "source", "case_id": "fixture-c-parser", "goal": "replay"},
+        "limits": {
+            "prepare_seconds": 600,
+            "execute_seconds": execute_seconds,
+            "replay_seconds": 10,
+            "cpu": 2,
+            "memory_mib": 2048,
+            "pids": 128,
+            "scratch_mib": 512,
+        },
+        "exploration": {"mode": "fixed"},
+    }
+
+
+def test_fixed_ceiling_recheck_defaults_max_total_seconds_to_execute_seconds():
+    """S-3: a fixed request without ``max_total_seconds`` caps at execute_seconds.
+
+    Delta :102: the omitted fixed total is ``limits.execute_seconds``, as
+    ``workflow.fixed_envelope_for`` builds it. ``_assert_envelope_not_expanded``
+    accepts 600 and refuses 601 for ``execute_seconds=600``. Before the fix it
+    took the omitted ceiling as 0 and refused 600.
+    """
+    request = _raw_fixed_request(600)
+
+    def envelope(total: int) -> dict:
+        return contracts.fixed_envelope(
+            harness_digest="sha256:" + "1" * 64,
+            accepted_signature_set=[dict(SIGNATURE)],
+            max_total_seconds=total,
+        )
+
+    state._assert_envelope_not_expanded(envelope(600), request)
+    with pytest.raises(state.StateError, match="max_total_seconds 601 exceeds"):
+        state._assert_envelope_not_expanded(envelope(601), request)

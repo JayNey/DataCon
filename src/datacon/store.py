@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from datacon import state
+from datacon import contracts, state
 
 
 def initial_state(request: dict) -> tuple[str, str | None]:
@@ -21,6 +22,29 @@ def initial_state(request: dict) -> tuple[str, str | None]:
     return "QUEUED", None
 
 
+def _require_normalized_v2(request: dict) -> None:
+    """Refuse a v2 request that is not exactly ``contracts.parse_request``'s output.
+
+    The CLI and release paths always submit a parsed request; a direct Python
+    caller must too. Re-validating with the contract's own parser (rather than
+    a second rule set here) rejects an unknown ``exploration.mode``, missing
+    ``limits`` or an unfilled ``exploration`` block before anything is
+    written, so a family never gets a first child no worker can claim or a
+    ceiling the envelope recheck reads differently (S-3).
+    """
+    try:
+        normalized = contracts.parse_request(json.dumps(request, allow_nan=False))
+    except (TypeError, ValueError) as error:
+        raise contracts.InvalidRequest(
+            f"store.submit requires a valid v2 request: {error}"
+        ) from error
+    if normalized != request:
+        raise contracts.InvalidRequest(
+            "store.submit requires a normalized v2 request "
+            "(the output of contracts.parse_request)"
+        )
+
+
 def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> dict:
     """Insert the v2 family row and return its identity and initial state.
 
@@ -29,7 +53,9 @@ def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> di
     is frozen later by the worker's v2 prepare entry, so this path must not
     depend on ``initial_state`` nor write a plan. Binary targets remain structurally valid but outside the MVP scope;
     they get the same family identity, archived as BLOCKED like a v1 submit.
+    The request must already be normalized (``_require_normalized_v2``).
     """
+    _require_normalized_v2(request)
     family_id = uuid4()
     binary = request["target"]["kind"] == "binary"
     job_state = "BLOCKED" if binary else "AGGREGATING"

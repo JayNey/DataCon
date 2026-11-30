@@ -378,11 +378,12 @@ class CaseRegistry:
         ``build_spec_field`` names the BuildSpec the caller will freeze:
         ``build_spec`` for the guided campaign (parser + fuzzer) and
         ``fixed_build_spec`` for the fixed round 1 (parser only, delta §5 改9
-        增补). Only that one is checked, so a registration error in the other
-        mode's BuildSpec never blocks this one.
+        增补; its ``outputs`` must not name a ``fuzzer``). Only that one is
+        checked, so a registration error in the other mode's BuildSpec never
+        blocks this one.
 
-        Run by the v2 paths alone (``workflow._campaign_draft`` and the
-        ``freeze_plan`` re-check), so one case's registration error never
+        Run by the v2 paths alone (``workflow._campaign_draft``,
+        ``workflow._fixed_round_draft`` and the ``freeze_plan`` re-check), so one case's registration error never
         affects other cases or v1 (delta §5, P2 #73 R5-B1). A registered
         BuildSpec must pass the freeze rules; a failure keeps the rules' own
         reason code (``BUILD_PROVENANCE_MISSING``), never ``MATERIAL_MISSING``.
@@ -402,6 +403,18 @@ class CaseRegistry:
                     f"case {case_id} {build_spec_field} is invalid: "
                     f"{decision.error_detail}",
                 )
+            if build_spec_field == "fixed_build_spec":
+                # Delta §5 (改9 增补): the fixed BuildSpec lists the replay
+                # product alone; the guided build_spec is not checked here.
+                outputs_error = build_provenance.replay_only_outputs_error(
+                    definition.entry[build_spec_field]
+                )
+                if outputs_error is not None:
+                    raise CaseConfigurationError(
+                        build_provenance.BUILD_PROVENANCE_MISSING,
+                        f"case {case_id} {build_spec_field} is invalid: "
+                        f"{outputs_error}",
+                    )
         # P2 #73 R5-B2: v2 only, digest first (DIGEST_MISMATCH), then object
         # (SNAPSHOT_UNREADABLE), then source (SOURCE_CONFLICT).
         _require_snapshot_source(
