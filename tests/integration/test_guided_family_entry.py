@@ -678,6 +678,8 @@ _SNAPSHOT_FAULTS = {
     "digest_mismatch": "DIGEST_MISMATCH",
     # P2 #73 R5-B2: valid JSON, registered digest, not an object.
     "non_object": "SNAPSHOT_UNREADABLE",
+    # P2 #73 R5-S1: the snapshot is a symlink (to a copy inside the case).
+    "symlink": "SNAPSHOT_UNREADABLE",
 }
 
 
@@ -700,6 +702,11 @@ def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
     elif fault == "non_object":
         advisory.write_bytes(b"[]")
         _register_advisory_digest(root)
+    elif fault == "symlink":
+        real = root / "real-advisory.json"
+        real.write_bytes(advisory.read_bytes())
+        advisory.unlink()
+        advisory.symlink_to(real)
     else:
         # Still the same JSON document (same sources), different bytes.
         advisory.write_bytes(advisory.read_bytes() + b"\n")

@@ -524,6 +524,37 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
     empty = _case_root("empty", lambda path: path.write_bytes(b""))
     assert _class_of(empty) == ("MATERIAL_MISSING", "EMPTY_CONTENT")
 
+    # R5-S1: a symlinked snapshot is SNAPSHOT_UNREADABLE whether it points at
+    # a file inside the case directory or outside it (ac8745f: no sub-reason,
+    # resolve_inside's ValueError was turned into a bare MATERIAL_MISSING).
+    def _symlink_to(target_of):
+        def write(path):
+            target = target_of(path)
+            target.write_bytes(path.read_bytes())
+            path.unlink()
+            path.symlink_to(target)
+
+        return write
+
+    inside = _case_root(
+        "symlink-inside", _symlink_to(lambda path: path.with_name("real-advisory.json"))
+    )
+    assert _class_of(inside) == ("MATERIAL_MISSING", "SNAPSHOT_UNREADABLE")
+    outside = _case_root(
+        "symlink-outside",
+        _symlink_to(lambda path: tmp_path / "outside-advisory.json"),
+    )
+    assert _class_of(outside) == ("MATERIAL_MISSING", "SNAPSHOT_UNREADABLE")
+    # A path ValueError that involves no symlink keeps its class (no sub-reason).
+    with pytest.raises(CaseConfigurationError) as caught:
+        cases_module._read_snapshot_bytes(
+            tmp_path / "symlink-inside", "fixture-c-parser", "../escape.json"
+        )
+    assert (caught.value.reason_code, caught.value.sub_reason) == (
+        "MATERIAL_MISSING",
+        None,
+    )
+
     # The fixed snapshot's size cap is the online wire cap, not the 64 MiB
     # material cap: anything above MAX_WIRE_BYTES is SIZE_LIMIT_EXCEEDED.
     size = (CASES / "advisory.json").stat().st_size

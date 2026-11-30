@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import errno
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 from typing import Any
 
@@ -549,6 +549,25 @@ _NOT_A_REGULAR_FILE_ERRNOS = frozenset(
 )
 
 
+def _has_symlink_component(root: Path, relative: str) -> bool:
+    """Whether ``root/relative`` or one of its parents below ``root`` is a symlink."""
+    try:
+        text = jsonutil.safe_relative_path(relative, "material path")
+    except ValueError:
+        return False
+    current = root
+    for part in PurePosixPath(text).parts:
+        if part == ".":
+            continue
+        current = current / part
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return False
+    return False
+
+
 def _open_snapshot(path: Path) -> int:
     """Open the fixed snapshot read-only without following or blocking."""
     return os.open(
@@ -590,7 +609,19 @@ def _read_snapshot_bytes(
     try:
         path = jsonutil.resolve_inside(material_root, relative)
     except ValueError as error:
-        raise CaseConfigurationError("MATERIAL_MISSING", str(error)) from error
+        # P2 #73 R5-S1: a symlinked snapshot (or parent) is "not a regular
+        # file" (§10 SNAPSHOT_UNREADABLE) wherever it points; resolve_inside
+        # refuses it before O_NOFOLLOW could. Other path errors keep their
+        # class without a sub-reason.
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            str(error),
+            sub_reason=(
+                "SNAPSHOT_UNREADABLE"
+                if _has_symlink_component(material_root, relative)
+                else None
+            ),
+        ) from error
     data: bytes | None = None
     try:
         descriptor = _open_snapshot(path)
