@@ -22,8 +22,6 @@ from datacon.verdict import RunObservation, VerdictPolicy, decide_verdict
 
 from test_build_spec_execution import (
     FIXTURE_CASES,
-    _cmake_compile_commands_bytes,
-    _cmake_spec,
     _configure_isolated_roots,
     _FakeSandbox,
     _InMemoryState,
@@ -31,6 +29,9 @@ from test_build_spec_execution import (
 )
 
 CAMPAIGN_OUTPUTS = ["parser", "fuzzer"]
+# The fixture build's reviewed shell face (both versions, normalized); the
+# registered build_spec's shell_face_digest is its digest.
+FIXTURE_SHELL_FACE = b"datacon-build-runner: warning: chmod -R u+w /work failed\n"
 FACE_FLAGS = ["-fsanitize=address", "-g", "-O1", "-I../include", "-D_GNU_SOURCE"]
 
 
@@ -121,12 +122,14 @@ def guided_campaign_plan(
     Shared with the postgres worker coordinates: the fixture case's real
     materials, the reviewed shim pair and the registered seed corpus.
     """
+    registry = json.loads((FIXTURE_CASES / "registry.json").read_text())
     job, plan, _plan_digest, review = _setup_fixture_plan_and_job(
         version=2,
         build_spec=(
             deepcopy(build_spec)
             if build_spec is not None
-            else _cmake_spec(outputs=list(CAMPAIGN_OUTPUTS))
+            # The campaign plan's BuildSpec is the registered one (delta §5).
+            else deepcopy(registry["cases"]["fixture-c-parser"]["build_spec"])
         ),
         round_no=None,
         job_kind="campaign",
@@ -205,11 +208,8 @@ def _sandbox(setup, *, crashes: tuple[bytes, ...] = ()) -> _FakeCampaignSandbox:
         clock=setup["clock"],
         image_digest=setup["plan"]["image_digest"],
         build_recipe_digest=setup["plan"]["build_recipe_digest"],
-        faces={
-            version: _cmake_compile_commands_bytes(flags=list(FACE_FLAGS))
-            for version in ("vulnerable", "fixed")
-        },
-        face_name="compile_commands.json",
+        faces={version: FIXTURE_SHELL_FACE for version in ("vulnerable", "fixed")},
+        face_name="shell-face.log",
     )
 
 
@@ -595,3 +595,122 @@ def test_crash_seed_record_rejects_traversal_unknown_fields_and_oversize():
             fuzz_log_digest=good["fuzz_log_digest"],
             rng_seed=7,
         )
+
+
+def test_campaign_bundle_build_spec_is_bound_to_the_registry_entry(tmp_path, monkeypatch):
+    """P2 #73 S2: verify_bundle refuses a plan/case.json BuildSpec disagreement."""
+    import hashlib as _hashlib
+
+    setup = _campaign_setup(tmp_path, monkeypatch)
+    result = _run(setup, _sandbox(setup))
+    assert result.state == "COMPLETED", result
+    evidence.verify_bundle(result.evidence_path)
+
+    def _tampered_copy(name, relative, mutate):
+        copy = tmp_path / name
+        shutil.copytree(result.evidence_path, copy)
+        for path in copy.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        target = copy / relative
+        document = json.loads(target.read_text())
+        mutate(document)
+        data = jsonutil.canonical_bytes(document) + b"\n"
+        target.write_bytes(data)
+        manifest = json.loads((copy / "manifest.json").read_text())
+        for entry in manifest["files"]:
+            if entry["path"] == relative:
+                entry["sha256"] = _hashlib.sha256(data).hexdigest()
+                entry["size_bytes"] = len(data)
+        (copy / "manifest.json").write_bytes(
+            evidence.canonical_manifest_bytes(manifest) + b"\n"
+        )
+        return copy
+
+    def _forge_case(document):
+        document["case_config"]["registry_entry"]["build_spec"]["env"] = {
+            "CC": "clang",
+            "CFLAGS": "-O3",
+        }
+
+    def _forge_plan(document):
+        document["build_spec"]["env"] = {"CC": "clang", "CFLAGS": "-O3"}
+
+    for name, relative, mutate in (
+        ("forged-case", "metadata/case.json", _forge_case),
+        ("forged-plan", "plan.json", _forge_plan),
+    ):
+        with pytest.raises(evidence.BundleError):
+            evidence.verify_bundle(_tampered_copy(name, relative, mutate))
+    # The forged case.json alone is caught by the new registry binding.
+    with pytest.raises(evidence.BundleError, match="registry entry build_spec"):
+        evidence.verify_bundle(
+            _tampered_copy("forged-case-only", "metadata/case.json", _forge_case)
+        )
+    assert_registry_binding_fails_closed(result.evidence_path, tmp_path / "r5-b3")
+
+
+def _tampered_bundle(source, copy, relative, mutate):
+    """Copy ``source`` and rewrite (``mutate`` returns the document) or drop
+    ``relative``, keeping the manifest's own sha/size entries consistent."""
+    import hashlib as _hashlib
+
+    shutil.copytree(source, copy)
+    for path in copy.rglob("*"):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    target = copy / relative
+    if mutate is None:
+        target.unlink()
+        manifest["files"] = [
+            entry for entry in manifest["files"] if entry["path"] != relative
+        ]
+    else:
+        document = json.loads(target.read_text())
+        mutate(document)
+        data = jsonutil.canonical_bytes(document) + b"\n"
+        target.write_bytes(data)
+        for entry in manifest["files"]:
+            if entry["path"] == relative:
+                entry["sha256"] = _hashlib.sha256(data).hexdigest()
+                entry["size_bytes"] = len(data)
+    (copy / "manifest.json").write_bytes(
+        evidence.canonical_manifest_bytes(manifest) + b"\n"
+    )
+    return copy
+
+
+def assert_registry_binding_fails_closed(bundle, workdir):
+    """P2 #73 R5-B3: a guided bundle's registry binding is fail-closed.
+
+    Delta §5 (改9 增补): verify_bundle binds a campaign or reuse validation
+    bundle's ``metadata/case.json`` to ``plan.case_config_digest`` and its
+    ``registry_entry.build_spec`` to ``plan.build_spec``. Dropping the
+    BuildSpec, the registry entry or the case.json file, or editing any other
+    case_config field, is a BundleError; ac8745f accepted the first two (and
+    never compared case.json with plan.case_config_digest).
+    """
+    evidence.verify_bundle(bundle)
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    def _drop_build_spec(document):
+        document["case_config"]["registry_entry"].pop("build_spec")
+
+    def _drop_registry_entry(document):
+        document["case_config"].pop("registry_entry")
+
+    def _other_field(document):
+        document["case_config"]["registry_entry"]["advisory"]["license"] = "MIT"
+
+    expected = {
+        "drop-build-spec": ("INVALID_MANIFEST", _drop_build_spec),
+        "drop-registry-entry": ("INVALID_MANIFEST", _drop_registry_entry),
+        "drop-case-json": ("INVALID_MANIFEST", None),
+        "other-field": ("DIGEST_MISMATCH", _other_field),
+    }
+    for name, (reason, mutate) in expected.items():
+        copy = _tampered_bundle(
+            bundle, workdir / name, "metadata/case.json", mutate
+        )
+        with pytest.raises(evidence.BundleError) as caught:
+            evidence.verify_bundle(copy)
+        assert caught.value.reason_code == reason, (name, caught.value)

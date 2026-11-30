@@ -17,6 +17,7 @@ from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from datacon import build_provenance
 from datacon import contracts
 from datacon import evidence
 from datacon import execution
@@ -139,6 +140,7 @@ def _block_job(
     message: str,
     state: str = "BLOCKED",
     event_type: str = "blocked",
+    audit_detail: Mapping[str, Any] | None = None,
 ) -> None:
     """Commit a block and, when it is a terminal business block, archive it."""
     state_store.block_job(
@@ -149,6 +151,7 @@ def _block_job(
         message=message,
         state=state,
         event_type=event_type,
+        audit_detail=audit_detail,
     )
     if state == "BLOCKED" and reason_code in _BLOCKED_EVIDENCE_REASONS:
         execution.record_blocked(
@@ -521,6 +524,11 @@ def build_graph(
                         generation=job["generation"],
                         reason_code=error.reason_code,
                         message=error.message,
+                        audit_detail=(
+                            {"sub_reason": error.sub_reason}
+                            if error.sub_reason
+                            else None
+                        ),
                     )
                     return {}
                 except (
@@ -1347,6 +1355,589 @@ def advance_family_transitions(
     return advanced
 
 
+# ---------------------------------------------------------------------------
+# T12 (改9 增补): the guided family entry. A guided submit queues the campaign
+# child; the worker prepares it here (offline analysis → campaign plan +
+# envelope from the case registry → frozen, awaiting the human review).
+# ---------------------------------------------------------------------------
+
+
+def guided_envelope_for(request: Mapping[str, Any], case: Any, ceilings: Mapping[str, Any], *, image_digest: str) -> dict[str, Any]:
+    """Build the first guided envelope from the case registry and the request.
+
+    Everything an operator must not free-type (seed corpus, fuzz image,
+    {harness, fuzz_shim} pair, signature set, mutation limits, predicate
+    version) comes from the registry; the request only narrows the mutation
+    families, rounds and budgets. ``freeze_plan`` re-checks that the result
+    never widens either side.
+    """
+    exploration = request.get("exploration") or {}
+    manifest = case.manifest
+    materials = manifest["materials"]
+    entries = fuzz_rules.registered_seed_corpus(
+        ceilings, manifest_case=case.manifest_case, materials=materials
+    )
+    harness_digest = fuzz_rules.guided_harness_digest(
+        materials[manifest["harness"]], fuzz_rules.FUZZ_SHIM_REVIEWED_DIGEST
+    )
+    families = list(exploration.get("allowed_mutation_families") or [])
+    limits = ceilings.get("mutation_limits")
+    if not isinstance(limits, Mapping):
+        raise ValueError("the case registry declares no mutation_limits")
+
+    def _bounded(field: str) -> int:
+        requested = exploration.get(field)
+        ceiling = ceilings.get(field)
+        if type(requested) is not int:
+            if type(ceiling) is not int:
+                raise ValueError(f"neither the request nor the registry sets {field}")
+            return ceiling
+        if type(ceiling) is int and requested > ceiling:
+            raise ValueError(f"exploration.{field} exceeds the registered ceiling")
+        return requested
+
+    return contracts.guided_envelope(
+        allowed_mutation_families=families,
+        mutation_limits=dict(limits),
+        seed_corpus_digest=fuzz_rules.seed_corpus_digest(entries),
+        toolchain_image_digest=image_digest,
+        harness_digest=harness_digest,
+        max_rounds=_bounded("max_rounds"),
+        max_total_seconds=_bounded("max_total_seconds"),
+        max_fuzz_seconds=_bounded("max_fuzz_seconds"),
+        accepted_signature_set=[dict(item) for item in ceilings["accepted_signature_set"]],
+    )
+
+
+def campaign_plan_for(
+    analysis_plan: Mapping[str, Any],
+    *,
+    family_id: str,
+    envelope: Mapping[str, Any],
+    build_spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Turn the offline analysis plan into the family's first (campaign) plan.
+
+    ``plan.intel.sources`` stays the analysis's own list: the case registry
+    guarantees at load that the registered ``source_url`` is one of them.
+    """
+    plan = deepcopy(dict(analysis_plan))
+    plan.update(
+        {
+            "schema_version": contracts.SCHEMA_VERSION_V2,
+            "family_id": family_id,
+            "parent_job_id": family_id,
+            "round_no": None,
+            "parent_approval_digest": None,
+            "envelope_digest": contracts.envelope_digest(envelope),
+            "harness_digest": envelope["harness_digest"],
+            "build_ref": None,
+            "build_spec": deepcopy(dict(build_spec)),
+            "compile_flags": list(build_spec["declared_compile_flags"]),
+            "experiment_digest": None,
+            "build_provenance_rules_version": build_provenance.RULES_VERSION,
+            "build_recipe_digest": jsonutil.digest_json(dict(build_spec)),
+            "inputs": None,
+        }
+    )
+    contracts.plan_digest(plan)
+    return plan
+
+
+V2_PREPARE_STEP = "v2.campaign.analysis"
+V2_PREPARE_MAX_ATTEMPTS = 2
+
+
+def _converge_after_prepare_block(dsn: str, *, run_root: str | None) -> None:
+    """Converge families whose first child just ended before any approval.
+
+    The worker sweep does the same on every poll; calling it right away lets
+    the family reach the child's terminal in the same poll (P2 #73 B1).
+    """
+    sweep = state_store.converge_families_detailed(dsn)
+    if sweep.terminated:
+        recover_unarchived_blocked_families(dsn, run_root=run_root)
+
+
+def recover_unarchived_blocked_campaigns(
+    dsn: str, *, run_root: str | None = None
+) -> int:
+    """Archive campaigns blocked before their first approval without a bundle.
+
+    P2 #73 R5-S3: a failed ``record_blocked`` after a prepare-time block
+    leaves the campaign ``BLOCKED`` with ``evidence_status IS NULL``. Once
+    its lease expired this sweep archives it idempotently (before
+    ``converge_families``, which waits for it); the claim path then
+    finalizes it. A write that fails again is retried on the next poll.
+    """
+    archived = 0
+    for row in state_store.unarchived_blocked_campaign_children(dsn):
+        try:
+            if execution.record_blocked(
+                dsn,
+                row["job_id"],
+                reason_code=row.get("reason_code") or "INVALID_STATE",
+                message=row.get("last_error") or "campaign blocked",
+                generation=row["generation"],
+                run_root=run_root,
+            ):
+                archived += 1
+        except state_store.StateError as error:
+            logger.warning(
+                "campaign %s blocked bundle deferred: %s", row["job_id"], error
+            )
+    return archived
+
+
+def recover_unarchived_blocked_families(
+    dsn: str, *, run_root: str | None = None
+) -> int:
+    """Archive the blocked bundle of every v2 family left BLOCKED without one.
+
+    A family that ends BLOCKED through ``converge_families`` (for example its
+    campaign was blocked before the first approval) gets its blocked bundle
+    here, idempotently, so a crash between convergence and archiving heals on
+    the next poll and the 007 evidence CHECK always holds.
+    """
+    archived = 0
+    for row in state_store.unarchived_blocked_families(dsn):
+        try:
+            if execution.record_blocked(
+                dsn,
+                row["job_id"],
+                reason_code=row.get("reason_code") or "INVALID_STATE",
+                message=row.get("last_error") or "family blocked",
+                generation=row["generation"],
+                run_root=run_root,
+            ):
+                archived += 1
+        except state_store.StateError as error:
+            logger.warning("family %s blocked bundle deferred: %s", row["job_id"], error)
+            continue
+        # P2 #73 R5-S4: only an archived family leaves the drain set.
+        state_store.settle_archived_blocked_family(dsn, row["job_id"])
+    return archived
+
+
+def _prepare_v2_campaign(
+    dsn: str,
+    claimed: Mapping[str, Any],
+    *,
+    case_root: str | None,
+    run_root: str | None,
+) -> dict[str, Any]:
+    """Freeze the guided campaign plan and its envelope; never raises.
+
+    Aligned with the v1 prepare node: the prepare deadline is checked before
+    each analysis attempt, analysis attempts are recorded and capped at
+    ``V2_PREPARE_MAX_ATTEMPTS`` across generations, a frozen plan or a
+    persisted draft is reused on re-entry, and any unexpected error fails
+    closed (``FAILED/ANALYSIS_ERROR``). Every terminal also converges the
+    family (P2 #73 B1/B2).
+    """
+    job_id = claimed["job_id"]
+    generation = claimed["generation"]
+    try:
+        return _prepare_v2_campaign_steps(
+            dsn, job_id, generation, case_root=case_root, run_root=run_root
+        )
+    except state_store.StaleGeneration:
+        return _prepare_result(dsn, job_id, "stale")
+    except (psycopg.OperationalError, psycopg.InterfaceError) as error:
+        # A transient database error outside the analysis is not a verdict on
+        # the campaign: leave it PREPARING; the lease expires and a later
+        # claim re-enters under the same deadline and attempt cap.
+        logger.warning("v2 campaign prepare for %s will retry: %r", job_id, error)
+        # The retries stay bounded by the prepare deadline: once it passed,
+        # the campaign ends BLOCKED/DEADLINE_EXCEEDED (and the family with it).
+        try:
+            expired = state_store.prepare_deadline_passed(
+                dsn, job_id, generation=generation
+            )
+        except (state_store.StateError, psycopg.Error):
+            expired = False
+        if expired:
+            return _prepare_terminal(
+                dsn,
+                job_id,
+                generation,
+                state="BLOCKED",
+                reason_code="DEADLINE_EXCEEDED",
+                message="preparation deadline passed while the database was unavailable",
+                run_root=run_root,
+            )
+        return _prepare_result(dsn, job_id, "retry")
+    except Exception as error:  # noqa: BLE001 - fail closed, never escape run_worker
+        logger.warning("v2 campaign prepare for %s failed: %r", job_id, error)
+        return _prepare_terminal(
+            dsn,
+            job_id,
+            generation,
+            state="FAILED",
+            reason_code="ANALYSIS_ERROR",
+            message=f"campaign preparation failed with {type(error).__name__}",
+            run_root=run_root,
+        )
+
+
+def _prepare_result(dsn: str, job_id: UUID, workflow_state: str) -> dict[str, Any]:
+    try:
+        current = state_store.load_job(dsn, job_id)
+    except (state_store.StateError, psycopg.Error):
+        current = None
+    return {
+        "processed": 1,
+        "job_id": str(job_id),
+        "state": current["state"] if current else None,
+        "workflow": workflow_state,
+    }
+
+
+def _prepare_terminal(
+    dsn: str,
+    job_id: UUID,
+    generation: int,
+    *,
+    state: str,
+    reason_code: str,
+    message: str,
+    run_root: str | None,
+    audit_detail: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """End the campaign before its first approval and converge its family."""
+    try:
+        state_store.block_job(
+            dsn,
+            job_id,
+            generation=generation,
+            reason_code=reason_code,
+            message=message,
+            state=state,
+            event_type="blocked" if state == "BLOCKED" else "failed",
+            audit_detail=audit_detail,
+        )
+    except state_store.StaleGeneration:
+        return _prepare_result(dsn, job_id, "stale")
+    except (state_store.StateError, psycopg.Error) as error:
+        logger.warning("campaign %s terminal write failed: %s", job_id, error)
+        return _prepare_result(dsn, job_id, "retry")
+    try:
+        if state == "BLOCKED":
+            # One archive, with the worker's run_root (no orphan bundle).
+            execution.record_blocked(
+                dsn,
+                job_id,
+                reason_code=reason_code,
+                message=message,
+                generation=generation,
+                run_root=run_root,
+            )
+        state_store.finalize_workflow(dsn, job_id, generation)
+        _converge_after_prepare_block(dsn, run_root=run_root)
+    except (state_store.StateError, psycopg.Error) as error:
+        # The worker sweeps (blocked-bundle recovery, family convergence)
+        # finish this idempotently on the next poll.
+        logger.warning("campaign %s convergence deferred: %s", job_id, error)
+    return _prepare_result(dsn, job_id, state.lower())
+
+
+def _prepare_v2_campaign_steps(
+    dsn: str,
+    job_id: UUID,
+    generation: int,
+    *,
+    case_root: str | None,
+    run_root: str | None,
+) -> dict[str, Any]:
+    job = state_store.load_job(dsn, job_id)
+    if job is None:
+        return _prepare_result(dsn, job_id, "stale")
+
+    def _terminal(state: str, reason: str, message: str, **kwargs: Any) -> dict[str, Any]:
+        return _prepare_terminal(
+            dsn,
+            job_id,
+            generation,
+            state=state,
+            reason_code=reason,
+            message=message,
+            run_root=run_root,
+            **kwargs,
+        )
+
+    def _awaiting() -> dict[str, Any]:
+        try:
+            state_store.finalize_workflow(dsn, job_id, generation)
+        except state_store.StateError:
+            pass
+        return _prepare_result(dsn, job_id, "awaiting_review")
+
+    # Re-entry after freeze_plan: never analyse again or write a second
+    # envelope; only reconcile the review state and release the lease.
+    if state_store.get_plan(dsn, job_id) is not None:
+        state_store.ensure_awaiting_review(dsn, job_id, generation=generation)
+        return _awaiting()
+
+    # P2 #73 R5-S2: an attempt left ``started`` by an interrupted earlier
+    # generation is closed as an infrastructure error, so it is counted once
+    # and never stays open.
+    state_store.close_abandoned_attempts(
+        dsn,
+        job_id,
+        generation=generation,
+        stage="prepare",
+        step_key=V2_PREPARE_STEP,
+    )
+    history = state_store.attempts_for_step_across_generations(
+        dsn, job_id, stage="prepare", step_key=V2_PREPARE_STEP
+    )
+    # A deterministic outcome closed before its terminal write is replayed
+    # as is: no second analysis, no attempt charged, no FAILED rewrite.
+    recorded = next(
+        (
+            row["result"]
+            for row in history
+            if row["status"] == "completed" and _is_terminal_outcome(row.get("result"))
+        ),
+        None,
+    )
+    if recorded is not None:
+        return _terminal(
+            recorded["state"],
+            recorded["reason_code"],
+            recorded["message"],
+            audit_detail=(
+                {"sub_reason": recorded["sub_reason"]}
+                if recorded.get("sub_reason")
+                else None
+            ),
+        )
+    draft = next(
+        (
+            row["result"]
+            for row in history
+            if row["status"] == "completed" and isinstance(row.get("result"), dict)
+        ),
+        None,
+    )
+    attempts_used = sum(
+        1 for row in history if row["status"] in ("infra_error", "completed")
+    )
+
+    def _deterministic(
+        attempt_no: int, reason: str, message: str, sub_reason: str | None = None
+    ) -> dict[str, Any]:
+        """Close the attempt with its outcome, then write the terminal."""
+        state_store.record_attempt(
+            dsn,
+            job_id,
+            stage="prepare",
+            step_key=V2_PREPARE_STEP,
+            attempt_no=attempt_no,
+            generation=generation,
+            input_digest=None,
+            status="completed",
+            result=_terminal_outcome("BLOCKED", reason, message, sub_reason),
+        )
+        return _terminal(
+            "BLOCKED",
+            reason,
+            message,
+            audit_detail={"sub_reason": sub_reason} if sub_reason else None,
+        )
+
+    def _next_attempt_no() -> int:
+        # The freeze outcome gets its own attempt row: the draft's is final.
+        return max((row["attempt_no"] for row in history), default=0) + 1
+
+    while draft is None:
+        if state_store.prepare_deadline_passed(dsn, job_id, generation=generation):
+            return _terminal(
+                "BLOCKED",
+                "DEADLINE_EXCEEDED",
+                "preparation deadline passed before the campaign plan was frozen",
+            )
+        if attempts_used >= V2_PREPARE_MAX_ATTEMPTS:
+            return _terminal(
+                "FAILED",
+                "ANALYSIS_ERROR",
+                "campaign analysis consumed both attempts without a plan",
+            )
+        attempts_used += 1
+        attempt_no = max((row["attempt_no"] for row in history), default=0) + 1
+        history.append({"attempt_no": attempt_no})
+        if not state_store.record_attempt(
+            dsn,
+            job_id,
+            stage="prepare",
+            step_key=V2_PREPARE_STEP,
+            attempt_no=attempt_no,
+            generation=generation,
+            input_digest=None,
+            status="started",
+        ):
+            return _prepare_result(dsn, job_id, "stale")
+        try:
+            draft = _campaign_draft(job, case_root=case_root)
+        except AnalysisBlocked as error:
+            return _deterministic(
+                attempt_no, error.reason_code, error.message, error.sub_reason
+            )
+        except (
+            RetryableAnalysisError,
+            TransientSourceToolError,
+            TransientCaseError,
+            psycopg.OperationalError,
+            psycopg.InterfaceError,
+        ) as error:
+            state_store.record_attempt(
+                dsn,
+                job_id,
+                stage="prepare",
+                step_key=V2_PREPARE_STEP,
+                attempt_no=attempt_no,
+                generation=generation,
+                input_digest=None,
+                status="infra_error",
+                result={"error": type(error).__name__},
+            )
+            continue
+        except CaseConfigurationError as error:
+            return _deterministic(
+                attempt_no,
+                error.reason_code,
+                error.message,
+                getattr(error, "sub_reason", None),
+            )
+        except _CampaignPolicyDenied as error:
+            return _deterministic(attempt_no, "POLICY_DENIED", str(error))
+        state_store.record_attempt(
+            dsn,
+            job_id,
+            stage="prepare",
+            step_key=V2_PREPARE_STEP,
+            attempt_no=attempt_no,
+            generation=generation,
+            input_digest=None,
+            status="completed",
+            result=draft,
+        )
+    try:
+        frozen = state_store.freeze_plan(
+            dsn,
+            job_id,
+            generation=generation,
+            plan=draft["plan"],
+            plan_digest=draft["plan_digest"],
+            summary=dict(draft["summary"]),
+            envelope=draft["envelope"],
+            case_root=case_root,
+        )
+    except state_store.StaleGeneration:
+        raise
+    except state_store.RegistryTransientError as error:
+        # P2 #73 R3-S1: a transient snapshot read inside freeze_plan (its
+        # transaction rolled back) is a retry like a transient database error:
+        # the campaign stays PREPARING, the lease expires, and the re-entry
+        # reuses the completed draft. The prepare deadline bounds the retries.
+        logger.warning("v2 campaign freeze for %s will retry: %s", job_id, error)
+        if state_store.prepare_deadline_passed(dsn, job_id, generation=generation):
+            return _terminal(
+                "BLOCKED",
+                "DEADLINE_EXCEEDED",
+                "preparation deadline passed while the case material was unreadable",
+            )
+        return _prepare_result(dsn, job_id, "retry")
+    except state_store.RegistryMaterialError as error:
+        # The registry's own class (e.g. MATERIAL_MISSING/SNAPSHOT_MISSING), the
+        # same verdict the analysis would give, never POLICY_DENIED.
+        return _deterministic(
+            _next_attempt_no(),
+            error.reason_code,
+            f"the campaign plan cannot be frozen: {error}",
+            error.sub_reason,
+        )
+    except (state_store.PlanConflict, state_store.StateError) as error:
+        return _deterministic(
+            _next_attempt_no(),
+            "POLICY_DENIED",
+            f"the campaign plan cannot be frozen: {error}",
+        )
+    if frozen:
+        return _awaiting()
+    # freeze_plan's own deadline branch already blocked the child.
+    try:
+        execution.record_blocked(
+            dsn,
+            job_id,
+            reason_code="DEADLINE_EXCEEDED",
+            message="preparation deadline passed before the plan was frozen",
+            generation=generation,
+            run_root=run_root,
+        )
+        state_store.finalize_workflow(dsn, job_id, generation)
+        _converge_after_prepare_block(dsn, run_root=run_root)
+    except (state_store.StateError, psycopg.Error) as error:
+        logger.warning("campaign %s convergence deferred: %s", job_id, error)
+    return _prepare_result(dsn, job_id, "blocked")
+
+
+_TERMINAL_OUTCOME = "terminal_outcome"
+
+
+def _terminal_outcome(
+    state: str, reason_code: str, message: str, sub_reason: str | None
+) -> dict[str, Any]:
+    """The attempt result of a deterministic prepare outcome (P2 #73 R5-S2)."""
+    return {
+        "kind": _TERMINAL_OUTCOME,
+        "state": state,
+        "reason_code": reason_code,
+        "sub_reason": sub_reason,
+        "message": message[:2000],
+    }
+
+
+def _is_terminal_outcome(result: Any) -> bool:
+    return isinstance(result, dict) and result.get("kind") == _TERMINAL_OUTCOME
+
+
+class _CampaignPolicyDenied(ValueError):
+    """The guided campaign cannot be planned within the registered policy."""
+
+
+def _campaign_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict[str, Any]:
+    """Analyse offline and build the campaign plan + envelope (a JSON draft)."""
+    analyzed = analyze_case(job["request"], case_root=case_root)
+    registry = load_registry(case_root)
+    case = registry.case_for_v2(analyzed.plan["case_id"])
+    ceilings = registry.exploration_ceilings(case.case_id)
+    build_spec = case.entry.get("build_spec")
+    try:
+        if not isinstance(build_spec, Mapping):
+            raise ValueError("the case registry declares no reviewed build_spec")
+        envelope = guided_envelope_for(
+            job["request"], case, ceilings, image_digest=analyzed.plan["image_digest"]
+        )
+        plan = campaign_plan_for(
+            analyzed.plan,
+            family_id=str(job["family_id"]),
+            envelope=envelope,
+            build_spec=build_spec,
+        )
+        plan_digest = contracts.plan_digest(plan)
+    except (KeyError, TypeError, ValueError) as error:
+        raise _CampaignPolicyDenied(
+            f"the guided campaign cannot be planned: {error}"
+        ) from error
+    return {
+        "plan": plan,
+        "plan_digest": plan_digest,
+        "envelope": envelope,
+        "summary": dict(analyzed.summary),
+    }
+
+
 def _sync_v2_claim(
     dsn: str, claimed: dict[str, Any], *, run_root: str | None
 ) -> dict[str, Any]:
@@ -1375,8 +1966,23 @@ def _sync_v2_claim(
                 generation=generation,
                 run_root=run_root,
             )
-        except state_store.StateError:
-            pass
+        except state_store.StateError as error:
+            logger.warning("v2 job %s blocked bundle deferred: %s", job_id, error)
+        current = state_store.load_job(dsn, job_id)
+        if (
+            current is not None
+            and current["state"] == "BLOCKED"
+            and current.get("evidence_status") is None
+        ):
+            # P2 #73 R5-S3: never finalize a BLOCKED row without its bundle;
+            # workflow_synced stays false (drain set) and the lease expires,
+            # so a later poll (claim or recovery sweep) archives it.
+            return {
+                "processed": 1,
+                "job_id": str(job_id),
+                "state": current["state"],
+                "workflow": "deferred",
+            }
     try:
         state_store.finalize_workflow(dsn, job_id, generation)
     except state_store.StateError:
@@ -1424,6 +2030,11 @@ def run_worker(
             recovered_blocked_rounds = recover_unarchived_blocked_rounds(
                 dsn, run_root=run_root
             )
+            # P2 #73 R5-S3: campaigns blocked before approval whose bundle
+            # write failed, archived before family convergence evaluates them.
+            recovered_blocked_campaigns = recover_unarchived_blocked_campaigns(
+                dsn, run_root=run_root
+            )
             # T12 B1: take pending family decisions (campaign point and
             # round points) before sealing, so a family with a remaining seed
             # derives its next round and a seedless one records no_next_round.
@@ -1434,6 +2045,7 @@ def run_worker(
             # T12/D43 crash-recovery sweep: converge families whose children
             # are terminal, archived, and whose charges are accounted for.
             family_sweep = state_store.converge_families_detailed(dsn)
+            recover_unarchived_blocked_families(dsn, run_root=run_root)
             claimed = state_store.claim_next(
                 dsn, worker, lease_seconds=lease_seconds, execute=execute
             )
@@ -1463,13 +2075,18 @@ def run_worker(
                         "families_terminated": len(family_sweep.terminated),
                         "rounds_recovered": recovered_rounds,
                         "blocked_rounds_archived": recovered_blocked_rounds,
+                        "blocked_campaigns_archived": recovered_blocked_campaigns,
                         "charges_recovered": recovered_charges,
                         "family_transitions": transitions,
                     }
                 time.sleep(poll_seconds)
                 continue
             if claimed_v2:
-                if claimed["state"] in ("RUNNING", "ARCHIVING"):
+                if claimed["state"] == "PREPARING":
+                    result = _prepare_v2_campaign(
+                        dsn, claimed, case_root=case_root, run_root=run_root
+                    )
+                elif claimed["state"] in ("RUNNING", "ARCHIVING"):
                     result = _run_execution_claim(
                         dsn, claimed, case_root=case_root, run_root=run_root
                     )
@@ -1494,6 +2111,7 @@ def run_worker(
             result["families_terminated"] = len(family_sweep.terminated)
             result["rounds_recovered"] = recovered_rounds
             result["blocked_rounds_archived"] = recovered_blocked_rounds
+            result["blocked_campaigns_archived"] = recovered_blocked_campaigns
             result["charges_recovered"] = recovered_charges
             result["family_transitions"] = transitions
             if once:

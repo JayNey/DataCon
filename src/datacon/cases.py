@@ -9,9 +9,11 @@ checkout. ``tests/fixtures/cases`` mirrors that directory for the test baseline.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import stat
 from typing import Any
 
 from datacon import jsonutil
@@ -41,10 +43,15 @@ MAX_MANIFEST_NESTING = 128
 class CaseConfigurationError(ValueError):
     """The local case registry or one of its materials is unusable."""
 
-    def __init__(self, reason_code: str, message: str):
+    def __init__(
+        self, reason_code: str, message: str, *, sub_reason: str | None = None
+    ):
         super().__init__(message)
         self.reason_code = reason_code
         self.message = message
+        # §10 fine-grained cause for the audit detail; never a new top-level
+        # reason code.
+        self.sub_reason = sub_reason
 
 
 class TransientCaseError(CaseConfigurationError):
@@ -111,6 +118,20 @@ class CaseDefinition:
                 f"material {relative} digest does not match the case registry",
             )
         return data, digest
+
+    def read_snapshot(self, relative: str, expected_digest: str | None) -> bytes:
+        """Read the fixed advisory snapshot with the §10 fixed-snapshot classes.
+
+        Unlike ``read_material`` (shared by every other material), each
+        deterministic fault carries its §10 ``sub_reason``; see
+        ``_read_snapshot_bytes``.
+        """
+        return _read_snapshot_bytes(
+            self.material_root,
+            self.case_id,
+            relative,
+            expected_digest=expected_digest,
+        )
 
 
 def _validate_json_string(value: str, label: str) -> None:
@@ -325,6 +346,13 @@ class CaseRegistry:
                 f"manifest case {benchmark_id} is registered for a different case",
             )
         _validate_manifest_for_case(self.manifest, manifest_case, benchmark_id)
+        # P2 #73 R5-B1: only the structure of an optional build_spec is checked
+        # here; its freeze rules are v2-only (``case_for_v2``), so v1 never
+        # sees them.
+        if "build_spec" in entry and not isinstance(entry["build_spec"], dict):
+            raise CaseConfigurationError(
+                "MATERIAL_MISSING", f"case {case_id} build_spec must be an object"
+            )
         return CaseDefinition(
             case_id=case_id,
             cve_id=entry["cve_id"],
@@ -336,6 +364,38 @@ class CaseRegistry:
             repository=entry["repository"],
             advisory=entry["advisory"],
         )
+
+    def case_for_v2(self, case_id: str) -> CaseDefinition:
+        """``case`` plus the checks only a v2 first plan needs (T12 改9 增补).
+
+        Run by the v2 paths alone (``workflow._campaign_draft`` and the
+        ``freeze_plan`` re-check), so one case's registration error never
+        affects other cases or v1 (delta §5, P2 #73 R5-B1). A registered
+        BuildSpec must pass the freeze rules; a failure keeps the rules' own
+        reason code (``BUILD_PROVENANCE_MISSING``), never ``MATERIAL_MISSING``.
+        """
+        definition = self.case(case_id)
+        if "build_spec" in definition.entry:
+            from datacon import build_provenance
+
+            decision = build_provenance.validate_build_spec_for_freeze(
+                definition.entry["build_spec"]
+            )
+            if not decision.ok:
+                raise CaseConfigurationError(
+                    decision.reason_code or build_provenance.BUILD_PROVENANCE_MISSING,
+                    f"case {case_id} build_spec is invalid: {decision.error_detail}",
+                )
+        # P2 #73 R5-B2: v2 only, digest first (DIGEST_MISMATCH), then object
+        # (SNAPSHOT_UNREADABLE), then source (SOURCE_CONFLICT).
+        _require_snapshot_source(
+            self.material_root,
+            case_id,
+            definition.advisory["path"],
+            definition.advisory["source_url"],
+            expected_digest=definition.advisory["digest"],
+        )
+        return definition
 
     def exploration_ceilings(self, case_id: str) -> dict[str, Any]:
         """Return the registered exploration ceiling block for ``case_id``.
@@ -473,6 +533,199 @@ def _load_json(path: Path, label: str) -> dict[str, Any]:
     return document
 
 
+# Opening something that is not a regular file fails with one of these on
+# Linux (ENXIO for a socket) or macOS (EOPNOTSUPP for a socket); ELOOP is
+# O_NOFOLLOW meeting a symlink.
+_NOT_A_REGULAR_FILE_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.ELOOP,
+        errno.ENXIO,
+        errno.ENODEV,
+        errno.ENOTDIR,
+        errno.EOPNOTSUPP,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+    )
+)
+
+
+def _has_symlink_component(root: Path, relative: str) -> bool:
+    """Whether ``root/relative`` or one of its parents below ``root`` is a symlink."""
+    try:
+        text = jsonutil.safe_relative_path(relative, "material path")
+    except ValueError:
+        return False
+    current = root
+    for part in PurePosixPath(text).parts:
+        if part == ".":
+            continue
+        current = current / part
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def _open_snapshot(path: Path) -> int:
+    """Open the fixed snapshot read-only without following or blocking."""
+    return os.open(
+        path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    )
+
+
+def _read_snapshot_bytes(
+    material_root: Path,
+    case_id: str,
+    relative: str,
+    *,
+    expected_digest: str | None = None,
+) -> bytes:
+    """Read the fixed advisory snapshot; faults follow delta §10 (P2 #73 R3-S2).
+
+    Deterministic faults are ``MATERIAL_MISSING`` with ``sub_reason``:
+    missing ``SNAPSHOT_MISSING``; no read permission (or not a file)
+    ``SNAPSHOT_UNREADABLE``; empty ``EMPTY_CONTENT``; above the online wire
+    cap (``intel_fetch.MAX_WIRE_BYTES``) ``SIZE_LIMIT_EXCEEDED``; digest not
+    the registered one ``DIGEST_MISMATCH``. Only another, genuinely
+    transient ``OSError`` (``EIO``, ``EAGAIN``) is a ``TransientCaseError``
+    without a sub-reason. The snapshot is opened once (``O_NONBLOCK``,
+    ``O_NOFOLLOW``), must be a regular file by ``fstat`` (else
+    ``SNAPSHOT_UNREADABLE``), and is read through that descriptor with a
+    bound, so a snapshot that grows after ``fstat`` is never read whole.
+    """
+    from datacon.tools import intel_fetch
+
+    cap = intel_fetch.MAX_WIRE_BYTES
+
+    def _missing(message: str, sub_reason: str) -> CaseConfigurationError:
+        return CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot {message}",
+            sub_reason=sub_reason,
+        )
+
+    try:
+        path = jsonutil.resolve_inside(material_root, relative)
+    except ValueError as error:
+        # P2 #73 R5-S1: a symlinked snapshot (or parent) is "not a regular
+        # file" (§10 SNAPSHOT_UNREADABLE) wherever it points; resolve_inside
+        # refuses it before O_NOFOLLOW could. Other path errors keep their
+        # class without a sub-reason.
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            str(error),
+            sub_reason=(
+                "SNAPSHOT_UNREADABLE"
+                if _has_symlink_component(material_root, relative)
+                else None
+            ),
+        ) from error
+    data: bytes | None = None
+    try:
+        descriptor = _open_snapshot(path)
+        try:
+            # P2 #73 R4-S1: the type is checked on the opened descriptor (no
+            # stat/open race), and O_NONBLOCK means a FIFO cannot block the
+            # reader, which may hold freeze_plan's family and child row locks.
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise _missing("is not a regular file", "SNAPSHOT_UNREADABLE")
+            if info.st_size <= cap:
+                chunks: list[bytes] = []
+                remaining = cap + 1
+                while remaining > 0:
+                    chunk = os.read(descriptor, remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
+        finally:
+            os.close(descriptor)
+    except FileNotFoundError as error:
+        raise _missing("is missing", "SNAPSHOT_MISSING") from error
+    except (PermissionError, IsADirectoryError) as error:
+        raise _missing("is not readable", "SNAPSHOT_UNREADABLE") from error
+    except OSError as error:
+        if error.errno in _NOT_A_REGULAR_FILE_ERRNOS:
+            # A symlink (O_NOFOLLOW), socket, device or non-directory parent:
+            # deterministic, so never a retryable I/O error.
+            raise _missing("is not a regular file", "SNAPSHOT_UNREADABLE") from error
+        raise TransientCaseError(
+            "MATERIAL_IO_ERROR",
+            f"case {case_id} advisory snapshot cannot be read: {error}",
+        ) from error
+    if data is None or len(data) > cap:
+        raise _missing(f"exceeds the {cap} byte cap", "SIZE_LIMIT_EXCEEDED")
+    if not data:
+        raise _missing("is empty", "EMPTY_CONTENT")
+    if expected_digest is not None and jsonutil.digest_bytes(data) != expected_digest:
+        raise _missing("digest does not match the case registry", "DIGEST_MISMATCH")
+    return data
+
+
+def _require_snapshot_source(
+    material_root: Path,
+    case_id: str,
+    relative: str,
+    source_url: Any,
+    *,
+    expected_digest: str,
+) -> None:
+    """The registered ``source_url`` must be one of the snapshot's own sources.
+
+    Delta §8 binds ``plan.intel.sources`` (read from the pinned advisory) to
+    the archived snapshot's registered ``source_url``; a registry naming a
+    source the snapshot does not list could never archive an analysed v2
+    bundle, so a v2 use of the case refuses it as ``SOURCE_CONFLICT`` (T12
+    改9 增补). The order is fixed (P2 #73 R5-B2): the bytes must first be the
+    registered digest (else ``MATERIAL_MISSING``/``DIGEST_MISMATCH``, §10),
+    then parse as a JSON object (else ``SNAPSHOT_UNREADABLE``); only then is
+    the source compared. A null ``source_url`` is left to the T15 gate.
+    """
+    if source_url is None:
+        return
+    data = _read_snapshot_bytes(
+        material_root, case_id, relative, expected_digest=expected_digest
+    )
+    try:
+        document = jsonutil.loads_strict(data)
+    except ValueError as error:
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot is not valid JSON: {error}",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        ) from error
+    from datacon.tools.intel_fetch import strip_url_credentials
+
+    def _normalized(url: Any) -> Any:
+        try:
+            return strip_url_credentials(url) if isinstance(url, str) else url
+        except ValueError:
+            return url
+
+    if not isinstance(document, dict):
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot must be a JSON object",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        )
+    sources = document.get("sources")
+    urls = {
+        _normalized(item.get("url"))
+        for item in (sources if isinstance(sources, list) else [])
+        if isinstance(item, dict)
+    }
+    if _normalized(source_url) not in urls:
+        raise CaseConfigurationError(
+            "SOURCE_CONFLICT",
+            f"case {case_id} advisory source_url is not one of the advisory "
+            "snapshot's sources",
+        )
+
+
 def load_registry(
     path: str | os.PathLike[str] | None = None,
     *,
@@ -529,7 +782,10 @@ def load_registry(
             raise CaseConfigurationError("INVALID_REQUEST", "invalid case_id")
         try:
             jsonutil.require_object(
-                entry, required=set(_CASE_FIELDS), label=f"case {case_id}"
+                entry,
+                required=set(_CASE_FIELDS),
+                optional={"build_spec"},
+                label=f"case {case_id}",
             )
             jsonutil.require_text(entry["cve_id"], f"{case_id}.cve_id")
             jsonutil.require_text(entry["benchmark_id"], f"{case_id}.benchmark_id")

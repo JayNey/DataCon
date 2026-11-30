@@ -36,18 +36,11 @@ OTHER_PLAN_DIGEST = "sha256:" + "b" * 64
 APPROVAL_1 = "sha256:" + "c" * 64
 REVIEWER_1 = "reviewer-first"
 REVIEWER_2 = "reviewer-second"
-BUILD_SPEC = {
-    "kind": "cmake",
-    "configure": ["cmake", "-S", ".", "-B", "build"],
-    "build": ["cmake", "--build", "build", "--target", "parser"],
-    "install": [],
-    "env": {"CC": "clang", "CFLAGS": "-g"},
-    "outputs": ["build/parser"],
-    "declared_compile_flags": ["-g"],
-    "shell_recipe_digest": None,
-    "shell_face_digest": None,
-    "shell_face_review": None,
-}
+# The campaign first plan's BuildSpec is the registered one (delta §5 改9
+# 增补, enforced by freeze_plan): read it from the default case registry.
+BUILD_SPEC = json.loads(
+    (Path(__file__).resolve().parents[2] / "src" / "datacon" / "data" / "cases" / "registry.json").read_text()
+)["cases"]["fixture-c-parser"]["build_spec"]
 
 
 def _now() -> datetime:
@@ -243,7 +236,7 @@ def _seed_family(
                     "harness_digest": ENVELOPE_HARNESS,
                     "build_ref": None,
                     "build_spec": BUILD_SPEC,
-                    "compile_flags": ["-g"],
+                    "compile_flags": list(BUILD_SPEC["declared_compile_flags"]),
                     "experiment_digest": None,
                     "build_provenance_rules_version": "build-provenance-v1",
                     "inputs": (
@@ -1445,7 +1438,7 @@ def _insert_plan(database, child_id, plan_digest, envelope_digest, round_no):
         "harness_digest": ENVELOPE_HARNESS,
         "build_ref": None,
         "build_spec": BUILD_SPEC,
-        "compile_flags": ["-g"],
+        "compile_flags": list(BUILD_SPEC["declared_compile_flags"]),
         "experiment_digest": None,
         "inputs": None if round_no is None else {
             "normal": "sha256:" + "1" * 64,
@@ -2273,7 +2266,7 @@ def _v2_plan(
             "harness_digest": ENVELOPE_HARNESS,
             "build_ref": None,
             "build_spec": deepcopy(BUILD_SPEC),
-            "compile_flags": ["-g"],
+            "compile_flags": list(BUILD_SPEC["declared_compile_flags"]),
             "experiment_digest": None,
             "build_provenance_rules_version": "build-provenance-v1",
             "build_recipe_digest": PLAN_BUILD_RECIPE_DIGEST,

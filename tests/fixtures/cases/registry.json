@@ -36,11 +36,39 @@
       "advisory": {
         "path": "advisory.json",
         "digest": "sha256:0ae4a1322297c7416970967cc3e6e511b1019341068dd21c448b120854adaf91",
-        "source_url": "https://example.invalid/datacon/B01",
+        "source_url": "https://nvd.invalid/vuln/detail/CVE-2099-0001",
         "license": "CC0-1.0",
         "permitted_uses": [
           "reproduction"
         ]
+      },
+      "build_spec": {
+        "kind": "shell",
+        "build": [
+          "sh",
+          "./build.sh"
+        ],
+        "install": [],
+        "env": {
+          "CC": "clang"
+        },
+        "outputs": [
+          "parser",
+          "fuzzer"
+        ],
+        "declared_compile_flags": [
+          "-fsanitize=address",
+          "-g",
+          "-O0",
+          "-fno-omit-frame-pointer"
+        ],
+        "shell_recipe_digest": "sha256:3d0bfa0277081c0ae547397b070cbbbb280a7931611657658769e496bb128756",
+        "shell_face_digest": "sha256:0c5252696f66ef8b8ca80aafae1214bc94f821b7b239d6af78d5cb5968b90e10",
+        "shell_face_review": {
+          "reviewer_id": "reviewer-01",
+          "reviewed_at": "2099-01-01T00:00:00Z",
+          "face_kind": "build_log"
+        }
       }
     },
     "fixture-c-parser-clean": {
@@ -64,7 +92,7 @@
       "advisory": {
         "path": "advisory.json",
         "digest": "sha256:0ae4a1322297c7416970967cc3e6e511b1019341068dd21c448b120854adaf91",
-        "source_url": "https://example.invalid/datacon/B02",
+        "source_url": "https://vendor.invalid/advisories/CVE-2099-0001",
         "license": "CC0-1.0",
         "permitted_uses": [
           "reproduction"

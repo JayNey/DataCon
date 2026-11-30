@@ -45,12 +45,19 @@ class AnalysisBlocked(Exception):
     """Analysis cannot produce a contract-compliant plan."""
 
     def __init__(
-        self, reason_code: str, message: str, details: dict[str, Any] | None = None
+        self,
+        reason_code: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+        *,
+        sub_reason: str | None = None,
     ):
         super().__init__(message)
         self.reason_code = reason_code
         self.message = message
         self.details = details or {}
+        # §10 fine-grained cause for the audit detail only (never a reason code).
+        self.sub_reason = sub_reason
 
 
 class RetryableAnalysisError(Exception):
@@ -110,7 +117,11 @@ def _material(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
 
 
 def _read_pinned(
@@ -121,7 +132,28 @@ def _read_pinned(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
+
+
+def _read_snapshot(
+    case: CaseDefinition, relative: str, expected: str
+) -> tuple[bytes, str]:
+    """Read the advisory snapshot with the §10 fixed-snapshot classes (R3-S2)."""
+    try:
+        data = case.read_snapshot(relative, expected)
+    except TransientCaseError as error:
+        raise RetryableAnalysisError(error.message) from error
+    except CaseConfigurationError as error:
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
+    return data, jsonutil.digest_bytes(data)
 
 
 def _advisory(
@@ -131,17 +163,29 @@ def _advisory(
     registry_commits: dict[str, str],
     resolved_commits: dict[str, str],
 ) -> dict[str, Any]:
+    # The analysis parses at most MAX_ADVISORY_BYTES, a stricter cap than the
+    # wire cap the snapshot read enforces; both are SIZE_LIMIT_EXCEEDED (§10).
     if len(advisory_bytes) > MAX_ADVISORY_BYTES:
         raise AnalysisBlocked(
             "MATERIAL_MISSING",
             f"advisory snapshot exceeds the {MAX_ADVISORY_BYTES} byte cap",
+            sub_reason="SIZE_LIMIT_EXCEEDED",
         )
     try:
         advisory = jsonutil.loads_strict(advisory_bytes)
     except jsonutil.StrictJsonError as error:
-        raise AnalysisBlocked("MATERIAL_MISSING", f"advisory snapshot is invalid: {error}")
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            f"advisory snapshot is invalid: {error}",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        )
     if not isinstance(advisory, dict):
-        raise AnalysisBlocked("MATERIAL_MISSING", "advisory snapshot must be an object")
+        # P2 #73 R5-B2: valid JSON that is not an object is unreadable (§10).
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            "advisory snapshot must be an object",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        )
     advisory_version = advisory.get("schema_version")
     if type(advisory_version) is not int or advisory_version != 1:
         raise AnalysisBlocked(
@@ -433,7 +477,11 @@ def analyze_case(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
     if case.cve_id != request["cve_id"]:
         raise AnalysisBlocked(
             "INVALID_REQUEST", "request cve_id does not match the registered case"
@@ -499,7 +547,11 @@ def analyze_case(
     try:
         bundle_path = case.material(repository["bundle"])
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
     _, bundle_digest = _read_pinned(
         case, repository["bundle"], repository["bundle_digest"], "repository bundle"
     )
@@ -637,7 +689,11 @@ def analyze_case(
     except TransientCaseError as error:
         raise RetryableAnalysisError(error.message) from error
     except CaseConfigurationError as error:
-        raise AnalysisBlocked(error.reason_code, error.message) from error
+        raise AnalysisBlocked(
+            error.reason_code,
+            error.message,
+            sub_reason=getattr(error, "sub_reason", None),
+        ) from error
 
     if not definitions["vulnerable"] or not definitions["fixed"]:
         raise AnalysisBlocked(
@@ -653,11 +709,10 @@ def analyze_case(
             "SOURCE_CONFLICT", "the patch does not change the analysed source path"
         )
 
-    advisory_bytes, advisory_digest = _read_pinned(
-        case,
-        advisory_entry["path"],
-        advisory_entry["digest"],
-        "advisory snapshot",
+    # read_snapshot already refuses a digest other than the registered one
+    # (MATERIAL_MISSING/DIGEST_MISMATCH), so advisory_digest is the pinned one.
+    advisory_bytes, advisory_digest = _read_snapshot(
+        case, advisory_entry["path"], advisory_entry["digest"]
     )
     advisory = _advisory(
         case,
@@ -665,11 +720,6 @@ def analyze_case(
         registry_commits=repository["commits"],
         resolved_commits={"vulnerable": vulnerable, "fixed": fixed},
     )
-    if advisory_digest != advisory_entry["digest"]:
-        raise AnalysisBlocked(
-            "MATERIAL_MISSING", "advisory snapshot digest does not match the registry"
-        )
-
     added, removed = _diff_counts(patch)
     git_added, git_removed = _diff_counts(diff.patch)
     if (added, removed) != (git_added, git_removed):

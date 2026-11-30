@@ -338,7 +338,7 @@ def _setup_fixture_plan_and_job(
             # The sources this analysis relied on include the snapshot's own
             # registered source: delta §8 binds plan.intel.sources to the
             # snapshot's source_url, and the fixture registry names it per
-            # benchmark (B01 -> https://example.invalid/datacon/B01).
+            # benchmark, as one of the advisory snapshot's own sources.
             "sources": [
                 "https://github.com/JayNey/DataCon",
                 case.advisory["source_url"],

@@ -547,6 +547,8 @@ def test_oversized_advisory_is_material_missing(case_root, monkeypatch):
         analyze_case(request(), case_root=case_root)
     assert caught.value.reason_code == "MATERIAL_MISSING"
     assert "advisory" in caught.value.message
+    # P2 #73 R3-S2: the analysis cap is a §10 size limit, only in the audit.
+    assert caught.value.sub_reason == "SIZE_LIMIT_EXCEEDED"
 
 
 def test_git_blob_size_is_checked_before_the_blob_is_read(
@@ -1276,3 +1278,62 @@ def test_model_context_injection_stays_a_hypothesis_with_valid_tools(case_root):
         for finding in model_findings
     )
     assert deterministic_facts(result) == deterministic_facts(baseline)
+
+
+@pytest.mark.parametrize(
+    "field", ["shell_face_review", "shell_face_digest", "shell_recipe_digest"]
+)
+def test_v1_analysis_ignores_an_invalid_registry_build_spec(case_root, field):
+    """P2 #73 R5-B1: the BuildSpec freeze rules are v2-only (delta §5 改9 增补).
+
+    A case whose registered shell build_spec lacks a reviewed face field is
+    refused only where v2 freezes it (``BUILD_PROVENANCE_MISSING``); v1
+    ``analyze_case`` of the same case gives the same plan as before, like main
+    (whose registry has no build_spec). ac8745f blocked it MATERIAL_MISSING.
+    """
+    baseline = analyze_case(request(), case_root=str(case_root))
+    registry_path = case_root / "registry.json"
+    registry = read_json(registry_path)
+    registry["cases"]["fixture-c-parser"]["build_spec"].pop(field)
+    write_json(registry_path, registry)
+    result = analyze_case(request(), case_root=str(case_root))
+    # Only case_config_digest moves: it binds the (edited) registry entry.
+    assert result.plan["case_config_digest"] != baseline.plan["case_config_digest"]
+    unbound = lambda plan: {  # noqa: E731
+        key: value for key, value in plan.items() if key != "case_config_digest"
+    }
+    assert unbound(result.plan) == unbound(baseline.plan)
+
+
+# main's v1 classes for these snapshots (git archive origin/main, same probe):
+# every one is MATERIAL_MISSING, stale digest or not.
+_V1_NON_OBJECT_SNAPSHOTS = {
+    "array": ("[]", "SNAPSHOT_UNREADABLE"),
+    "string": ('"hello"', "SNAPSHOT_UNREADABLE"),
+    "number": ("123", "SNAPSHOT_UNREADABLE"),
+    # An object: the analysis refuses it on its schema_version first.
+    "sources_not_a_list": ('{"sources":"x"}', None),
+}
+
+
+@pytest.mark.parametrize("recompute", [False, True], ids=["stale-digest", "registered"])
+@pytest.mark.parametrize("body", sorted(_V1_NON_OBJECT_SNAPSHOTS))
+def test_v1_snapshot_classes_match_main_for_non_object_snapshots(
+    case_root, body, recompute
+):
+    """P2 #73 R5-B2: the v2-only source check never changes v1's reason code.
+
+    v1 ``analyze_case`` gives main's ``MATERIAL_MISSING`` for each snapshot
+    (digest first: ``DIGEST_MISMATCH``; a registered non-object:
+    ``SNAPSHOT_UNREADABLE``). ac8745f returned SOURCE_CONFLICT for all eight.
+    """
+    text, sub_reason = _V1_NON_OBJECT_SNAPSHOTS[body]
+    (case_root / "advisory.json").chmod(0o644)
+    (case_root / "advisory.json").write_text(text, encoding="utf-8")
+    if recompute:
+        refresh_advisory_digest(case_root)
+    with pytest.raises(AnalysisBlocked) as caught:
+        analyze_case(request(), case_root=str(case_root))
+    assert caught.value.reason_code == "MATERIAL_MISSING"
+    expected = sub_reason if recompute else "DIGEST_MISMATCH"
+    assert caught.value.sub_reason == expected
