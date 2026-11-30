@@ -1303,3 +1303,37 @@ def test_v1_analysis_ignores_an_invalid_registry_build_spec(case_root, field):
         key: value for key, value in plan.items() if key != "case_config_digest"
     }
     assert unbound(result.plan) == unbound(baseline.plan)
+
+
+# main's v1 classes for these snapshots (git archive origin/main, same probe):
+# every one is MATERIAL_MISSING, stale digest or not.
+_V1_NON_OBJECT_SNAPSHOTS = {
+    "array": ("[]", "SNAPSHOT_UNREADABLE"),
+    "string": ('"hello"', "SNAPSHOT_UNREADABLE"),
+    "number": ("123", "SNAPSHOT_UNREADABLE"),
+    # An object: the analysis refuses it on its schema_version first.
+    "sources_not_a_list": ('{"sources":"x"}', None),
+}
+
+
+@pytest.mark.parametrize("recompute", [False, True], ids=["stale-digest", "registered"])
+@pytest.mark.parametrize("body", sorted(_V1_NON_OBJECT_SNAPSHOTS))
+def test_v1_snapshot_classes_match_main_for_non_object_snapshots(
+    case_root, body, recompute
+):
+    """P2 #73 R5-B2: the v2-only source check never changes v1's reason code.
+
+    v1 ``analyze_case`` gives main's ``MATERIAL_MISSING`` for each snapshot
+    (digest first: ``DIGEST_MISMATCH``; a registered non-object:
+    ``SNAPSHOT_UNREADABLE``). ac8745f returned SOURCE_CONFLICT for all eight.
+    """
+    text, sub_reason = _V1_NON_OBJECT_SNAPSHOTS[body]
+    (case_root / "advisory.json").chmod(0o644)
+    (case_root / "advisory.json").write_text(text, encoding="utf-8")
+    if recompute:
+        refresh_advisory_digest(case_root)
+    with pytest.raises(AnalysisBlocked) as caught:
+        analyze_case(request(), case_root=str(case_root))
+    assert caught.value.reason_code == "MATERIAL_MISSING"
+    expected = sub_reason if recompute else "DIGEST_MISMATCH"
+    assert caught.value.sub_reason == expected

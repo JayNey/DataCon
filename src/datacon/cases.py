@@ -353,12 +353,6 @@ class CaseRegistry:
             raise CaseConfigurationError(
                 "MATERIAL_MISSING", f"case {case_id} build_spec must be an object"
             )
-        _require_snapshot_source(
-            self.material_root,
-            case_id,
-            entry["advisory"]["path"],
-            entry["advisory"]["source_url"],
-        )
         return CaseDefinition(
             case_id=case_id,
             cve_id=entry["cve_id"],
@@ -392,6 +386,15 @@ class CaseRegistry:
                     decision.reason_code or build_provenance.BUILD_PROVENANCE_MISSING,
                     f"case {case_id} build_spec is invalid: {decision.error_detail}",
                 )
+        # P2 #73 R5-B2: v2 only, digest first (DIGEST_MISMATCH), then object
+        # (SNAPSHOT_UNREADABLE), then source (SOURCE_CONFLICT).
+        _require_snapshot_source(
+            self.material_root,
+            case_id,
+            definition.advisory["path"],
+            definition.advisory["source_url"],
+            expected_digest=definition.advisory["digest"],
+        )
         return definition
 
     def exploration_ceilings(self, case_id: str) -> dict[str, Any]:
@@ -633,19 +636,29 @@ def _read_snapshot_bytes(
 
 
 def _require_snapshot_source(
-    material_root: Path, case_id: str, relative: str, source_url: Any
+    material_root: Path,
+    case_id: str,
+    relative: str,
+    source_url: Any,
+    *,
+    expected_digest: str,
 ) -> None:
     """The registered ``source_url`` must be one of the snapshot's own sources.
 
     Delta §8 binds ``plan.intel.sources`` (read from the pinned advisory) to
     the archived snapshot's registered ``source_url``; a registry naming a
     source the snapshot does not list could never archive an analysed v2
-    bundle, so it is refused as ``SOURCE_CONFLICT`` at load (T12 改9 增补).
-    A null ``source_url`` is left to the T15 gate, which refuses it there.
+    bundle, so a v2 use of the case refuses it as ``SOURCE_CONFLICT`` (T12
+    改9 增补). The order is fixed (P2 #73 R5-B2): the bytes must first be the
+    registered digest (else ``MATERIAL_MISSING``/``DIGEST_MISMATCH``, §10),
+    then parse as a JSON object (else ``SNAPSHOT_UNREADABLE``); only then is
+    the source compared. A null ``source_url`` is left to the T15 gate.
     """
     if source_url is None:
         return
-    data = _read_snapshot_bytes(material_root, case_id, relative)
+    data = _read_snapshot_bytes(
+        material_root, case_id, relative, expected_digest=expected_digest
+    )
     try:
         document = jsonutil.loads_strict(data)
     except ValueError as error:
@@ -662,7 +675,13 @@ def _require_snapshot_source(
         except ValueError:
             return url
 
-    sources = document.get("sources") if isinstance(document, dict) else None
+    if not isinstance(document, dict):
+        raise CaseConfigurationError(
+            "MATERIAL_MISSING",
+            f"case {case_id} advisory snapshot must be a JSON object",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        )
+    sources = document.get("sources")
     urls = {
         _normalized(item.get("url"))
         for item in (sources if isinstance(sources, list) else [])

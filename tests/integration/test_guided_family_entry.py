@@ -16,7 +16,7 @@ import sys
 
 import pytest
 
-from datacon import contracts, evidence, execution, fuzz, state, store, workflow
+from datacon import contracts, evidence, execution, fuzz, jsonutil, state, store, workflow
 
 _CONTRACT_DIR = str(Path(__file__).resolve().parents[1] / "contract")
 if _CONTRACT_DIR not in sys.path:
@@ -667,6 +667,8 @@ _SNAPSHOT_FAULTS = {
     "unreadable": "SNAPSHOT_UNREADABLE",
     "empty": "EMPTY_CONTENT",
     "digest_mismatch": "DIGEST_MISMATCH",
+    # P2 #73 R5-B2: valid JSON, registered digest, not an object.
+    "non_object": "SNAPSHOT_UNREADABLE",
 }
 
 
@@ -686,6 +688,9 @@ def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
         )
     elif fault == "empty":
         advisory.write_bytes(b"")
+    elif fault == "non_object":
+        advisory.write_bytes(b"[]")
+        _register_advisory_digest(root)
     else:
         # Still the same JSON document (same sources), different bytes.
         advisory.write_bytes(advisory.read_bytes() + b"\n")
@@ -699,6 +704,15 @@ def test_snapshot_faults_block_with_their_sub_reason_in_the_audit(
     _assert_material_missing_with(
         isolated_database, family_id, campaign_id, worker, _SNAPSHOT_FAULTS[fault]
     )
+
+
+def _register_advisory_digest(root):
+    path = root / "registry.json"
+    document = json.loads(path.read_text())
+    digest = jsonutil.digest_bytes((root / "advisory.json").read_bytes())
+    for entry in document["cases"].values():
+        entry["advisory"]["digest"] = digest
+    path.write_text(json.dumps(document, indent=2) + "\n")
 
 
 def _during_freeze(monkeypatch):

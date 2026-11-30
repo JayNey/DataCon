@@ -279,9 +279,9 @@ def test_registry_advisory_source_url_is_one_of_the_snapshot_sources(tmp_path):
     # Per-case (P2 #73 S3 option a): the registry still loads and the other
     # case still works; only using the broken case is refused.
     registry = load_registry(str(root))
-    registry.case("fixture-c-parser-clean")
+    registry.case_for_v2("fixture-c-parser-clean")
     with pytest.raises(CaseConfigurationError) as caught:
-        registry.case("fixture-c-parser")
+        registry.case_for_v2("fixture-c-parser")
     assert caught.value.reason_code == "SOURCE_CONFLICT"
     assert "source_url" in caught.value.message
 
@@ -347,7 +347,7 @@ def test_case_checks_are_per_case_with_snapshot_sub_reasons(tmp_path, monkeypatc
 
     registry = load_registry(str(_root("missing", _point_elsewhere)))
     with pytest.raises(CaseConfigurationError) as caught:
-        registry.case("fixture-c-parser")
+        registry.case_for_v2("fixture-c-parser")
     assert caught.value.reason_code == "MATERIAL_MISSING"
     assert caught.value.sub_reason == "SNAPSHOT_MISSING"
     registry.case("fixture-c-parser-clean")
@@ -361,7 +361,7 @@ def test_case_checks_are_per_case_with_snapshot_sub_reasons(tmp_path, monkeypatc
         monkeypatch, OSError(errno.EIO, "temporarily unreadable")
     )
     with pytest.raises(TransientCaseError) as caught:
-        registry.case("fixture-c-parser")
+        registry.case_for_v2("fixture-c-parser")
     assert fired, "the injected EIO never reached the reader"
     assert caught.value.reason_code == "MATERIAL_IO_ERROR"
     assert caught.value.sub_reason is None
@@ -454,7 +454,7 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
         finished = False
         try:
             finished, _, error = _in_thread(
-                lambda: load_registry(str(root)).case("fixture-c-parser")
+                lambda: load_registry(str(root)).case_for_v2("fixture-c-parser")
             )
             assert finished, f"{name}: reading the snapshot blocked"
             assert isinstance(error, CaseConfigurationError), (name, error)
@@ -477,7 +477,7 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
     real_open = cases_module._open_snapshot
     fired = _advisory_open_raises(monkeypatch, PermissionError(13, "denied"))
     with pytest.raises(CaseConfigurationError) as caught:
-        registry.case("fixture-c-parser")
+        registry.case_for_v2("fixture-c-parser")
     assert fired, "the injected PermissionError never reached the reader"
     assert not isinstance(caught.value, TransientCaseError)
     assert (caught.value.reason_code, caught.value.sub_reason) == (
@@ -487,29 +487,38 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
 
     fired = _advisory_open_raises(monkeypatch, OSError(errno.EIO, "I/O error"))
     with pytest.raises(TransientCaseError) as caught:
-        registry.case("fixture-c-parser")
+        registry.case_for_v2("fixture-c-parser")
     assert fired, "the injected EIO never reached the reader"
     assert caught.value.reason_code == "MATERIAL_IO_ERROR"
     assert caught.value.sub_reason is None
     monkeypatch.setattr(cases_module, "_open_snapshot", real_open)
 
-    def _case_root(name, write):
+    def _case_root(name, write, *, recompute=False):
         root = tmp_path / name
         shutil.copytree(CASES, root)
         (root / "advisory.json").chmod(0o644)
         write(root / "advisory.json")
+        if recompute:
+            _register_snapshot_digest(root)
         return root
 
     def _class_of(root, call=None):
         with pytest.raises(CaseConfigurationError) as caught:
             if call is None:
-                load_registry(str(root)).case("fixture-c-parser")
+                load_registry(str(root)).case_for_v2("fixture-c-parser")
             else:
                 call(load_registry(str(root)))
         assert not isinstance(caught.value, TransientCaseError)
         return caught.value.reason_code, caught.value.sub_reason
 
+    # R5-B2: the digest is checked before the JSON is parsed, so corrupt bytes
+    # under the old registered digest are DIGEST_MISMATCH; registered with
+    # their own digest they are SNAPSHOT_UNREADABLE.
     corrupt = _case_root("corrupt", lambda path: path.write_text("{not json"))
+    assert _class_of(corrupt) == ("MATERIAL_MISSING", "DIGEST_MISMATCH")
+    corrupt = _case_root(
+        "corrupt-registered", lambda path: path.write_text("{not json"), recompute=True
+    )
     assert _class_of(corrupt) == ("MATERIAL_MISSING", "SNAPSHOT_UNREADABLE")
 
     empty = _case_root("empty", lambda path: path.write_bytes(b""))
@@ -521,7 +530,7 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
     monkeypatch.setattr(intel_fetch, "MAX_WIRE_BYTES", size - 1)
     assert _class_of(CASES) == ("MATERIAL_MISSING", "SIZE_LIMIT_EXCEEDED")
     monkeypatch.setattr(intel_fetch, "MAX_WIRE_BYTES", size)
-    load_registry(str(CASES)).case("fixture-c-parser")
+    load_registry(str(CASES)).case_for_v2("fixture-c-parser")
 
     # The pinned digest is checked when the snapshot is read for analysis.
     def _read_with_wrong_digest(registry):
@@ -535,3 +544,52 @@ def test_snapshot_read_errors_follow_the_section_10_classes(tmp_path, monkeypatc
     case = load_registry(str(CASES)).case("fixture-c-parser")
     data = case.read_snapshot(case.advisory["path"], case.advisory["digest"])
     assert data == (CASES / case.advisory["path"]).read_bytes()
+
+
+def _register_snapshot_digest(root):
+    """Register the current ``advisory.json`` bytes' digest for every case."""
+    path = root / "registry.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    digest = "sha256:" + hashlib.sha256((root / "advisory.json").read_bytes()).hexdigest()
+    for entry in document["cases"].values():
+        entry["advisory"]["digest"] = digest
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+_NON_OBJECT_SNAPSHOTS = {
+    "array": "[]",
+    "string": '"hello"',
+    "number": "123",
+    "sources_not_a_list": '{"sources":"x"}',
+}
+
+
+@pytest.mark.parametrize("recompute", [False, True], ids=["stale-digest", "registered"])
+@pytest.mark.parametrize("body", sorted(_NON_OBJECT_SNAPSHOTS))
+def test_v2_source_check_orders_digest_object_then_source(tmp_path, body, recompute):
+    """P2 #73 R5-B2: the v2 source check is digest, then object, then source.
+
+    Delta §10 fixed snapshots keep the v0.1 classes: bytes that are not the
+    registered digest are MATERIAL_MISSING/DIGEST_MISMATCH before anything
+    is parsed; valid JSON that is not an object is SNAPSHOT_UNREADABLE; only
+    an object whose sources do not name the registered source_url is
+    SOURCE_CONFLICT. ac8745f returned SOURCE_CONFLICT for all eight.
+    """
+    root = tmp_path / "cases"
+    shutil.copytree(CASES, root)
+    (root / "advisory.json").chmod(0o644)
+    (root / "advisory.json").write_text(_NON_OBJECT_SNAPSHOTS[body], encoding="utf-8")
+    if recompute:
+        _register_snapshot_digest(root)
+    registry = load_registry(str(root))
+    with pytest.raises(CaseConfigurationError) as caught:
+        registry.case_for_v2("fixture-c-parser")
+    if not recompute:
+        expected = ("MATERIAL_MISSING", "DIGEST_MISMATCH")
+    elif body == "sources_not_a_list":
+        expected = ("SOURCE_CONFLICT", None)
+    else:
+        expected = ("MATERIAL_MISSING", "SNAPSHOT_UNREADABLE")
+    assert (caught.value.reason_code, caught.value.sub_reason) == expected
+    # The source check is v2-only: case() itself does not read the snapshot.
+    registry.case("fixture-c-parser")

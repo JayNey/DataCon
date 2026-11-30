@@ -180,7 +180,12 @@ def _advisory(
             sub_reason="SNAPSHOT_UNREADABLE",
         )
     if not isinstance(advisory, dict):
-        raise AnalysisBlocked("MATERIAL_MISSING", "advisory snapshot must be an object")
+        # P2 #73 R5-B2: valid JSON that is not an object is unreadable (§10).
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            "advisory snapshot must be an object",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        )
     advisory_version = advisory.get("schema_version")
     if type(advisory_version) is not int or advisory_version != 1:
         raise AnalysisBlocked(
