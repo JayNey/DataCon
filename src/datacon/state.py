@@ -2791,7 +2791,9 @@ def _assert_registered_build_spec(
     (delta §5 改9 增补); ``build_recipe_digest`` must be its canonical digest.
     """
     try:
-        case = case_registry.load_registry(case_root).case(str(plan.get("case_id")))
+        case = case_registry.load_registry(case_root).case_for_v2(
+            str(plan.get("case_id"))
+        )
     except case_registry.CaseConfigurationError as error:
         # P2 #73 R3-S1: .case() re-reads the advisory snapshot, so a transient
         # I/O error stays retryable and a snapshot fault keeps its §10 class.

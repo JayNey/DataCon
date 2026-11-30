@@ -1804,7 +1804,7 @@ def _campaign_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict[st
     """Analyse offline and build the campaign plan + envelope (a JSON draft)."""
     analyzed = analyze_case(job["request"], case_root=case_root)
     registry = load_registry(case_root)
-    case = registry.case(analyzed.plan["case_id"])
+    case = registry.case_for_v2(analyzed.plan["case_id"])
     ceilings = registry.exploration_ceilings(case.case_id)
     build_spec = case.entry.get("build_spec")
     try:

@@ -1278,3 +1278,28 @@ def test_model_context_injection_stays_a_hypothesis_with_valid_tools(case_root):
         for finding in model_findings
     )
     assert deterministic_facts(result) == deterministic_facts(baseline)
+
+
+@pytest.mark.parametrize(
+    "field", ["shell_face_review", "shell_face_digest", "shell_recipe_digest"]
+)
+def test_v1_analysis_ignores_an_invalid_registry_build_spec(case_root, field):
+    """P2 #73 R5-B1: the BuildSpec freeze rules are v2-only (delta §5 改9 增补).
+
+    A case whose registered shell build_spec lacks a reviewed face field is
+    refused only where v2 freezes it (``BUILD_PROVENANCE_MISSING``); v1
+    ``analyze_case`` of the same case gives the same plan as before, like main
+    (whose registry has no build_spec). ac8745f blocked it MATERIAL_MISSING.
+    """
+    baseline = analyze_case(request(), case_root=str(case_root))
+    registry_path = case_root / "registry.json"
+    registry = read_json(registry_path)
+    registry["cases"]["fixture-c-parser"]["build_spec"].pop(field)
+    write_json(registry_path, registry)
+    result = analyze_case(request(), case_root=str(case_root))
+    # Only case_config_digest moves: it binds the (edited) registry entry.
+    assert result.plan["case_config_digest"] != baseline.plan["case_config_digest"]
+    unbound = lambda plan: {  # noqa: E731
+        key: value for key, value in plan.items() if key != "case_config_digest"
+    }
+    assert unbound(result.plan) == unbound(baseline.plan)

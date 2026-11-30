@@ -346,19 +346,13 @@ class CaseRegistry:
                 f"manifest case {benchmark_id} is registered for a different case",
             )
         _validate_manifest_for_case(self.manifest, manifest_case, benchmark_id)
-        # T12 (改9 增补, P2 #73 S3): per-case checks run when the case is used,
-        # so one broken case never stops the registry (or v1) from loading.
-        if "build_spec" in entry:
-            from datacon import build_provenance
-
-            decision = build_provenance.validate_build_spec_for_freeze(
-                entry["build_spec"]
+        # P2 #73 R5-B1: only the structure of an optional build_spec is checked
+        # here; its freeze rules are v2-only (``case_for_v2``), so v1 never
+        # sees them.
+        if "build_spec" in entry and not isinstance(entry["build_spec"], dict):
+            raise CaseConfigurationError(
+                "MATERIAL_MISSING", f"case {case_id} build_spec must be an object"
             )
-            if not decision.ok:
-                raise CaseConfigurationError(
-                    "MATERIAL_MISSING",
-                    f"case {case_id} build_spec is invalid: {decision.error_detail}",
-                )
         _require_snapshot_source(
             self.material_root,
             case_id,
@@ -376,6 +370,29 @@ class CaseRegistry:
             repository=entry["repository"],
             advisory=entry["advisory"],
         )
+
+    def case_for_v2(self, case_id: str) -> CaseDefinition:
+        """``case`` plus the checks only a v2 first plan needs (T12 改9 增补).
+
+        Run by the v2 paths alone (``workflow._campaign_draft`` and the
+        ``freeze_plan`` re-check), so one case's registration error never
+        affects other cases or v1 (delta §5, P2 #73 R5-B1). A registered
+        BuildSpec must pass the freeze rules; a failure keeps the rules' own
+        reason code (``BUILD_PROVENANCE_MISSING``), never ``MATERIAL_MISSING``.
+        """
+        definition = self.case(case_id)
+        if "build_spec" in definition.entry:
+            from datacon import build_provenance
+
+            decision = build_provenance.validate_build_spec_for_freeze(
+                definition.entry["build_spec"]
+            )
+            if not decision.ok:
+                raise CaseConfigurationError(
+                    decision.reason_code or build_provenance.BUILD_PROVENANCE_MISSING,
+                    f"case {case_id} build_spec is invalid: {decision.error_detail}",
+                )
+        return definition
 
     def exploration_ceilings(self, case_id: str) -> dict[str, Any]:
         """Return the registered exploration ceiling block for ``case_id``.

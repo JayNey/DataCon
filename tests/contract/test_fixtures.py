@@ -299,19 +299,47 @@ def test_case_checks_are_per_case_with_snapshot_sub_reasons(tmp_path, monkeypatc
         path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         return root
 
-    # A shell build_spec missing any reviewed face field is refused for that case.
+    # P2 #73 R5-B1: a shell build_spec missing (or nulling) any reviewed face
+    # field is refused only where v2 uses it (the freeze rules, delta §5:
+    # BUILD_PROVENANCE_MISSING at freeze); registry.case() (and so v1) only
+    # checks the structure. ac8745f raised MATERIAL_MISSING from case().
     for field in ("shell_face_review", "shell_face_digest", "shell_recipe_digest"):
-        root = _root(
-            f"spec-{field}",
-            lambda doc, _root, field=field: doc["cases"]["fixture-c-parser"][
-                "build_spec"
-            ].update({field: None}),
+        for mode in ("drop", "null"):
+
+            def _break(doc, _root, field=field, mode=mode):
+                spec = doc["cases"]["fixture-c-parser"]["build_spec"]
+                if mode == "drop":
+                    spec.pop(field)
+                else:
+                    spec[field] = None
+
+            registry = load_registry(str(_root(f"spec-{field}-{mode}", _break)))
+            registry.case("fixture-c-parser-clean")
+            case = registry.case("fixture-c-parser")
+            assert case.entry["build_spec"].get(field) is None, (field, mode)
+            with pytest.raises(CaseConfigurationError) as caught:
+                registry.case_for_v2("fixture-c-parser")
+            assert caught.value.reason_code == "BUILD_PROVENANCE_MISSING", (
+                field,
+                mode,
+            )
+            registry.case_for_v2("fixture-c-parser-clean")
+
+    # The structural check stays in case(): a build_spec must be an object.
+    registry = load_registry(
+        str(
+            _root(
+                "spec-not-object",
+                lambda doc, _root: doc["cases"]["fixture-c-parser"].update(
+                    {"build_spec": "shell"}
+                ),
+            )
         )
-        registry = load_registry(str(root))
-        registry.case("fixture-c-parser-clean")
-        with pytest.raises(CaseConfigurationError) as caught:
-            registry.case("fixture-c-parser")
-        assert caught.value.reason_code == "MATERIAL_MISSING", field
+    )
+    registry.case("fixture-c-parser-clean")
+    with pytest.raises(CaseConfigurationError) as caught:
+        registry.case("fixture-c-parser")
+    assert caught.value.reason_code == "MATERIAL_MISSING"
 
     # A missing snapshot: MATERIAL_MISSING with sub_reason SNAPSHOT_MISSING.
     def _point_elsewhere(doc, _root):

@@ -900,3 +900,36 @@ def test_prepare_persistent_db_error_ends_at_the_deadline(
     _assert_blocked_together(
         isolated_database, family_id, campaign_id, "DEADLINE_EXCEEDED", worker
     )
+
+
+@pytest.mark.parametrize(
+    "field", ["shell_face_review", "shell_face_digest", "shell_recipe_digest"]
+)
+def test_shell_build_spec_without_a_review_face_blocks_build_provenance_missing(
+    isolated_database, tmp_path, monkeypatch, field
+):
+    """P2 #73 R5-B1: no reviewed shell face → BUILD_PROVENANCE_MISSING at freeze.
+
+    Delta §5: the freeze stage refuses a shell BuildSpec without
+    ``shell_face_digest``/``shell_face_review`` (and its recipe digest) as
+    ``BUILD_PROVENANCE_MISSING``, and §10 makes that a freeze-stage BLOCKED.
+    The campaign, its family and the blocked bundle's report all carry it.
+    """
+    root = _case_root_copy(
+        tmp_path,
+        lambda doc: doc["cases"]["fixture-c-parser"]["build_spec"].pop(field),
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    worker = _worker_for(isolated_database, run_root, root)
+    worker()
+    worker()
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "BUILD_PROVENANCE_MISSING", worker
+    )
+    job = state.load_job(isolated_database.dsn, campaign_id)
+    report = json.loads(
+        evidence.verify_bundle(job["evidence_path"]).file_data["report.json"]
+    )
+    assert report["reason_code"] == "BUILD_PROVENANCE_MISSING"
+    _settled(isolated_database, family_id, campaign_id, worker)
