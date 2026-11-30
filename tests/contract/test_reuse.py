@@ -21,6 +21,8 @@ from test_evidence_v2 import (
     _manifest,
     _report_build_provenance,
     _write_v2_bundle,
+    bind_registry_case_config,
+    registry_case_config,
 )
 from test_plan_family import ROUND_PLAN_V2
 
@@ -81,6 +83,8 @@ def _with_build_spec_outputs(plan: dict, outputs: list[str]) -> dict:
     updated = deepcopy(plan)
     updated["build_spec"]["outputs"] = list(outputs)
     updated["build_recipe_digest"] = jsonutil.digest_json(updated["build_spec"])
+    # P2 #73 R5-B3: the registered BuildSpec is bound through case_config.
+    bind_registry_case_config(updated)
     return updated
 
 
@@ -119,6 +123,14 @@ def _validation_files(
     files["plan.json"] = (
         "plan",
         json.dumps(plan, sort_keys=True).encode() + b"\n",
+    )
+    # P2 #73 R5-B3: the archived case_config whose digest the plan froze.
+    files["metadata/case.json"] = (
+        "case_config",
+        jsonutil.canonical_bytes(
+            {"case_config": registry_case_config(plan["build_spec"])}
+        )
+        + b"\n",
     )
     # A complete validation report mirrors the manifest provenance pointers.
     report = {

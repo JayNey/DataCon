@@ -19,7 +19,9 @@ from test_evidence import (
     make_bundle,
 )
 
-from datacon import contracts, evidence
+from test_plan_family import BUILD_SPEC as _PLAN_FAMILY_BUILD_SPEC  # noqa: E402
+
+from datacon import contracts, evidence, jsonutil
 from datacon.evidence import BundleError, export_bundle, verify_bundle
 
 # The complete frozen v0.1 role table. It is listed explicitly rather than
@@ -75,6 +77,34 @@ DIGEST = "sha256:" + "a" * 64
 OTHER_DIGEST = "sha256:" + "b" * 64
 VERSIONS = ("vulnerable", "fixed")
 PHASES = ("normal", "candidate_1", "candidate_2")
+# P2 #73 R5-B3: a guided bundle (campaign, reuse validation) binds
+# metadata/case.json to plan.case_config_digest and its registry entry's
+# build_spec to plan.build_spec, so these fixtures carry a real registered
+# BuildSpec (a cmake one, whose face is the fixtures' compile_commands.json)
+# instead of an empty case.json.
+REGISTERED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
+
+
+def registry_case_config(build_spec, *, case_id="fixture-c-parser") -> dict:
+    """The archived case_config of a case registered with ``build_spec``."""
+    return {
+        "case_id": case_id,
+        "registry_entry": {"build_spec": json.loads(json.dumps(build_spec))},
+    }
+
+
+def bind_registry_case_config(plan: dict, build_spec=None) -> bytes:
+    """Bind ``plan`` to a registry case_config; return the case.json bytes.
+
+    ``plan.build_spec`` (or ``build_spec``) is the registered one, and
+    ``plan.case_config_digest`` is the digest of exactly the shipped
+    ``case_config``, as the guided bundle writers produce.
+    """
+    if build_spec is not None:
+        plan["build_spec"] = json.loads(json.dumps(build_spec))
+    case_config = registry_case_config(plan["build_spec"])
+    plan["case_config_digest"] = jsonutil.digest_json(case_config)
+    return jsonutil.canonical_bytes({"case_config": case_config}) + b"\n"
 
 
 def _write_v2_bundle(tmp_path: Path, manifest, files, *, name="v2-bundle"):
@@ -158,6 +188,10 @@ def _base_files(*, execution, campaign):
                 files[base + "metadata.json"] = ("replay_metadata", b"{}\n")
         files["review.json"] = ("review", b'{"decision":"approve"}\n')
     if campaign:
+        plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+        case_json = bind_registry_case_config(plan, REGISTERED_BUILD_SPEC)
+        files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
+        files["metadata/case.json"] = ("case_config", case_json)
         files["fuzz/fuzz.log"] = ("fuzz_log", b"fuzz log\n")
         files["fuzz/provenance.json"] = ("fuzz_provenance", b"{}\n")
         files["review.json"] = ("review", b'{"decision":"approve"}\n')

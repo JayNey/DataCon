@@ -26,7 +26,11 @@ from test_build_spec_execution import (  # noqa: E402
     FIXTURE_CASES,
     _configure_isolated_roots,
 )
-from test_fuzz import _Clock, _FakeCampaignSandbox  # noqa: E402
+from test_fuzz import (  # noqa: E402
+    _Clock,
+    _FakeCampaignSandbox,
+    assert_registry_binding_fails_closed,
+)
 
 pytestmark = pytest.mark.postgres
 
@@ -164,6 +168,11 @@ def test_guided_submit_runs_end_to_end_through_human_review(
     assert [item["round_no"] for item in index["rounds"]] == [1]
     validation = evidence.verify_bundle(state.load_job(database.dsn, round_id)["evidence_path"])
     assert validation.manifest["reuse_origin"]["source_job_id"] == str(campaign_id)
+    # P2 #73 R5-B3: the reuse validation bundle's registry binding is
+    # fail-closed exactly like the campaign's.
+    assert_registry_binding_fails_closed(
+        state.load_job(database.dsn, round_id)["evidence_path"], tmp_path / "r5-b3"
+    )
     # One sandbox per executed child; the validation round never rebuilt.
     assert len(sandboxes) == 2 and sandboxes[1].build_calls == []
 

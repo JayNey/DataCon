@@ -1624,6 +1624,41 @@ def _role_paths(
     return matches
 
 
+def _load_case_config(
+    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+) -> Mapping[str, Any]:
+    """The archived ``metadata/case.json`` ``case_config`` (fail-closed)."""
+    entry = listed.get("metadata/case.json")
+    if entry is None:
+        raise BundleError(
+            "INVALID_MANIFEST", "metadata/case.json is required for complete evidence"
+        )
+    if entry["role"] != "case_config":
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "metadata/case.json must carry the case_config role",
+        )
+    document = _parse_json_file(data, "metadata/case.json")
+    return _mapping(document.get("case_config"), "case_config")
+
+
+def _require_case_config_digest(
+    case_config: Mapping[str, Any], plan: Mapping[str, Any]
+) -> None:
+    """``case_config`` must be exactly what ``plan.case_config_digest`` froze."""
+    try:
+        computed = jsonutil.digest_json(dict(case_config))
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise BundleError(
+            "INVALID_MANIFEST", f"case config is not canonical JSON: {error}"
+        ) from error
+    if computed != plan.get("case_config_digest"):
+        raise BundleError(
+            "DIGEST_MISMATCH",
+            "metadata/case.json does not match plan.case_config_digest",
+        )
+
+
 def _case_binding(
     plan: Mapping[str, Any],
     listed: Mapping[str, Mapping[str, Any]],
@@ -1638,29 +1673,8 @@ def _case_binding(
     have no standalone plan field) back to the plan instead of trusting
     report.json.
     """
-    entry = listed.get("metadata/case.json")
-    if entry is None:
-        raise BundleError(
-            "INVALID_MANIFEST", "metadata/case.json is required for complete evidence"
-        )
-    if entry["role"] != "case_config":
-        raise BundleError(
-            "INVALID_MANIFEST",
-            "metadata/case.json must carry the case_config role",
-        )
-    document = _parse_json_file(data, "metadata/case.json")
-    case_config = _mapping(document.get("case_config"), "case_config")
-    try:
-        computed = jsonutil.digest_json(case_config)
-    except (ValueError, UnicodeError, RecursionError) as error:
-        raise BundleError(
-            "INVALID_MANIFEST", f"case config is not canonical JSON: {error}"
-        ) from error
-    if computed != plan.get("case_config_digest"):
-        raise BundleError(
-            "DIGEST_MISMATCH",
-            "metadata/case.json does not match plan.case_config_digest",
-        )
+    case_config = _load_case_config(listed, data)
+    _require_case_config_digest(case_config, plan)
     if case_config.get("case_id") != plan.get("case_id"):
         raise BundleError("INVALID_MANIFEST", "case config names a different case")
     if case_config.get("cve_id") != plan.get("cve_id"):
@@ -3951,23 +3965,34 @@ def _verify_v2_registered_build_spec(
 ) -> None:
     """The plan's BuildSpec is the one the archived case registry entry names.
 
-    Delta §5 (改9 增补): a v2 plan takes ``build_spec`` verbatim from
-    ``cases.<case_id>.build_spec``. When the archived ``metadata/case.json``
-    carries a registered BuildSpec, ``plan.json`` must carry exactly it.
+    Delta §5 (改9 增补): a guided v2 plan (campaign, reuse validation) takes
+    ``build_spec`` verbatim from ``cases.<case_id>.build_spec``, and the
+    registry entry is part of ``case_config``, so the BuildSpec is bound by
+    both ``case_config_digest`` and ``build_recipe_digest``. Fail-closed
+    (§12 #5, P2 #73 R5-B3): a missing ``metadata/case.json``, registry entry
+    or BuildSpec is ``INVALID_MANIFEST``; a ``case_config`` that is not the
+    one ``plan.case_config_digest`` froze is ``DIGEST_MISMATCH``.
     """
-    if "metadata/case.json" not in listed or "plan.json" not in listed:
-        return
-    document = _parse_json_file(data, "metadata/case.json")
-    case_config = document.get("case_config") if isinstance(document, Mapping) else None
-    entry = case_config.get("registry_entry") if isinstance(case_config, Mapping) else None
-    if not isinstance(entry, Mapping) or "build_spec" not in entry:
-        return
+    if "plan.json" not in listed:
+        raise BundleError("INVALID_MANIFEST", "plan.json is required")
+    case_config = _load_case_config(listed, data)
+    entry = case_config.get("registry_entry")
+    if not isinstance(entry, Mapping):
+        raise BundleError(
+            "INVALID_MANIFEST", "metadata/case.json carries no case_config.registry_entry"
+        )
+    if "build_spec" not in entry:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "the archived registry entry declares no reviewed build_spec",
+        )
     plan = _parse_json_file(data, "plan.json")
     if plan.get("build_spec") != entry["build_spec"]:
         raise BundleError(
             "INVALID_MANIFEST",
             "plan build_spec does not match the archived registry entry build_spec",
         )
+    _require_case_config_digest(case_config, plan)
 
 
 def _verify_v2_non_reuse(data: Mapping[str, bytes], bundle_kind: str) -> None:

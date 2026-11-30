@@ -646,3 +646,71 @@ def test_campaign_bundle_build_spec_is_bound_to_the_registry_entry(tmp_path, mon
         evidence.verify_bundle(
             _tampered_copy("forged-case-only", "metadata/case.json", _forge_case)
         )
+    assert_registry_binding_fails_closed(result.evidence_path, tmp_path / "r5-b3")
+
+
+def _tampered_bundle(source, copy, relative, mutate):
+    """Copy ``source`` and rewrite (``mutate`` returns the document) or drop
+    ``relative``, keeping the manifest's own sha/size entries consistent."""
+    import hashlib as _hashlib
+
+    shutil.copytree(source, copy)
+    for path in copy.rglob("*"):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    target = copy / relative
+    if mutate is None:
+        target.unlink()
+        manifest["files"] = [
+            entry for entry in manifest["files"] if entry["path"] != relative
+        ]
+    else:
+        document = json.loads(target.read_text())
+        mutate(document)
+        data = jsonutil.canonical_bytes(document) + b"\n"
+        target.write_bytes(data)
+        for entry in manifest["files"]:
+            if entry["path"] == relative:
+                entry["sha256"] = _hashlib.sha256(data).hexdigest()
+                entry["size_bytes"] = len(data)
+    (copy / "manifest.json").write_bytes(
+        evidence.canonical_manifest_bytes(manifest) + b"\n"
+    )
+    return copy
+
+
+def assert_registry_binding_fails_closed(bundle, workdir):
+    """P2 #73 R5-B3: a guided bundle's registry binding is fail-closed.
+
+    Delta §5 (改9 增补): verify_bundle binds a campaign or reuse validation
+    bundle's ``metadata/case.json`` to ``plan.case_config_digest`` and its
+    ``registry_entry.build_spec`` to ``plan.build_spec``. Dropping the
+    BuildSpec, the registry entry or the case.json file, or editing any other
+    case_config field, is a BundleError; ac8745f accepted the first two (and
+    never compared case.json with plan.case_config_digest).
+    """
+    evidence.verify_bundle(bundle)
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    def _drop_build_spec(document):
+        document["case_config"]["registry_entry"].pop("build_spec")
+
+    def _drop_registry_entry(document):
+        document["case_config"].pop("registry_entry")
+
+    def _other_field(document):
+        document["case_config"]["registry_entry"]["advisory"]["license"] = "MIT"
+
+    expected = {
+        "drop-build-spec": ("INVALID_MANIFEST", _drop_build_spec),
+        "drop-registry-entry": ("INVALID_MANIFEST", _drop_registry_entry),
+        "drop-case-json": ("INVALID_MANIFEST", None),
+        "other-field": ("DIGEST_MISMATCH", _other_field),
+    }
+    for name, (reason, mutate) in expected.items():
+        copy = _tampered_bundle(
+            bundle, workdir / name, "metadata/case.json", mutate
+        )
+        with pytest.raises(evidence.BundleError) as caught:
+            evidence.verify_bundle(copy)
+        assert caught.value.reason_code == reason, (name, caught.value)
