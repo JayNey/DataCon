@@ -307,7 +307,13 @@ def _write_v2_bundle(
             "build_log",
             f"build {version} ok\n".encode("utf-8"),
         )
-        files_spec[f"build/{version}/parser"] = (
+        # PR #78 R2: a fixed execution ships exactly plan.build_spec.outputs
+        # under build/<version>/, at the writer's archive path (the output's
+        # own relative path, e.g. build/<version>/build/parser).
+        artifact_rel = (
+            plan["build_spec"]["outputs"][0] if bundle_kind == "execution" else "parser"
+        )
+        files_spec[f"build/{version}/{artifact_rel}"] = (
             "build_artifact",
             f"elf-{version}".encode("utf-8"),
         )

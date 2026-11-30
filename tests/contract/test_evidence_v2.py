@@ -84,7 +84,11 @@ PHASES = ("normal", "candidate_1", "candidate_2")
 # instead of an empty case.json.
 REGISTERED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
 # T12 改9 增补: a fixed execution bundle binds the registry's fixed_build_spec.
+# PR #78 R2: its outputs are the replay parser alone, archived at
+# build/<version>/parser exactly as the real writer does (the registered
+# fixed_build_spec in tests/fixtures/cases lists ``outputs: ["parser"]``).
 REGISTERED_FIXED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
+REGISTERED_FIXED_BUILD_SPEC["outputs"] = ["parser"]
 
 
 def registry_case_config(
@@ -3014,8 +3018,26 @@ def test_v2_pre_build_failed_bundle_in_writer_shape_verifies(tmp_path):
     assert not any(path.startswith("build/") for path in verified.file_data)
 
 
+def _fixed_build_metadata(files, version="fixed", *, outputs, digests=None):
+    """Write ``build/<version>/metadata.json`` with ``files``/``file_digests`` outputs."""
+    metadata = {
+        "files": {"outputs": outputs},
+        "file_digests": {"outputs": outputs if digests is None else digests},
+    }
+    files[f"build/{version}/metadata.json"] = (
+        "build_metadata",
+        json.dumps(metadata).encode() + b"\n",
+    )
+    return metadata
+
+
 def _fixed_bundle_with_fuzzer(variant):
-    """A synthetic non-reuse (fixed) execution bundle carrying a fuzzer output."""
+    """A synthetic non-reuse (fixed) execution bundle carrying a fuzzer output.
+
+    PR #78 R2 B-1/S-1 add the list/value-path shapes of ``outputs``, a report
+    whose ``builds`` repeats the forged record verbatim, case variants of the
+    fuzzer basename and a product the plan never declared.
+    """
     files = _base_files(execution=True, campaign=False)
     if variant == "plan_build_spec":
         spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
@@ -3028,25 +3050,69 @@ def _fixed_bundle_with_fuzzer(variant):
         files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
     elif variant == "bundle_file":
         files["build/fixed/fuzzer"] = ("build_artifact", b"fuzzer\n")
-    else:  # build metadata files.outputs
-        metadata = {
-            "files": {"outputs": {"parser": "build/fixed/parser", "fuzzer": "build/fixed/fuzzer"}},
-            "file_digests": {"outputs": {"parser": DIGEST, "fuzzer": OTHER_DIGEST}},
-        }
-        files["build/fixed/metadata.json"] = (
-            "build_metadata",
-            json.dumps(metadata).encode() + b"\n",
+    elif variant == "files_outputs":
+        _fixed_build_metadata(
+            files,
+            outputs={"parser": "build/fixed/parser", "fuzzer": "build/fixed/fuzzer"},
+            digests={"parser": DIGEST, "fuzzer": OTHER_DIGEST},
         )
+    elif variant == "outputs_list_fuzzer":
+        _fixed_build_metadata(files, outputs=["fuzzer"])
+    elif variant == "outputs_list_parser_fuzzer":
+        _fixed_build_metadata(files, outputs=["parser", "fuzzer"])
+    elif variant == "outputs_list_paths":
+        _fixed_build_metadata(
+            files, outputs=["build/fixed/parser", "build/fixed/fuzzer"]
+        )
+    elif variant == "outputs_value_path":
+        _fixed_build_metadata(
+            files,
+            outputs={"parser": "build/fixed/parser", "aux": "build/fixed/fuzzer"},
+            digests={"parser": DIGEST, "aux": OTHER_DIGEST},
+        )
+    elif variant == "outputs_list_with_report_builds":
+        record = _fixed_build_metadata(files, outputs=["parser", "fuzzer"])
+        files["report.json"] = _bound_report(report=True, builds=[record])
+    elif variant == "bundle_file_upper":
+        files["build/fixed/FUZZER"] = ("build_artifact", b"fuzzer\n")
+    elif variant == "bundle_file_suffix":
+        files["build/fixed/fuzzer.bin"] = ("build_artifact", b"fuzzer\n")
+    elif variant == "bundle_file_extra":
+        files["build/fixed/extra"] = ("build_artifact", b"extra\n")
+    else:  # pragma: no cover - parametrization guard
+        raise AssertionError(variant)
     return files
 
 
-@pytest.mark.parametrize("variant", ["plan_build_spec", "bundle_file", "files_outputs"])
-def test_v2_fixed_execution_with_a_fuzzer_output_is_invalid_manifest(tmp_path, variant):
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("plan_build_spec", "fuzzer"),
+        ("bundle_file", "fuzzer"),
+        ("files_outputs", "fuzzer"),
+        # PR #78 R2 B-1: non-object outputs and value-path forgeries.
+        ("outputs_list_fuzzer", "must be an object"),
+        ("outputs_list_parser_fuzzer", "must be an object"),
+        ("outputs_list_paths", "must be an object"),
+        ("outputs_value_path", "fuzzer"),
+        ("outputs_list_with_report_builds", "must be an object"),
+        # PR #78 R2 S-1: casefolded basename and the plan-outputs whitelist.
+        ("bundle_file_upper", "fuzzer"),
+        ("bundle_file_suffix", "build_spec.outputs"),
+        ("bundle_file_extra", "build_spec.outputs"),
+    ],
+)
+def test_v2_fixed_execution_with_a_fuzzer_output_is_invalid_manifest(
+    tmp_path, variant, match
+):
     """S-2 (T12 改9 增补): a non-reuse execution builds the replay parser alone.
 
     A fuzzer output in ``plan.build_spec.outputs``, in the bundle's build
     files or in a build record's ``files.outputs`` fails closed as
-    ``INVALID_MANIFEST``. The unmodified fixed bundle still verifies.
+    ``INVALID_MANIFEST``. PR #78 R2: ``outputs`` that is not an object, a
+    fuzzer reached through a value path or a casefolded basename, and any
+    shipped product outside ``plan.build_spec.outputs`` fail the same way.
+    The unmodified fixed bundle still verifies.
     """
     clean = _write_v2_bundle(
         tmp_path,
@@ -3064,4 +3130,78 @@ def test_v2_fixed_execution_with_a_fuzzer_output_is_invalid_manifest(tmp_path, v
     with pytest.raises(BundleError) as caught:
         verify_bundle(root)
     assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
-    assert "fuzzer" in str(caught.value), caught.value
+    assert match in str(caught.value), caught.value
+
+
+def test_v2_fixed_execution_with_writer_shaped_outputs_verifies(tmp_path):
+    """PR #78 R2 anti-false-kill: the real writer's outputs object passes.
+
+    ``_persist_build`` writes ``files.outputs`` / ``file_digests.outputs`` as
+    objects keyed by the normalized plan output, one key per archived file.
+    """
+    files = _base_files(execution=True, campaign=False)
+    for version in VERSIONS:
+        _fixed_build_metadata(
+            files,
+            version,
+            outputs={"parser": f"build/{version}/parser"},
+            digests={"parser": DIGEST},
+        )
+    root = _write_v2_bundle(
+        tmp_path, _manifest("execution"), files, name="fixed-writer-outputs"
+    )
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("outputs_list", "must be an object"),
+        ("outputs_fuzzer_key", "fuzzer"),
+        ("extra_file", "build_spec.outputs"),
+        ("extra_key", "build_spec.outputs"),
+    ],
+)
+def test_v2_fixed_partial_execution_outputs_are_whitelisted(tmp_path, variant, match):
+    """PR #78 R2 B-1/S-1: a FAILED partial fixed bundle is held to the same rule.
+
+    A failed build archives the plan outputs it produced, so a partial
+    bundle's products and ``outputs`` keys are a subset of
+    ``plan.build_spec.outputs``; a list, a fuzzer or an undeclared product is
+    ``INVALID_MANIFEST``. The unmodified partial bundle and one whose build
+    produced no product at all still verify.
+    """
+    manifest = _manifest("execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING")
+    clean = _write_v2_bundle(
+        tmp_path, manifest, _partial_execution_files(), name="partial-clean"
+    )
+    assert verify_bundle(clean).manifest["verdict"] == "FAILED"
+    no_product = _partial_execution_files()
+    del no_product["build/vulnerable/parser"]
+    root = _write_v2_bundle(tmp_path, manifest, no_product, name="partial-no-product")
+    assert verify_bundle(root).manifest["verdict"] == "FAILED"
+
+    files = _partial_execution_files()
+    if variant == "outputs_list":
+        _fixed_build_metadata(files, "vulnerable", outputs=["parser", "fuzzer"])
+    elif variant == "outputs_fuzzer_key":
+        _fixed_build_metadata(
+            files,
+            "vulnerable",
+            outputs={"parser": "build/vulnerable/parser", "Fuzzer": "x"},
+            digests={"parser": DIGEST, "Fuzzer": OTHER_DIGEST},
+        )
+    elif variant == "extra_file":
+        files["build/vulnerable/extra"] = ("build_artifact", b"extra\n")
+    else:
+        _fixed_build_metadata(
+            files,
+            "vulnerable",
+            outputs={"parser": "build/vulnerable/parser", "extra": "build/vulnerable/extra"},
+            digests={"parser": DIGEST, "extra": OTHER_DIGEST},
+        )
+    root = _write_v2_bundle(tmp_path, manifest, files, name=f"partial-{variant}")
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value

@@ -4001,7 +4001,10 @@ def _verify_v2_registered_build_spec(
 
 
 def _verify_v2_fixed_replay_only(
-    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+    listed: Mapping[str, Mapping[str, Any]],
+    data: Mapping[str, bytes],
+    *,
+    partial_execution: bool = False,
 ) -> None:
     """A non-reuse (fixed) execution built no fuzz target (S-2).
 
@@ -4009,7 +4012,17 @@ def _verify_v2_fixed_replay_only(
     product alone, so the plan's BuildSpec must pass the same replay-only
     rule as the freeze, and neither the bundle's build files nor a build
     record's ``files.outputs``/``file_digests.outputs`` may carry a fuzzer.
-    Any of them fails closed as ``INVALID_MANIFEST``.
+
+    PR #78 R2 (B-1/S-1): the rule is a whitelist, not a name blacklist.
+    ``files``/``file_digests`` and their ``outputs`` must be objects when
+    present; every key and string value is normalized and none may have a
+    basename that casefolds to ``fuzzer`` (the freeze's own predicate); the
+    ``outputs`` keys and the files actually shipped under ``build/<v>/``
+    (beside ``metadata.json``, ``build.log`` and ``build_provenance/``) must
+    equal the normalized ``plan.build_spec.outputs``, or be a subset of it in
+    a partial (FAILED/INCONCLUSIVE) bundle, since a failed build archives
+    only the outputs it produced. Any breach fails closed as
+    ``INVALID_MANIFEST``.
     """
     plan = _parse_json_file(data, "plan.json")
     outputs_error = build_provenance.replay_only_outputs_error(plan.get("build_spec"))
@@ -4017,36 +4030,86 @@ def _verify_v2_fixed_replay_only(
         raise BundleError(
             "INVALID_MANIFEST", f"a fixed execution plan is not replay-only: {outputs_error}"
         )
+    declared = set(_declared_build_outputs(plan.get("build_spec")))
     for path in listed:
         parts = PurePosixPath(path).parts
         if (
             len(parts) >= 3
             and parts[0] == "build"
-            and parts[-1] == build_provenance.FUZZER_OUTPUT_NAME
+            and build_provenance.is_fuzzer_output_name(path)
         ):
             raise BundleError(
                 "INVALID_MANIFEST", f"a fixed execution bundle must not ship a fuzzer: {path}"
             )
+
+    def _require_declared(names: set[str], label: str) -> None:
+        if names == declared or (partial_execution and names <= declared):
+            return
+        relation = "be a subset of" if partial_execution else "equal"
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"{label} {sorted(names)} of a fixed execution must {relation} the "
+            f"plan build_spec.outputs {sorted(declared)}",
+        )
+
     for version in _REPLAY_VERSIONS:
-        relative = f"build/{version}/metadata.json"
-        if relative not in data:
-            continue
-        record = _parse_json_file(data, relative)
-        for key in ("files", "file_digests"):
-            block = record.get(key)
-            outputs = block.get("outputs") if isinstance(block, Mapping) else None
-            if not isinstance(outputs, Mapping):
-                continue
-            for name in outputs:
-                if (
-                    isinstance(name, str)
-                    and PurePosixPath(name).name == build_provenance.FUZZER_OUTPUT_NAME
-                ):
+        prefix = f"build/{version}/"
+        relative = prefix + "metadata.json"
+        if relative in data:
+            record = _parse_json_file(data, relative)
+            for key in ("files", "file_digests"):
+                if key not in record:
+                    continue
+                block = record[key]
+                if not isinstance(block, Mapping):
                     raise BundleError(
                         "INVALID_MANIFEST",
-                        f"{relative} {key}.outputs of a fixed execution must not "
-                        f"list a fuzzer: {name}",
+                        f"{relative} {key} of a fixed execution must be an object",
                     )
+                if "outputs" not in block:
+                    continue
+                outputs = block["outputs"]
+                if not isinstance(outputs, Mapping):
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        f"{relative} {key}.outputs of a fixed execution must be "
+                        "an object",
+                    )
+                names: set[str] = set()
+                for index, (name, value) in enumerate(outputs.items()):
+                    if not isinstance(name, str) or not isinstance(value, str):
+                        raise BundleError(
+                            "INVALID_MANIFEST",
+                            f"{relative} {key}.outputs of a fixed execution must "
+                            "map output paths to strings",
+                        )
+                    for candidate in (name, value):
+                        if build_provenance.is_fuzzer_output_name(candidate):
+                            raise BundleError(
+                                "INVALID_MANIFEST",
+                                f"{relative} {key}.outputs of a fixed execution "
+                                f"must not list a fuzzer: {candidate}",
+                            )
+                    try:
+                        norm_rel, _ = build_provenance.validate_build_spec_output_path(
+                            name, index
+                        )
+                    except ValueError as error:
+                        raise BundleError(
+                            "INVALID_MANIFEST",
+                            f"{relative} {key}.outputs key {name!r} is not a "
+                            f"valid output path: {error}",
+                        ) from error
+                    names.add(norm_rel)
+                _require_declared(names, f"{relative} {key}.outputs keys")
+        shipped = {
+            path[len(prefix) :]
+            for path in listed
+            if path.startswith(prefix)
+            and path not in (prefix + "metadata.json", prefix + "build.log")
+            and not path.startswith(prefix + "build_provenance/")
+        }
+        _require_declared(shipped, f"build/{version}/ products")
 
 
 def _verify_v2_non_reuse(data: Mapping[str, bytes], bundle_kind: str) -> None:
@@ -4997,7 +5060,9 @@ def _verify_bundle_v2(
         # A non-reuse execution is the fixed round (T12 改9 增补): its plan
         # takes the registry's fixed_build_spec. Partial bundles included.
         _verify_v2_registered_build_spec(listed, data, field="fixed_build_spec")
-        _verify_v2_fixed_replay_only(listed, data)
+        _verify_v2_fixed_replay_only(
+            listed, data, partial_execution=partial_execution
+        )
     if bundle_kind == "execution":
         if manifest.get("reuse_origin") is not None:
             _verify_v2_reuse_plan(manifest, data)
