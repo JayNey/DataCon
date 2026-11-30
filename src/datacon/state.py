@@ -300,8 +300,9 @@ def claim_next(
     ``v2_worker_scope`` (T12 B, P2 B6) narrows a v2 claim to what
     ``workflow.run_worker`` can finish for a v2 row: execution
     (READY/RUNNING/ARCHIVING), synchronization (unsynced READY/BLOCKED or
-    AWAITING_REVIEW), an expired review window and the guided campaign
-    preparation (QUEUED/PREPARING campaign children). Other v2 rows in
+    AWAITING_REVIEW), an expired review window and the first-plan
+    preparation (QUEUED/PREPARING guided campaign children and, T12 改9
+    增补, the fixed family's round 1). Other v2 rows in
     QUEUED/PREPARING and any open AWAITING_REVIEW window are left untouched
     instead of being claimed and released in a loop.
     """
@@ -332,7 +333,13 @@ def claim_next(
               AND (
                   (job_kind = 'family'
                    AND state = 'BLOCKED'
-                   AND workflow_synced = false)
+                   AND workflow_synced = false
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs unarchived_child
+                       WHERE unarchived_child.parent_job_id = jobs.job_id
+                         AND unarchived_child.state = 'BLOCKED'
+                         AND unarchived_child.evidence_status IS NULL
+                   ))
                   OR (job_kind IN ('campaign', 'round')
                       AND (
                           state = 'BLOCKED'
@@ -383,7 +390,18 @@ def claim_next(
     if job_contract_version == 2 and v2_worker_scope:
         v2_scope_clause = """
               AND NOT (state IN ('QUEUED', 'PREPARING')
-                       AND job_kind IS DISTINCT FROM 'campaign')
+                       AND job_kind IS DISTINCT FROM 'campaign'
+                       AND NOT (
+                           job_kind = 'round' AND round_no = 1
+                           AND EXISTS (
+                               SELECT 1 FROM jobs first_parent
+                               WHERE first_parent.job_id = jobs.parent_job_id
+                                 AND COALESCE(
+                                     first_parent.request->'exploration'->>'mode',
+                                     'fixed'
+                                 ) = 'fixed'
+                           )
+                       ))
               AND NOT (
                   state = 'AWAITING_REVIEW'
                   AND workflow_synced = true
@@ -496,7 +514,7 @@ def claim_next(
                       prepare_deadline_at, review_deadline_at,
                       execute_deadline_at, verdict, verdict_reason,
                       evidence_digest, evidence_path, evidence_status,
-                      evidence_error
+                      evidence_error, job_kind, round_no
             """,
             (
                 worker_id,
@@ -841,8 +859,13 @@ def freeze_plan(
             _assert_envelope_within_case_registry(
                 normalized_envelope, job["request"], case_root=case_root
             )
-            if job.get("job_kind") == "campaign":
-                _assert_registered_build_spec(plan, case_root=case_root)
+            # Both first plans (guided campaign, fixed round 1) take their
+            # BuildSpec verbatim from the registry (delta §5 改9 增补).
+            _assert_registered_build_spec(
+                plan,
+                case_root=case_root,
+                mode="guided" if job.get("job_kind") == "campaign" else "fixed",
+            )
         elif envelope is not None:
             raise StateError("only the first plan may freeze an envelope")
         if job["state"] not in ("PREPARING", "AWAITING_REVIEW"):
@@ -1359,15 +1382,26 @@ def unadmitted_round_children(
 
 
 def unarchived_blocked_families(dsn: str) -> list[dict[str, Any]]:
-    """v2 families that ended BLOCKED without their blocked bundle."""
+    """v2 families that ended BLOCKED without their blocked bundle.
+
+    A family whose child is still ``BLOCKED`` without its own blocked bundle
+    (for example a review reject/expiry whose child write failed, S-1) is
+    left out until that child is archived: children archive before their
+    family, and the family stays in the D38 drain set meanwhile. The v2
+    claim gate applies the same rule to family rows.
+    """
     with _connect(dsn) as connection:
         return [
             dict(row)
             for row in connection.execute(
-                "SELECT job_id, generation, reason_code, last_error FROM jobs "
-                "WHERE job_contract_version = 2 AND job_kind = 'family' "
-                "AND state = 'BLOCKED' AND evidence_status IS NULL "
-                "ORDER BY submitted_at, job_id"
+                "SELECT f.job_id, f.generation, f.reason_code, f.last_error "
+                "FROM jobs f "
+                "WHERE f.job_contract_version = 2 AND f.job_kind = 'family' "
+                "AND f.state = 'BLOCKED' AND f.evidence_status IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM jobs c "
+                "WHERE c.parent_job_id = f.job_id AND c.state = 'BLOCKED' "
+                "AND c.evidence_status IS NULL) "
+                "ORDER BY f.submitted_at, f.job_id"
             ).fetchall()
         ]
 
@@ -1405,17 +1439,26 @@ def settle_archived_blocked_family(dsn: str, job_id: UUID) -> bool:
 
 
 def unarchived_blocked_campaign_children(dsn: str) -> list[dict[str, Any]]:
-    """BLOCKED v2 campaigns without a blocked bundle whose lease expired (R5-S3).
+    """BLOCKED v2 first children without a blocked bundle whose lease expired.
 
-    A campaign blocked before its first approval (prepare or freeze) whose
+    A first child blocked before its first approval (prepare or freeze) whose
     ``record_blocked`` failed keeps ``evidence_status IS NULL``; the worker
-    archives it before ``converge_families``.
+    archives it before ``converge_families`` (P2 #73 R5-S3). The first child
+    is the guided campaign or (T12 改9 增补) the fixed family's round 1; a
+    fixed round 1 blocked before ``freeze_plan`` has no plan, so the
+    plan-bound round sweep (``unarchived_blocked_round_children``) never
+    lists it and it is listed here instead.
     """
     with _connect(dsn) as connection:
         rows = connection.execute(
             "SELECT job_id, family_id, reason_code, last_error, generation "
             "FROM jobs "
-            "WHERE job_contract_version = 2 AND job_kind = 'campaign' "
+            "WHERE job_contract_version = 2 "
+            "AND (job_kind = 'campaign' OR ("
+            "job_kind = 'round' AND round_no = 1 "
+            "AND NOT EXISTS (SELECT 1 FROM plans p WHERE p.job_id = jobs.job_id) "
+            "AND EXISTS (SELECT 1 FROM jobs f WHERE f.job_id = jobs.parent_job_id "
+            "AND COALESCE(f.request->'exploration'->>'mode', 'fixed') = 'fixed'))) "
             "AND state = 'BLOCKED' AND evidence_status IS NULL "
             "AND (lease_expires_at IS NULL "
             "OR lease_expires_at <= clock_timestamp()) "
@@ -2887,28 +2930,32 @@ def _request_execute_seconds(request: Any) -> int:
 
 
 def _assert_registered_build_spec(
-    plan: Mapping[str, Any], *, case_root: str | None
+    plan: Mapping[str, Any], *, case_root: str | None, mode: str = "guided"
 ) -> None:
-    """A v2 campaign first plan takes its BuildSpec verbatim from the registry.
+    """A v2 first plan takes its BuildSpec verbatim from the registry.
 
-    The case registry's ``cases.<case_id>.build_spec`` is the only source
+    The case registry's ``cases.<case_id>.build_spec`` (guided campaign) or
+    ``cases.<case_id>.fixed_build_spec`` (fixed round 1) is the only source
     (delta §5 改9 增补); ``build_recipe_digest`` must be its canonical digest.
     """
+    field = case_registry.V2_BUILD_SPEC_FIELDS[mode]
     try:
         case = case_registry.load_registry(case_root).case_for_v2(
-            str(plan.get("case_id"))
+            str(plan.get("case_id")), build_spec_field=field
         )
     except case_registry.CaseConfigurationError as error:
         # P2 #73 R3-S1: .case() re-reads the advisory snapshot, so a transient
         # I/O error stays retryable and a snapshot fault keeps its §10 class.
         raise _registry_error("the case registry is unavailable", error) from error
-    registered = case.entry.get("build_spec")
+    registered = case.entry.get(field)
     if not isinstance(registered, Mapping):
-        raise StateError("the case registry declares no reviewed build_spec")
+        raise StateError(f"the case registry declares no reviewed {field}")
     if plan.get("build_spec") != registered:
-        raise StateError("plan build_spec is not the registered case build_spec")
+        raise StateError(f"plan build_spec is not the registered case {field}")
     if plan.get("build_recipe_digest") != jsonutil.digest_json(dict(registered)):
-        raise StateError("plan build_recipe_digest does not match the registered build_spec")
+        raise StateError(
+            f"plan build_recipe_digest does not match the registered {field}"
+        )
 
 
 def _assert_envelope_within_case_registry(
@@ -3021,16 +3068,27 @@ def _assert_envelope_not_expanded(
             )
         # Missing request ceilings are treated conservatively as their fixed
         # defaults rather than as "unlimited": an absent ceiling cannot widen.
+        # A fixed request's omitted total is its execute budget (delta :102),
+        # the same default workflow.fixed_envelope_for builds the envelope
+        # with; a guided request keeps the conservative 0.
         ceiling_defaults = {
             "max_rounds": 1,
-            "max_total_seconds": 0,
+            "max_total_seconds": (
+                _request_execute_seconds(request) if original_mode == "fixed" else 0
+            ),
             "max_fuzz_seconds": 0,
         }
         original_ceilings = {}
         for field, default in ceiling_defaults.items():
-            original = exploration.get(field, default)
-            if type(original) is not int:
+            # PR #78 R3 S-2: only an omitted ceiling takes its default; a
+            # present but non-int one (a string, a bool, null) fails closed
+            # as 0 and never falls back to the execute budget.
+            if field not in exploration:
                 original = default
+            else:
+                original = exploration[field]
+                if type(original) is not int:
+                    original = 0
             original_ceilings[field] = original
         families = exploration.get("allowed_mutation_families")
         original_families = (
@@ -6597,10 +6655,14 @@ def expire_review(dsn: str, job_id: UUID, generation: int) -> bool:
                     "plan_digest": job["plan_digest"],
                 },
             )
+        # Child before family, as in record_review: a failed child write
+        # stops the post-commit archive before the family, which then waits
+        # for its child (unarchived_blocked_families and the claim gate).
+        pending_blocked.append((job_id, "REVIEW_EXPIRED", expiry_message))
+        if family_id is not None and family is not None:
             pending_blocked.append(
                 (family_id, "REVIEW_EXPIRED", expiry_message)
             )
-        pending_blocked.append((job_id, "REVIEW_EXPIRED", expiry_message))
         return True
 
 

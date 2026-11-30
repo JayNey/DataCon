@@ -1315,6 +1315,54 @@ def validate_build_spec_output_path(raw_output: str, index: int) -> tuple[str, s
     return norm_rel, f"/work/{norm_rel}"
 
 
+# T12 改9 增补 (delta §5): a fixed execution builds no fuzz target.
+FUZZER_OUTPUT_NAME = "fuzzer"
+
+
+def is_fuzzer_output_name(path: str) -> bool:
+    """Return True iff ``path`` names the fuzz target (PR #78 R2 S-1).
+
+    The path is normalized (``\\`` as ``/``, ``normpath``) and its basename
+    is compared to ``fuzzer`` after ``casefold``, so ``Fuzzer`` and
+    ``build/FUZZER`` match too. The fixed freeze
+    (:func:`replay_only_outputs_error`) and offline verification of a fixed
+    execution bundle call this one function.
+    """
+    normalized = posixpath.normpath(path.replace("\\", "/"))
+    return PurePosixPath(normalized).name.casefold() == FUZZER_OUTPUT_NAME
+
+
+def replay_only_outputs_error(build_spec: Any) -> str | None:
+    """Return why ``build_spec.outputs`` is not replay-only, or ``None``.
+
+    The fixed round's BuildSpec (``fixed_build_spec``) lists replay products
+    alone (delta §5 改9 增补): after normalization no output may have the
+    basename ``fuzzer``, compared casefolded (the guided campaign's fuzz
+    target, :func:`is_fuzzer_output_name`). The rule is
+    shared by the freeze (``CaseRegistry.case_for_v2``) and offline
+    verification of non-reuse execution bundles. Outputs the generic freeze
+    rules would reject are reported here too rather than accepted.
+    """
+    if not isinstance(build_spec, Mapping):
+        return "build_spec must be a JSON object"
+    outputs = build_spec.get("outputs")
+    if not isinstance(outputs, list) or not outputs:
+        return "build_spec.outputs must be a non-empty list"
+    for index, raw_output in enumerate(outputs):
+        if not isinstance(raw_output, str):
+            return f"build_spec.outputs[{index}] must be a string"
+        try:
+            norm_rel, _ = validate_build_spec_output_path(raw_output, index)
+        except ValueError as exc:
+            return str(exc)
+        if is_fuzzer_output_name(norm_rel):
+            return (
+                "fixed_build_spec.outputs must list replay products alone, "
+                f"but outputs[{index}] is a {FUZZER_OUTPUT_NAME}: {raw_output!r}"
+            )
+    return None
+
+
 def is_controlled_shim_path(
     value: Any,
     *,

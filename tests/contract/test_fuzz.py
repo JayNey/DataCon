@@ -679,7 +679,7 @@ def _tampered_bundle(source, copy, relative, mutate):
     return copy
 
 
-def assert_registry_binding_fails_closed(bundle, workdir):
+def assert_registry_binding_fails_closed(bundle, workdir, *, field="build_spec"):
     """P2 #73 R5-B3: a guided bundle's registry binding is fail-closed.
 
     Delta §5 (改9 增补): verify_bundle binds a campaign or reuse validation
@@ -687,13 +687,14 @@ def assert_registry_binding_fails_closed(bundle, workdir):
     ``registry_entry.build_spec`` to ``plan.build_spec``. Dropping the
     BuildSpec, the registry entry or the case.json file, or editing any other
     case_config field, is a BundleError; ac8745f accepted the first two (and
-    never compared case.json with plan.case_config_digest).
+    never compared case.json with plan.case_config_digest). ``field`` is
+    ``fixed_build_spec`` for a fixed execution bundle (T12 改9 增补).
     """
     evidence.verify_bundle(bundle)
     workdir.mkdir(parents=True, exist_ok=True)
 
     def _drop_build_spec(document):
-        document["case_config"]["registry_entry"].pop("build_spec")
+        document["case_config"]["registry_entry"].pop(field)
 
     def _drop_registry_entry(document):
         document["case_config"].pop("registry_entry")
