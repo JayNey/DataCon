@@ -1128,6 +1128,69 @@ def test_campaign_blocked_claim_defers_while_its_bundle_write_fails(
     _settled(isolated_database, family_id, campaign_id, worker)
 
 
+def test_blocked_campaign_sweep_alone_archives_an_expired_lease(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R6-S1: recover_unarchived_blocked_campaigns heals on its own.
+
+    The prepare-time record_blocked fails once; no claim runs in between.
+    While the campaign's lease is live the sweep skips it (returns 0, row
+    unchanged); once the lease expired the sweep alone archives it (returns
+    1, evidence_status='archived', workflow_synced still false, family still
+    AGGREGATING) and a second sweep is a no-op. The worker then finalizes the
+    campaign and converges the family. Without the sweep the call returns 0
+    and the campaign keeps evidence_status NULL.
+    """
+    root = _case_root_copy(
+        tmp_path, lambda doc: doc["cases"]["fixture-c-parser"].pop("build_spec")
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    fired = _flaky_record_blocked(monkeypatch, campaign_id, 1)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=60)
+    worker()
+    assert len(fired) == 1, fired
+    blocked = ("BLOCKED", "POLICY_DENIED", None, False)
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert child == blocked, child
+    assert family[0] == "AGGREGATING", family
+
+    def lease_live():
+        return isolated_database.connection.execute(
+            "SELECT lease_expires_at > clock_timestamp() FROM jobs WHERE job_id = %s",
+            (campaign_id,),
+        ).fetchone()[0]
+
+    def sweep():
+        return workflow.recover_unarchived_blocked_campaigns(
+            isolated_database.dsn, run_root=str(run_root)
+        )
+
+    assert lease_live() is True
+    assert sweep() == 0
+    assert _rows(isolated_database, family_id, campaign_id)[0] == blocked
+    isolated_database.connection.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE job_id = %s",
+        (campaign_id,),
+    )
+    assert sweep() == 1
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert child == ("BLOCKED", "POLICY_DENIED", "archived", False), child
+    assert family[0] == "AGGREGATING", family
+    assert sweep() == 0
+    assert len(fired) == 1, fired
+    for _ in range(3):
+        worker()
+        if _rows(isolated_database, family_id, campaign_id)[1][2] == "archived":
+            break
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "POLICY_DENIED", worker
+    )
+    assert _rows(isolated_database, family_id, campaign_id)[0][3] is True
+    _settled(isolated_database, family_id, campaign_id, worker)
+
+
 
 def test_family_blocked_archive_window_stays_in_the_drain_set(
     isolated_database, tmp_path, monkeypatch
