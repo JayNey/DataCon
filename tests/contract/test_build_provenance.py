@@ -16,7 +16,14 @@ from uuid import uuid4
 import pytest
 from test_plan import PLAN as BASE_PLAN_V1
 
+from test_evidence_v2 import (
+    INTEL_LICENSE_DOCUMENT,
+    INTEL_SNAPSHOT_DOCUMENT,
+    INTEL_SUMMARY,
+)
+
 from datacon import build_provenance as provenance, contracts, evidence, jsonutil
+from datacon.tools.model_outlet import build_model_audit, model_audit_summary
 
 PROVENANCE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "provenance"
 REPO_ROOT = "/work/repo"
@@ -267,6 +274,17 @@ def _write_v2_bundle(
     }
     if bundle_kind == "execution":
         report_doc["replays"] = replays_list
+    # T14/T15 (delta §8): the offline model audit and the case's intel
+    # documents, with their report summaries, as the writer archives them.
+    audit_record = build_model_audit(
+        job_id=job_id,
+        stage="hypothesis_aggregator",
+        provider="offline",
+        allowed_fields=(),
+        outcome="offline",
+    )
+    report_doc["model_audit"] = model_audit_summary(audit_record)
+    report_doc["intel"] = dict(INTEL_SUMMARY)
 
     files_spec: dict[str, tuple[str, bytes]] = {
         "report.json": ("report_json", jsonutil.canonical_bytes(report_doc) + b"\n"),
@@ -293,6 +311,12 @@ def _write_v2_bundle(
             "case_config",
             jsonutil.canonical_bytes(case_document) + b"\n",
         ),
+        "model/audit.json": (
+            "model_audit",
+            jsonutil.canonical_bytes(audit_record) + b"\n",
+        ),
+        "intel/snapshot.json": ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT),
+        "intel/license.json": ("license_record", INTEL_LICENSE_DOCUMENT),
     }
 
     for version, fixture_name in (

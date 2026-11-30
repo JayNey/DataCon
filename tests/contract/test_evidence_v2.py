@@ -2,8 +2,9 @@
 
 T10 owns the v2 dispatch and the fixed-path/role surface. Full semantic replay
 of report/plan belongs to later evidence tasks, so these bundles carry valid
-manifests and raw bytes; the verifier must accept them without T13/T14/T15
-roles and must fail closed on the conditional shapes.
+manifests and raw bytes and must fail closed on the conditional shapes. Since
+T13/T14/T15 the complete execution/campaign fixtures also carry the
+build_provenance, model_audit, intel_snapshot and license_record roles.
 """
 
 import hashlib
@@ -23,6 +24,8 @@ from test_plan_family import BUILD_SPEC as _PLAN_FAMILY_BUILD_SPEC  # noqa: E402
 
 from datacon import contracts, evidence, jsonutil
 from datacon.evidence import BundleError, export_bundle, verify_bundle
+from datacon.tools.intel_evidence import build_intel_documents
+from datacon.tools.model_outlet import build_model_audit, model_audit_summary
 
 # The complete frozen v0.1 role table. It is listed explicitly rather than
 # reflected from ``evidence._ROLE_NAMES`` so deleting a production role makes
@@ -89,6 +92,43 @@ REGISTERED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
 # fixed_build_spec in tests/fixtures/cases lists ``outputs: ["parser"]``).
 REGISTERED_FIXED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
 REGISTERED_FIXED_BUILD_SPEC["outputs"] = ["parser"]
+
+
+# T14/T15 (delta §8): a complete v2 execution/campaign bundle archives the
+# offline model audit and the case's intel documents. The fixture documents
+# are built through the producers' own closed schemas, as the writer does.
+_AUDIT_RECORD = build_model_audit(
+    job_id="00000000-0000-4000-8000-000000000014",
+    stage="hypothesis_aggregator",
+    provider="offline",
+    allowed_fields=(),
+    outcome="offline",
+)
+AUDIT_SUMMARY = model_audit_summary(_AUDIT_RECORD)
+AUDIT_DOCUMENT = jsonutil.canonical_bytes(_AUDIT_RECORD) + b"\n"
+_ADVISORY_BODY = b"fixture advisory\n"
+_INTEL = build_intel_documents(
+    None,
+    _ADVISORY_BODY,
+    case_id="fixture-c-parser",
+    source_id="fixture-c-parser/advisory",
+    source_url="https://nvd.invalid/vuln/detail/CVE-2099-0001",
+    snapshot_digest="sha256:" + hashlib.sha256(_ADVISORY_BODY).hexdigest(),
+    license="CC0-1.0",
+    permitted_uses=("analysis",),
+)
+INTEL_SUMMARY = {
+    "snapshot_digest": _INTEL.snapshot["snapshot_digest"],
+    "license": _INTEL.snapshot["license"],
+    "redirect_chain_digest": _INTEL.snapshot["redirect_chain_digest"],
+}
+INTEL_SNAPSHOT_DOCUMENT = jsonutil.canonical_bytes(_INTEL.snapshot) + b"\n"
+INTEL_LICENSE_DOCUMENT = jsonutil.canonical_bytes(_INTEL.license_record) + b"\n"
+AUDIT_INTEL_FILES = {
+    "model/audit.json": ("model_audit", AUDIT_DOCUMENT),
+    "intel/snapshot.json": ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT),
+    "intel/license.json": ("license_record", INTEL_LICENSE_DOCUMENT),
+}
 
 
 def registry_case_config(
@@ -162,6 +202,8 @@ def _base_files(*, execution, campaign):
                     "report": True,
                     "build_provenance_rules_version": "build-provenance-v1",
                     "build_provenance": _report_build_provenance(),
+                    "model_audit": AUDIT_SUMMARY,
+                    "intel": INTEL_SUMMARY,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -177,6 +219,7 @@ def _base_files(*, execution, campaign):
         "metadata/execution.json": ("execution_metadata", b"{}\n"),
         "metadata/probe.json": ("probe", b"{}\n"),
         "metadata/case.json": ("case_config", b"{}\n"),
+        **AUDIT_INTEL_FILES,
     }
     for version in VERSIONS:
         prefix = f"build/{version}/"
@@ -1772,6 +1815,8 @@ def _partial_execution_files():
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -2888,6 +2933,8 @@ def _bound_report(**fields):
     report = {
         "build_provenance_rules_version": "build-provenance-v1",
         "build_provenance": _report_build_provenance(),
+        "model_audit": AUDIT_SUMMARY,
+        "intel": INTEL_SUMMARY,
     }
     report.update(fields)
     return ("report_json", json.dumps(report, sort_keys=True).encode("utf-8") + b"\n")
@@ -3511,3 +3558,150 @@ def test_v2_fixed_nested_output_path_verifies(tmp_path):
     _with_carrier_builds(files, "execution", records)
     root = _write_v2_bundle(tmp_path, _manifest("execution"), files, name="nested-output")
     assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+
+# T14/T15 (delta §8): model_audit, intel_snapshot and license_record are
+# required roles of a complete v2 execution/campaign bundle. A partial
+# (FAILED/INCONCLUSIVE) or blocked bundle carries each exactly when it was
+# produced: a report.model_audit summary needs model/audit.json, a report.intel
+# summary needs intel/snapshot.json and intel/license.json, and the two intel
+# documents appear together.
+AUDIT_INTEL_ROLES = ("model_audit", "intel_snapshot", "license_record")
+AUDIT_INTEL_PATHS = {
+    "model_audit": "model/audit.json",
+    "intel_snapshot": "intel/snapshot.json",
+    "license_record": "intel/license.json",
+}
+
+
+def _report_with(files, **changes):
+    """Rewrite ``files["report.json"]``: set or (value ``...``) drop keys."""
+    role, data = files["report.json"]
+    report = json.loads(data)
+    for key, value in changes.items():
+        if value is ...:
+            report.pop(key, None)
+        else:
+            report[key] = value
+    files["report.json"] = (role, json.dumps(report, sort_keys=True).encode() + b"\n")
+    return files
+
+
+def _without_audit_intel(files):
+    """Drop every audit/intel file and report summary (the pre-T14 shape)."""
+    for path in AUDIT_INTEL_PATHS.values():
+        files.pop(path, None)
+    return _report_with(files, model_audit=..., intel=...)
+
+
+def _drop_audit_intel_role(files, role):
+    """Drop one produced role; the report summary stays (a forged omission)."""
+    files.pop(AUDIT_INTEL_PATHS[role])
+    return files
+
+
+@pytest.mark.parametrize("role", AUDIT_INTEL_ROLES)
+@pytest.mark.parametrize("bundle_kind", ["execution", "campaign"])
+def test_v2_complete_bundle_requires_model_audit_and_intel_roles(
+    tmp_path, bundle_kind, role
+):
+    """T14/T15: a complete execution/campaign bundle needs all three roles.
+
+    The unmodified bundle (which carries ``model/audit.json``,
+    ``intel/snapshot.json`` and ``intel/license.json`` with their report
+    summaries) verifies; dropping one role, or all three together with
+    their report summaries, is ``INVALID_MANIFEST`` naming the missing
+    role. Before T14/T15 the roles were optional and both bundles verified.
+    """
+    execution = bundle_kind == "execution"
+    clean = _base_files(execution=execution, campaign=not execution)
+    for path in AUDIT_INTEL_PATHS.values():
+        assert path in clean
+    manifest = (
+        _manifest(bundle_kind)
+        if execution
+        else _manifest(bundle_kind, verdict=None, reason=None)
+    )
+    root = _write_v2_bundle(tmp_path, manifest, clean, name="audit-clean")
+    assert verify_bundle(root).manifest["bundle_kind"] == bundle_kind
+
+    for files in (
+        _drop_audit_intel_role(
+            _base_files(execution=execution, campaign=not execution), role
+        ),
+        _without_audit_intel(_base_files(execution=execution, campaign=not execution)),
+    ):
+        root = _write_v2_bundle(
+            tmp_path, manifest, files, name=f"audit-{bundle_kind}-{role}"
+        )
+        with pytest.raises(BundleError) as caught:
+            verify_bundle(root)
+        assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+        assert role in str(caught.value), caught.value
+
+
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("drop_model_audit", "model_audit"),
+        ("drop_intel_snapshot", "intel"),
+        ("drop_license_record", "intel"),
+        ("snapshot_without_license", "intel"),
+    ],
+)
+@pytest.mark.parametrize("shape", ["partial", "pre_build"])
+def test_v2_partial_bundle_carries_produced_audit_and_intel(
+    tmp_path, shape, variant, match
+):
+    """T14/T15: a FAILED partial bundle carries what it produced, no more.
+
+    A ``report.model_audit`` summary needs ``model/audit.json``; a
+    ``report.intel`` summary needs ``intel/snapshot.json`` and
+    ``intel/license.json``; the two intel documents appear together. A
+    partial or pre-build FAILED bundle in the writer's shape (all three
+    produced) verifies, and so does one that produced none of them (no
+    summary, no file); a summary without its document or half of the intel
+    pair is ``INVALID_MANIFEST``.
+    """
+    manifest = (
+        _manifest("execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING")
+        if shape == "partial"
+        else _manifest("execution", verdict="FAILED", reason="BUILD_FAILED")
+    )
+    make = _partial_execution_files if shape == "partial" else _pre_build_failed_files
+    for files in (make(), _without_audit_intel(make())):
+        root = _write_v2_bundle(tmp_path, manifest, files, name=f"{shape}-clean")
+        assert verify_bundle(root).manifest["verdict"] == "FAILED"
+
+    files = make()
+    if variant.startswith("drop_"):
+        _drop_audit_intel_role(files, variant[len("drop_") :])
+    else:
+        _report_with(_without_audit_intel(files), model_audit=AUDIT_SUMMARY)
+        files["model/audit.json"] = ("model_audit", AUDIT_DOCUMENT)
+        files["intel/snapshot.json"] = ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT)
+    root = _write_v2_bundle(tmp_path, manifest, files, name=f"{shape}-{variant}")
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+@pytest.mark.parametrize("summary", ["model_audit", "intel"])
+def test_v2_blocked_bundle_report_summary_needs_its_document(tmp_path, summary):
+    """T14/T15: a blocked bundle carries no audit/intel unless produced.
+
+    The writer archives neither for a blocked bundle, which keeps verifying;
+    a blocked report that claims ``model_audit``/``intel`` without the
+    archived document is ``INVALID_MANIFEST``.
+    """
+    manifest = _manifest("blocked")
+    root = _write_v2_bundle(tmp_path, manifest, _blocked_files(manifest), name="blocked")
+    assert verify_bundle(root).manifest["verdict"] == "BLOCKED"
+    value = AUDIT_SUMMARY if summary == "model_audit" else INTEL_SUMMARY
+    files = _blocked_files(manifest, report_overrides={summary: value})
+    root = _write_v2_bundle(tmp_path, manifest, files, name=f"blocked-{summary}")
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert summary in str(caught.value), caught.value

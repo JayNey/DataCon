@@ -156,6 +156,7 @@ def _write_validation(
     plan_digest_override: str | object = _UNSET,
     report_build_ref: dict | None | object = _UNSET,
     report_reuse_origin: dict | None | object = _UNSET,
+    drop_paths: tuple[str, ...] = (),
 ):
     build_ref = _campaign_build_ref() if build_ref is None else build_ref
     plan = _validation_plan(build_ref) if plan is None else plan
@@ -189,6 +190,8 @@ def _write_validation(
         "report_json",
         json.dumps(report, sort_keys=True).encode() + b"\n",
     )
+    for path in drop_paths:
+        del files[path]
     return _write_v2_bundle(tmp_path, manifest, files, name=name)
 
 
@@ -544,3 +547,31 @@ def test_guided_validation_binds_campaign_parser_and_fuzzer(tmp_path):
     )
     with pytest.raises(BundleError, match="campaign products"):
         verify_bundle(missing)
+
+
+@pytest.mark.parametrize(
+    ("path", "role"),
+    [
+        ("model/audit.json", "model_audit"),
+        ("intel/snapshot.json", "intel_snapshot"),
+        ("intel/license.json", "license_record"),
+    ],
+)
+def test_reuse_validation_bundle_requires_model_audit_and_intel_roles(
+    tmp_path, path, role
+):
+    """T14/T15 (delta §8): a reuse validation execution bundle needs all three.
+
+    The validation bundle with ``model/audit.json``, ``intel/snapshot.json``
+    and ``intel/license.json`` verifies; dropping any one of them is
+    ``INVALID_MANIFEST`` naming the missing role.
+    """
+    root = _write_validation(tmp_path, "validation-audit-clean")
+    verified = verify_bundle(root)
+    assert verified.manifest["reuse_origin"] is not None
+    assert path in verified.file_data
+    root = _write_validation(tmp_path, f"validation-no-{role}", drop_paths=(path,))
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert role in str(caught.value), caught.value

@@ -132,9 +132,12 @@ _V2_ROLE_NAMES = _ROLE_NAMES | frozenset(
 # name as well so existing internal imports do not change.
 V2_ROLE_NAMES = _V2_ROLE_NAMES
 # Roles a v2 bundle must carry today. T13 activates ``build_provenance`` as a
-# mandatory role for full v2 execution and campaign bundles; roles introduced
-# for T14/T15 (model_audit, intel_snapshot, license_record) are accepted by
-# _V2_ROLE_NAMES until their producers land.
+# mandatory role for full v2 execution and campaign bundles; T14/T15 activate
+# ``model_audit``, ``intel_snapshot`` and ``license_record`` the same way
+# (delta §8: the writer archives the offline audit and the case's intel
+# documents for every execution/campaign bundle). A partial or blocked bundle
+# carries each one exactly when it was produced
+# (``_verify_v2_produced_audit_intel``).
 # crash_seed is conditionally required only when a campaign records at least
 # one candidate seed; a zero-crash campaign legitimately has none
 # (enforced in ``_verify_v2_campaign_crash_seeds`` rather than the unconditional
@@ -153,6 +156,9 @@ _V2_EXECUTION_REQUIRED_ROLES = frozenset(
         "build_log",
         "build_artifact",
         "build_provenance",
+        "model_audit",
+        "intel_snapshot",
+        "license_record",
         "normal_output",
         "normal_error",
         "asan_log",
@@ -177,6 +183,9 @@ _V2_CAMPAIGN_REQUIRED_ROLES = frozenset(
         "build_log",
         "build_artifact",
         "build_provenance",
+        "model_audit",
+        "intel_snapshot",
+        "license_record",
         "fuzz_log",
         "fuzz_provenance",
     }
@@ -193,6 +202,9 @@ _V2_REQUIRED_PATHS = {
         "plan.json": "plan",
         "envelope.json": "envelope",
         "budget/snapshot.json": "budget_snapshot",
+        "model/audit.json": "model_audit",
+        "intel/snapshot.json": "intel_snapshot",
+        "intel/license.json": "license_record",
     },
     "campaign": {
         "report.json": "report_json",
@@ -201,6 +213,9 @@ _V2_REQUIRED_PATHS = {
         "review.json": "review",
         "envelope.json": "envelope",
         "budget/snapshot.json": "budget_snapshot",
+        "model/audit.json": "model_audit",
+        "intel/snapshot.json": "intel_snapshot",
+        "intel/license.json": "license_record",
     },
 }
 # A FAILED or pre-rule INCONCLUSIVE execution bundle is allowed to archive
@@ -4924,6 +4939,43 @@ def _is_partial_execution(
     return has_runtime_evidence or has_missing or has_error
 
 
+def _verify_v2_produced_audit_intel(
+    report: Mapping[str, Any], roles: set[str]
+) -> None:
+    """A v2 bundle archives the audit/intel documents its report summarizes.
+
+    T14/T15 (delta §8): a complete execution/campaign bundle requires
+    ``model_audit``, ``intel_snapshot`` and ``license_record`` through the
+    role table. A partial (FAILED/INCONCLUSIVE) or blocked bundle carries
+    each one exactly when it was produced, so the report's own summary is
+    the anchor: a non-null ``report.model_audit`` needs ``model/audit.json``,
+    a non-null ``report.intel`` needs both ``intel/snapshot.json`` and
+    ``intel/license.json``, and the two intel documents only appear
+    together. A bundle that produced none of them (no summary, no file),
+    such as a pre-build FAILED or a blocked bundle, still verifies. Any
+    breach is ``INVALID_MANIFEST``.
+    """
+    if report.get("model_audit") is not None and "model_audit" not in roles:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.model_audit is set but the bundle archives no model_audit "
+            "(model/audit.json)",
+        )
+    intel_roles = {"intel_snapshot", "license_record"} & roles
+    if intel_roles and len(intel_roles) != 2:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "intel_snapshot and license_record must be archived together, "
+            f"but the bundle carries only {sorted(intel_roles)[0]}",
+        )
+    if report.get("intel") is not None and not intel_roles:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.intel is set but the bundle archives no intel_snapshot/"
+            "license_record (intel/snapshot.json, intel/license.json)",
+        )
+
+
 def _v2_required_roles_and_paths(
     bundle_kind: str, partial_execution: bool
 ) -> tuple[frozenset[str], Mapping[str, str]]:
@@ -5192,6 +5244,7 @@ def _verify_bundle_v2(
     if data is None:
         data = _read_listed_files(root_path, listed)
     _verify_v2_build_records(listed, data)
+    _verify_v2_produced_audit_intel(_parse_json_file(data, "report.json"), roles)
     if bundle_kind in ("execution", "campaign"):
         _verify_v2_provenance_rules_version(
             manifest,

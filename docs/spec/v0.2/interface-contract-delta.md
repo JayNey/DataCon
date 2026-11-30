@@ -808,12 +808,12 @@ v2 角色表由“v0.1 完整角色集 + v0.2 新增角色集”组成，不是�
 
 | `bundle_kind` | 必需角色 |
 | --- | --- |
-| `execution`（fixed 人批轮次） | `report_json`、`report_markdown`、`plan`、`review`、`execution_metadata`（`metadata/execution.json`）、`probe`（`metadata/probe.json`）、`case_config`（`metadata/case.json`）、`envelope`、`budget_snapshot`、六组回放的 `normal_output`/`normal_error`/`asan_log`/`replay_stdout`/`replay_stderr`/`replay_metadata`（18 个文件）、两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance` |
-| `execution`（policy 准入轮次） | `report_json`、`report_markdown`、`plan`、`admission`、`execution_metadata`、`probe`、`case_config`、`envelope`、`budget_snapshot`、六组回放的 18 个文件、两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance` |
-| `campaign` | `report_json`、`report_markdown`、`plan`、`review`、`execution_metadata`、`probe`、`case_config`、`envelope`、`budget_snapshot`、两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance`、`fuzz_log`、`fuzz_provenance`、`crash_seed`（记录 ≥1 条候选 crash seed 时必需）；**不含** 18 个回放文件 |
+| `execution`（fixed 人批轮次） | `report_json`、`report_markdown`、`plan`、`review`、`execution_metadata`（`metadata/execution.json`）、`probe`（`metadata/probe.json`）、`case_config`（`metadata/case.json`）、`envelope`、`budget_snapshot`、六组回放的 `normal_output`/`normal_error`/`asan_log`/`replay_stdout`/`replay_stderr`/`replay_metadata`（18 个文件）、两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance`、`model_audit`（`model/audit.json`）、`intel_snapshot`（`intel/snapshot.json`）、`license_record`（`intel/license.json`） |
+| `execution`（policy 准入轮次） | `report_json`、`report_markdown`、`plan`、`admission`、`execution_metadata`、`probe`、`case_config`、`envelope`、`budget_snapshot`、六组回放的 18 个文件、两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance`、`model_audit`、`intel_snapshot`、`license_record` |
+| `campaign` | `report_json`、`report_markdown`、`plan`、`review`、`execution_metadata`、`probe`、`case_config`、`envelope`、`budget_snapshot`、两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance`、`model_audit`、`intel_snapshot`、`license_record`、`fuzz_log`、`fuzz_provenance`、`crash_seed`（记录 ≥1 条候选 crash seed 时必需）；**不含** 18 个回放文件 |
 | `blocked` | `report_json`、`report_markdown` |
 
-分阶段生效：`build_provenance` 在 T13 落地后成为 `execution`/`campaign` 的必需角色；`model_audit` 在 T14 落地后成为 `execution`/`campaign` 的必需角色；`intel_snapshot`、`license_record` 在 T15 落地后成为必需角色（离线案例也要有快照）。T10/T12 验收只要求上述角色枚举存在、文件出现时角色合法，不得因尚未实现的 T13/T14/T15 而验包失败（避免阻塞 T12 与 T13 并行）。
+分阶段生效：`build_provenance` 在 T13 落地后成为 `execution`/`campaign` 的必需角色；`model_audit` 在 T14 落地后成为 `execution`/`campaign` 的必需角色；`intel_snapshot`、`license_record` 在 T15 落地后成为必需角色（离线案例也要有快照）。T10/T12 验收只要求上述角色枚举存在、文件出现时角色合法，不得因尚未实现的 T13/T14/T15 而验包失败（避免阻塞 T12 与 T13 并行）。T14/T15 落地后（写包器已为每个非 blocked 的 v2 包写出离线 `model/audit.json` 与案例的 `intel/snapshot.json`/`intel/license.json`），`model_audit`、`intel_snapshot`、`license_record` 已列入完整 `execution`（fixed、policy 准入与复用 validation 轮次）与 `campaign` 包的必需角色与必需路径，缺任一即 `INVALID_MANIFEST`。`FAILED`/`INCONCLUSIVE` 部分包与 `blocked` 包按已产出的证据决定：`report.model_audit` 非 null 时必须带 `model_audit`，`report.intel` 非 null 时必须带 `intel_snapshot` 与 `license_record`，两份情报文档只能同时出现；三者都未产出（无摘要、无文件）的包——如构建前 `FAILED` 包与 `blocked` 包——照常通过；不符一律 `INVALID_MANIFEST`，不新增原因码。
 
 ### `model/audit.json`（`model_audit` 角色完整 schema）
 
