@@ -1513,6 +1513,9 @@ def recover_unarchived_blocked_families(
                 archived += 1
         except state_store.StateError as error:
             logger.warning("family %s blocked bundle deferred: %s", row["job_id"], error)
+            continue
+        # P2 #73 R5-S4: only an archived family leaves the drain set.
+        state_store.settle_archived_blocked_family(dsn, row["job_id"])
     return archived
 
 

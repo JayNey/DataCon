@@ -1068,3 +1068,55 @@ def test_campaign_blocked_bundle_write_failure_heals(
     assert _rows(isolated_database, family_id, campaign_id)[0][3] is True
     _settled(isolated_database, family_id, campaign_id, worker)
 
+
+
+def test_family_blocked_archive_window_stays_in_the_drain_set(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R5-S4: a converged family awaiting its bundle blocks rollback.
+
+    _converge_family_without_index leaves the BLOCKED family
+    workflow_synced=false until its blocked bundle is archived, so the D38
+    drain (BLOCKED AND workflow_synced=false) counts it and the rollback
+    switch is refused; after the archive the slot count is 0. ac8745f
+    wrote workflow_synced=true at once: active_slots() was 0 meanwhile.
+    """
+    root = _case_root_copy(
+        tmp_path, lambda doc: doc["cases"]["fixture-c-parser"].pop("build_spec")
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    fired = _flaky_record_blocked(monkeypatch, family_id, 10**6)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    for _ in range(3):
+        worker()
+        if _rows(isolated_database, family_id, campaign_id)[1][0] == "BLOCKED":
+            break
+        time.sleep(1.1)
+    child, family = _rows(isolated_database, family_id, campaign_id)
+    assert child[:3] == ("BLOCKED", "POLICY_DENIED", "archived"), child
+    assert family[:3] == ("BLOCKED", "POLICY_DENIED", None), family
+    assert fired, "the family archive failure was never injected"
+    releases = state.ReleaseStore(isolated_database.dsn)
+    assert releases.active_slots() >= 1
+    with pytest.raises(state.ReleaseStateError, match="rollback blocked"):
+        releases.switch(
+            image_id="sha256:" + "1" * 64,
+            config={"policy_version": "1"},
+            migration_version="009_b03_acceptance.sql",
+            evidence_root=str(tmp_path / "evidence-v1"),
+            action="rollback",
+            candidate_digest="sha256:" + "2" * 64,
+        )
+    monkeypatch.undo()
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    for _ in range(3):
+        time.sleep(1.1)
+        worker()
+        if _rows(isolated_database, family_id, campaign_id)[1][2] == "archived":
+            break
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "POLICY_DENIED", worker
+    )
+    assert _rows(isolated_database, family_id, campaign_id)[1][3] is True
+    assert releases.active_slots() == 0

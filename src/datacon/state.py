@@ -1372,6 +1372,38 @@ def unarchived_blocked_families(dsn: str) -> list[dict[str, Any]]:
         ]
 
 
+def settle_archived_blocked_family(dsn: str, job_id: UUID) -> bool:
+    """Mark an archived BLOCKED v2 family synchronized, without a lease (R5-S4).
+
+    Only a family that is ``BLOCKED`` with its blocked bundle archived,
+    still ``workflow_synced=false`` and not leased (or whose lease expired)
+    is updated; it then leaves the D38 drain set. Idempotent.
+    """
+    with _connect(dsn) as connection:
+        updated = connection.execute(
+            "UPDATE jobs SET workflow_synced = true, lease_owner = NULL, "
+            "lease_expires_at = NULL, state_version = state_version + 1, "
+            "updated_at = clock_timestamp() "
+            "WHERE job_id = %s AND job_contract_version = 2 "
+            "AND job_kind = 'family' AND state = 'BLOCKED' "
+            "AND evidence_status = 'archived' AND workflow_synced = false "
+            "AND (lease_expires_at IS NULL "
+            "OR lease_expires_at <= clock_timestamp()) "
+            "RETURNING generation",
+            (job_id,),
+        ).fetchone()
+        if updated is None:
+            return False
+        _audit(
+            connection,
+            job_id,
+            "workflow_synchronized",
+            attempt_no=None,
+            detail={"generation": updated["generation"], "by": "family_archive"},
+        )
+        return True
+
+
 def unarchived_blocked_campaign_children(dsn: str) -> list[dict[str, Any]]:
     """BLOCKED v2 campaigns without a blocked bundle whose lease expired (R5-S3).
 
@@ -7458,11 +7490,17 @@ def _converge_family_without_index(
 ) -> bool:
     """End a family as BLOCKED/FAILED when its index can never be built.
 
-    The row is moved out of ``AGGREGATING`` with ``workflow_synced=true`` so it
-    is neither re-selected by ``converge_families`` nor left in the v2 rollback
-    drain set. Exactly one audit event records why.
+    The row is moved out of ``AGGREGATING`` so ``converge_families`` never
+    re-selects it. A ``FAILED`` family has no archive pointer to wait for and
+    is ``workflow_synced=true`` at once. A ``BLOCKED`` family still needs its
+    blocked bundle, written in another transaction: it stays
+    ``workflow_synced=false`` (inside the D38 drain set ``BLOCKED AND
+    workflow_synced=false``) until ``recover_unarchived_blocked_families`` or
+    the claim path has archived it (P2 #73 R5-S4). Exactly one audit event
+    records why.
     """
     stage = "blocked" if family_state == "BLOCKED" else "failed"
+    synced = family_state != "BLOCKED"
     with _connect(dsn) as connection:
         with connection.transaction():
             family = connection.execute(
@@ -7492,7 +7530,7 @@ def _converge_family_without_index(
                 "UPDATE jobs SET state = %s, stage = %s, reason_code = %s, "
                 "last_error = %s, evidence_status = NULL, evidence_path = NULL, "
                 "evidence_digest = NULL, verdict = NULL, verdict_reason = NULL, "
-                "workflow_synced = true, state_version = state_version + 1, "
+                "workflow_synced = %s, state_version = state_version + 1, "
                 "updated_at = clock_timestamp() "
                 "WHERE job_id = %s AND state = 'AGGREGATING' RETURNING job_id",
                 (
@@ -7500,6 +7538,7 @@ def _converge_family_without_index(
                     stage,
                     reason_code,
                     _truncate(message),
+                    synced,
                     family_id,
                 ),
             ).fetchone()
