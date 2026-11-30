@@ -1069,6 +1069,65 @@ def test_campaign_blocked_bundle_write_failure_heals(
     _settled(isolated_database, family_id, campaign_id, worker)
 
 
+def test_campaign_blocked_claim_defers_while_its_bundle_write_fails(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R6-S1: the claim path itself defers a BLOCKED row without a bundle.
+
+    Three injected failures: the first lands on _prepare_terminal and at least
+    one on _sync_v2_claim itself (the two-failure R5-S3 coordinate never gets
+    there); each failing claim returns workflow="deferred" and never
+    finalizes. Meanwhile the campaign stays
+    ('BLOCKED','POLICY_DENIED',None,False), the family AGGREGATING and the
+    campaign in the D38 drain set (active_slots() == 1). Once the write works
+    both are archived, the campaign is synced and another poll changes
+    nothing. Without the deferral the claim finalizes the campaign:
+    ('BLOCKED','POLICY_DENIED',None,True).
+    """
+    root = _case_root_copy(
+        tmp_path, lambda doc: doc["cases"]["fixture-c-parser"].pop("build_spec")
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    fired = _flaky_record_blocked(monkeypatch, campaign_id, 3)
+    claim_failures = []
+    real_sync = workflow._sync_v2_claim
+
+    def _sync(dsn, claimed, *, run_root):
+        before = len(fired)
+        result = real_sync(dsn, claimed, run_root=run_root)
+        if str(claimed["job_id"]) == str(campaign_id) and len(fired) > before:
+            claim_failures.append(result["workflow"])
+        return result
+
+    monkeypatch.setattr(workflow, "_sync_v2_claim", _sync)
+    releases = state.ReleaseStore(isolated_database.dsn)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    for _ in range(6):
+        worker()
+        child, family = _rows(isolated_database, family_id, campaign_id)
+        if child[2] is not None:
+            break
+        if child[0] == "BLOCKED":
+            assert child == ("BLOCKED", "POLICY_DENIED", None, False), child
+            assert family[0] == "AGGREGATING", family
+            assert releases.active_slots() == 1
+        time.sleep(1.1)
+    assert len(fired) == 3, fired
+    assert claim_failures, "the claim path never met a failing write"
+    assert set(claim_failures) == {"deferred"}, claim_failures
+    for _ in range(3):
+        if _rows(isolated_database, family_id, campaign_id)[1][2] == "archived":
+            break
+        time.sleep(1.1)
+        worker()
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "POLICY_DENIED", worker
+    )
+    assert _rows(isolated_database, family_id, campaign_id)[0][3] is True
+    _settled(isolated_database, family_id, campaign_id, worker)
+
+
 
 def test_family_blocked_archive_window_stays_in_the_drain_set(
     isolated_database, tmp_path, monkeypatch
