@@ -602,3 +602,66 @@ def test_fixed_ceiling_recheck_defaults_max_total_seconds_to_execute_seconds():
     state._assert_envelope_not_expanded(envelope(600), request)
     with pytest.raises(state.StateError, match="max_total_seconds 601 exceeds"):
         state._assert_envelope_not_expanded(envelope(601), request)
+
+
+def _fixed_envelope_totalling(total: int) -> dict:
+    return contracts.fixed_envelope(
+        harness_digest="sha256:" + "1" * 64,
+        accepted_signature_set=[dict(SIGNATURE)],
+        max_total_seconds=total,
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_total", ["bad", True, None], ids=["string", "bool", "null"]
+)
+def test_fixed_malformed_max_total_seconds_fails_closed(bad_total):
+    """PR #78 R3 S-2: a present but non-int fixed total never falls back.
+
+    Only an omitted ``exploration.max_total_seconds`` defaults to
+    ``limits.execute_seconds``. A present ``"bad"``/``True``/``None`` is
+    malformed: ``_assert_envelope_not_expanded`` takes it as a 0 ceiling and
+    refuses any positive envelope, and ``workflow.fixed_envelope_for`` raises
+    ``ValueError`` (the caller's POLICY_DENIED). Before the fix both silently
+    used ``execute_seconds`` (600) and accepted a 600-second envelope.
+    """
+    from datacon import workflow
+
+    request = _raw_fixed_request(600)
+    request["exploration"]["max_total_seconds"] = bad_total
+    with pytest.raises(state.StateError, match="max_total_seconds 1 exceeds"):
+        state._assert_envelope_not_expanded(_fixed_envelope_totalling(1), request)
+    with pytest.raises(state.StateError, match="max_total_seconds 600 exceeds"):
+        state._assert_envelope_not_expanded(_fixed_envelope_totalling(600), request)
+    ceilings = {"accepted_signature_set": [dict(SIGNATURE)], "max_total_seconds": 900}
+    with pytest.raises(ValueError, match="max_total_seconds"):
+        workflow.fixed_envelope_for(
+            request, ceilings, harness_digest="sha256:" + "1" * 64
+        )
+
+
+def test_fixed_omitted_max_total_seconds_still_caps_at_execute_seconds():
+    """PR #78 R3 S-2 anti-false-kill: the omitted total stays execute_seconds.
+
+    ``workflow.fixed_envelope_for`` builds a 600-second envelope from
+    ``limits.execute_seconds=600`` (tightened by the registered ceiling), and
+    the T10 recheck accepts it and refuses 601.
+    """
+    from datacon import workflow
+
+    request = _raw_fixed_request(600)
+    ceilings = {"accepted_signature_set": [dict(SIGNATURE)], "max_total_seconds": 900}
+    built = workflow.fixed_envelope_for(
+        request, ceilings, harness_digest="sha256:" + "1" * 64
+    )
+    assert built["max_total_seconds"] == 600
+    state._assert_envelope_not_expanded(built, request)
+    with pytest.raises(state.StateError, match="max_total_seconds 601 exceeds"):
+        state._assert_envelope_not_expanded(_fixed_envelope_totalling(601), request)
+    ceilings["max_total_seconds"] = 300
+    assert (
+        workflow.fixed_envelope_for(
+            request, ceilings, harness_digest="sha256:" + "1" * 64
+        )["max_total_seconds"]
+        == 300
+    )

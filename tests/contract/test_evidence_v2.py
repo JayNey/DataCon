@@ -3205,3 +3205,309 @@ def test_v2_fixed_partial_execution_outputs_are_whitelisted(tmp_path, variant, m
         verify_bundle(root)
     assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
     assert match in str(caught.value), caught.value
+
+
+# PR #78 R3 B-1/S-1: every build-record carrier of a fixed execution bundle
+# (build/<v>/metadata.json, report.json["builds"] and
+# metadata/execution.json["builds"]) is held to one replay-only whitelist.
+_WRITER_JOB_PREFIX = "jobs/00000000-0000-0000-0000-000000000078/gen-1"
+
+
+def _writer_build_record(version, *, outputs=("parser",)):
+    """A build record in the real ``_persist_build`` shape.
+
+    ``files.outputs`` maps each normalized plan output to its archive path
+    ``<gen_prefix>/build/<version>/<norm_rel>``; ``files.artifact`` is the
+    primary output's archive path; ``file_digests.outputs`` holds sha256
+    digests under the same keys.
+    """
+    archive = {
+        output: f"{_WRITER_JOB_PREFIX}/build/{version}/{output}" for output in outputs
+    }
+    return {
+        "tool_id": "sandbox.build",
+        "status": "succeeded",
+        "version": version,
+        "files": {
+            "log": f"{_WRITER_JOB_PREFIX}/build/{version}/build.log",
+            "artifact": archive[outputs[0]],
+            "outputs": archive,
+        },
+        "file_digests": {
+            "log": DIGEST,
+            "artifact": DIGEST,
+            "outputs": {output: DIGEST for output in outputs},
+        },
+    }
+
+
+def _with_carrier_builds(files, carrier, builds, *, report_fields=None):
+    """Put ``builds`` in ``report.json`` or ``metadata/execution.json`` only."""
+    if carrier == "report":
+        fields = dict(report_fields or {})
+        files["report.json"] = _bound_report(builds=builds, **fields)
+    else:
+        files["metadata/execution.json"] = (
+            "execution_metadata",
+            json.dumps({"builds": builds}, sort_keys=True).encode() + b"\n",
+        )
+    return files
+
+
+def _forged_record(version, variant):
+    record = _writer_build_record(version)
+    files_outputs = record["files"]["outputs"]
+    digests = record["file_digests"]["outputs"]
+    prefix = f"{_WRITER_JOB_PREFIX}/build/{version}/"
+    if variant == "fuzzer_key":
+        files_outputs["fuzzer"] = prefix + "fuzzer"
+        digests["fuzzer"] = OTHER_DIGEST
+    elif variant == "outputs_list":
+        record["files"]["outputs"] = ["parser", "fuzzer"]
+    elif variant == "undeclared_key":
+        files_outputs["extra"] = prefix + "extra"
+        digests["extra"] = OTHER_DIGEST
+    elif variant == "duplicate_files_key":
+        files_outputs["./parser"] = prefix + "parser"
+    elif variant == "duplicate_digest_key":
+        digests["./parser"] = DIGEST
+    elif variant == "value_fuzzer_suffix":
+        files_outputs["parser"] = f"build/{version}/fuzzer.bin"
+    elif variant == "value_escape":
+        files_outputs["parser"] = "../../etc/passwd"
+    elif variant == "value_absolute":
+        files_outputs["parser"] = f"/build/{version}/parser"
+    elif variant == "value_control":
+        files_outputs["parser"] = f"build/{version}/par\x01ser"
+    elif variant == "value_other_product":
+        files_outputs["parser"] = f"build/{version}/extra"
+    elif variant == "value_other_version":
+        other = "vulnerable" if version == "fixed" else "fixed"
+        files_outputs["parser"] = f"{_WRITER_JOB_PREFIX}/build/{other}/parser"
+    elif variant == "value_not_string":
+        files_outputs["parser"] = 1
+    elif variant == "artifact_fuzzer":
+        record["files"]["artifact"] = f"build/{version}/fuzzer"
+    elif variant == "artifact_extra":
+        record["files"]["artifact"] = f"build/{version}/extra"
+    elif variant == "artifact_escape":
+        record["files"]["artifact"] = "../parser"
+    elif variant == "digest_invalid":
+        digests["parser"] = "sha256:abc"
+    elif variant == "digest_not_string":
+        digests["parser"] = None
+    elif variant == "files_not_object":
+        record["files"] = ["parser"]
+    else:  # pragma: no cover - parametrization guard
+        raise AssertionError(variant)
+    return record
+
+
+_FORGED_RECORD_VARIANTS = [
+    ("fuzzer_key", "fuzzer"),
+    ("outputs_list", "must be an object"),
+    ("undeclared_key", "build_spec.outputs"),
+    ("duplicate_files_key", "duplicate"),
+    ("duplicate_digest_key", "duplicate"),
+    ("value_fuzzer_suffix", "fuzzer"),
+    ("value_escape", "files.outputs"),
+    ("value_absolute", "files.outputs"),
+    ("value_control", "files.outputs"),
+    ("value_other_product", "files.outputs"),
+    ("value_other_version", "files.outputs"),
+    ("value_not_string", "files.outputs"),
+    ("artifact_fuzzer", "fuzzer"),
+    ("artifact_extra", "files.artifact"),
+    ("artifact_escape", "files.artifact"),
+    ("digest_invalid", "file_digests.outputs"),
+    ("digest_not_string", "file_digests.outputs"),
+    ("files_not_object", "must be an object"),
+]
+
+
+@pytest.mark.parametrize("carrier", ["report", "execution"])
+@pytest.mark.parametrize(("variant", "match"), _FORGED_RECORD_VARIANTS)
+def test_v2_fixed_carrier_builds_are_whitelisted_in_a_complete_bundle(
+    tmp_path, carrier, variant, match
+):
+    """PR #78 R3 B-1/S-1: report/execution ``builds`` alone are checked.
+
+    ``build/<version>/metadata.json`` stays clean; only ``report.json`` or
+    ``metadata/execution.json`` carries the forged fixed record. A fuzzer,
+    a non-object ``outputs``, an undeclared or normalization-duplicate key,
+    an unsafe or mismatched output path, an off-whitelist ``files.artifact``
+    and a non-sha256 output digest each fail closed as ``INVALID_MANIFEST``.
+    Before the fix every case verified, since only the build metadata files
+    were checked.
+    """
+    clean = _with_carrier_builds(
+        _base_files(execution=True, campaign=False),
+        carrier,
+        [_writer_build_record(version) for version in VERSIONS],
+    )
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), clean, name="carrier-clean")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+    builds = [_writer_build_record("vulnerable"), _forged_record("fixed", variant)]
+    files = _with_carrier_builds(
+        _base_files(execution=True, campaign=False), carrier, builds
+    )
+    for version in VERSIONS:
+        assert files[f"build/{version}/metadata.json"][1] == b"{}\n"
+    root = _write_v2_bundle(
+        tmp_path, _manifest("execution"), files, name=f"carrier-{carrier}-{variant}"
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+@pytest.mark.parametrize("carrier", ["report", "execution"])
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("fuzzer_key", "fuzzer"),
+        ("outputs_list", "must be an object"),
+        ("undeclared_key", "build_spec.outputs"),
+        ("duplicate_files_key", "duplicate"),
+        ("value_escape", "files.outputs"),
+        ("artifact_extra", "files.artifact"),
+        ("digest_invalid", "file_digests.outputs"),
+    ],
+)
+def test_v2_fixed_carrier_builds_are_whitelisted_in_a_partial_bundle(
+    tmp_path, carrier, variant, match
+):
+    """PR #78 R3 B-1/S-1: a FAILED partial bundle's carriers are checked too.
+
+    The partial bundle keeps the vulnerable build alone; its record in
+    ``report.json`` / ``metadata/execution.json`` is held to the subset
+    whitelist. A clean record and an empty ``builds: []`` still verify.
+    """
+    manifest = _manifest("execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING")
+    partial_report = {
+        "rule": None,
+        "build_provenance": _report_build_provenance(comparable=False),
+    }
+    for builds in ([], [_writer_build_record("vulnerable")]):
+        clean = _with_carrier_builds(
+            _partial_execution_files(), carrier, builds, report_fields=partial_report
+        )
+        root = _write_v2_bundle(tmp_path, manifest, clean, name="carrier-partial-clean")
+        assert verify_bundle(root).manifest["verdict"] == "FAILED"
+
+    files = _with_carrier_builds(
+        _partial_execution_files(),
+        carrier,
+        [_forged_record("vulnerable", variant)],
+        report_fields=partial_report,
+    )
+    root = _write_v2_bundle(
+        tmp_path, manifest, files, name=f"carrier-partial-{carrier}-{variant}"
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("duplicate_files_key", "duplicate"),
+        ("duplicate_digest_key", "duplicate"),
+        ("value_fuzzer_suffix", "fuzzer"),
+        ("value_escape", "files.outputs"),
+        ("value_other_version", "files.outputs"),
+        ("artifact_fuzzer", "fuzzer"),
+        ("artifact_extra", "files.artifact"),
+        ("digest_invalid", "file_digests.outputs"),
+    ],
+)
+def test_v2_fixed_build_metadata_paths_and_digests_are_whitelisted(
+    tmp_path, variant, match
+):
+    """PR #78 R3 S-1: ``build/<version>/metadata.json`` takes the same rule.
+
+    Normalization-duplicate keys, an output value outside its declared
+    product (a fuzzer, an escaping path, another version's directory), an
+    off-whitelist ``files.artifact`` and a malformed output digest fail
+    closed as ``INVALID_MANIFEST``.
+    """
+    files = _base_files(execution=True, campaign=False)
+    record = _forged_record("fixed", variant)
+    files["build/fixed/metadata.json"] = (
+        "build_metadata",
+        json.dumps(record).encode() + b"\n",
+    )
+    root = _write_v2_bundle(
+        tmp_path, _manifest("execution"), files, name=f"metadata-{variant}"
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+def test_v2_fixed_writer_shaped_records_verify_in_every_carrier(tmp_path):
+    """PR #78 R3 anti-false-kill: the real ``_persist_build`` shape passes.
+
+    ``files.outputs = {"parser": "jobs/<id>/gen-1/build/<v>/parser"}``, the
+    same-shaped ``files.artifact`` and sha256 ``file_digests.outputs`` verify
+    in ``build/<v>/metadata.json``, ``report.json["builds"]`` and
+    ``metadata/execution.json["builds"]`` together, as do the fixtures'
+    ``build/<v>/parser`` paths.
+    """
+    files = _base_files(execution=True, campaign=False)
+    records = [_writer_build_record(version) for version in VERSIONS]
+    for record in records:
+        files[f"build/{record['version']}/metadata.json"] = (
+            "build_metadata",
+            json.dumps(record).encode() + b"\n",
+        )
+    _with_carrier_builds(files, "report", records)
+    _with_carrier_builds(files, "execution", records)
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), files, name="writer-all")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+    fixture_shaped = _writer_build_record("fixed")
+    fixture_shaped["files"]["outputs"] = {"parser": "build/fixed/parser"}
+    fixture_shaped["files"]["artifact"] = "build/fixed/parser"
+    files = _with_carrier_builds(
+        _base_files(execution=True, campaign=False), "report", [fixture_shaped]
+    )
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), files, name="fixture-shape")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+
+def test_v2_fixed_nested_output_path_verifies(tmp_path):
+    """PR #78 R3 anti-false-kill: a multi-level output ``build/parser`` passes.
+
+    The plan declares ``outputs: ["build/parser"]``; the writer archives it
+    at ``<gen_prefix>/build/<v>/build/parser`` and ships
+    ``build/<v>/build/parser``. Every carrier's record verifies.
+    """
+    files = _base_files(execution=True, campaign=False)
+    spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
+    spec["outputs"] = ["build/parser"]
+    plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+    files["metadata/case.json"] = (
+        "case_config",
+        bind_registry_case_config(plan, spec, field="fixed_build_spec"),
+    )
+    files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
+    records = []
+    for version in VERSIONS:
+        del files[f"build/{version}/parser"]
+        files[f"build/{version}/build/parser"] = ("build_artifact", b"binary\n")
+        record = _writer_build_record(version, outputs=("build/parser",))
+        records.append(record)
+        files[f"build/{version}/metadata.json"] = (
+            "build_metadata",
+            json.dumps(record).encode() + b"\n",
+        )
+    _with_carrier_builds(files, "report", records)
+    _with_carrier_builds(files, "execution", records)
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), files, name="nested-output")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"

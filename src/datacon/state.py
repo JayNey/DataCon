@@ -3080,9 +3080,15 @@ def _assert_envelope_not_expanded(
         }
         original_ceilings = {}
         for field, default in ceiling_defaults.items():
-            original = exploration.get(field, default)
-            if type(original) is not int:
+            # PR #78 R3 S-2: only an omitted ceiling takes its default; a
+            # present but non-int one (a string, a bool, null) fails closed
+            # as 0 and never falls back to the execute budget.
+            if field not in exploration:
                 original = default
+            else:
+                original = exploration[field]
+                if type(original) is not int:
+                    original = 0
             original_ceilings[field] = original
         families = exploration.get("allowed_mutation_families")
         original_families = (

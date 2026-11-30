@@ -891,6 +891,54 @@ def test_first_plan_kind_takes_round_one_only_from_a_fixed_request(exploration, 
         assert workflow._first_plan_kind(job).label == expected
 
 
+@pytest.mark.parametrize(
+    "request_value",
+    [
+        None,
+        "fixed",
+        {"schema_version": 2, "exploration": "guided"},
+        {"schema_version": 2, "exploration": ["fixed"]},
+        {"schema_version": 2, "exploration": {"mode": None}},
+    ],
+    ids=[
+        "request-none",
+        "request-string",
+        "exploration-string",
+        "exploration-list",
+        "exploration-mode-none",
+    ],
+)
+def test_first_plan_kind_rejects_a_malformed_round_one_request(request_value):
+    """PR #78 R3 S-2: a malformed round 1 request is never a fixed first plan.
+
+    Only an omitted (or ``None``) exploration, or an exploration object whose
+    mode is omitted (the Request v2 default) or ``"fixed"``, is fixed; a
+    request that is not an object, or an exploration that is not an object or
+    whose mode is present and not ``"fixed"``, raises StateError. Before the fix each of these was taken
+    as a fixed first plan. (No database needed.)
+    """
+    job = {"job_kind": "round", "round_no": 1, "request": request_value}
+    with pytest.raises(state.StateError):
+        workflow._first_plan_kind(job)
+
+
+@pytest.mark.parametrize(
+    "exploration", [None, {}], ids=["exploration-null", "exploration-no-mode"]
+)
+def test_first_plan_kind_takes_a_null_or_modeless_exploration_as_fixed(exploration):
+    """PR #78 R3 S-2 anti-false-kill: these are the fixed mode.
+
+    ``exploration: None`` is an omitted block, and an exploration object
+    without ``mode`` takes the Request v2 default ``"fixed"``.
+    """
+    job = {
+        "job_kind": "round",
+        "round_no": 1,
+        "request": {"schema_version": 2, "exploration": exploration},
+    }
+    assert workflow._first_plan_kind(job).label == "fixed round 1"
+
+
 @pytest.mark.parametrize("kind", ["campaign", "round"])
 def test_first_plan_fail_closed_label_comes_from_the_claimed_row(
     isolated_database, tmp_path, monkeypatch, kind

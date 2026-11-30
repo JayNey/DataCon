@@ -1473,9 +1473,20 @@ def fixed_envelope_for(
     The total budget is the request's, tightened to the registered ceiling
     (the envelope may narrow the request, never widen it).
     """
-    exploration = request.get("exploration") or {}
-    total = exploration.get("max_total_seconds")
-    if type(total) is not int:
+    exploration = request.get("exploration")
+    if exploration is None:
+        exploration = {}
+    if not isinstance(exploration, Mapping):
+        raise ValueError("the fixed request exploration must be an object")
+    # PR #78 R3 S-2: only an omitted total defaults to the execute budget; a
+    # present but non-int one (a string, a bool, null) is malformed.
+    if "max_total_seconds" in exploration:
+        total = exploration["max_total_seconds"]
+        if type(total) is not int:
+            raise ValueError(
+                "the fixed request exploration.max_total_seconds must be an integer"
+            )
+    else:
         total = (request.get("limits") or {}).get("execute_seconds")
     if type(total) is not int or total < 1:
         raise ValueError("the fixed request declares no positive total budget")
@@ -1549,14 +1560,25 @@ def _first_plan_kind(job: Mapping[str, Any]) -> _FirstPlanKind:
         return _FirstPlanKind("campaign", V2_PREPARE_STEP, _campaign_draft)
     if job.get("job_kind") == "round" and job.get("round_no") == 1:
         # N-3: only a fixed family's round 1 is a first plan; an omitted
-        # exploration block is the fixed mode.
+        # exploration block (or ``None``) is the fixed mode. PR #78 R3 S-2: a
+        # request that is not an object, or an exploration that is not an
+        # object or whose mode is present and not "fixed", fails closed; an
+        # exploration object without mode takes the Request v2 default.
         request = job.get("request")
-        exploration = request.get("exploration") if isinstance(request, Mapping) else None
-        mode = (
-            exploration.get("mode", "fixed")
-            if isinstance(exploration, Mapping)
-            else "fixed"
-        )
+        if not isinstance(request, Mapping):
+            raise state_store.StateError(
+                "round 1 request is not an object, so it is not a fixed first plan"
+            )
+        exploration = request.get("exploration")
+        if exploration is None:
+            mode: Any = "fixed"
+        elif isinstance(exploration, Mapping):
+            mode = exploration.get("mode", "fixed")
+        else:
+            raise state_store.StateError(
+                "round 1 request exploration is not an object, so it is not a "
+                "fixed first plan"
+            )
         if mode != "fixed":
             raise state_store.StateError(
                 f"round 1 of a {mode!r} family is not a fixed first plan"
