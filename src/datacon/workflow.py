@@ -1459,6 +1459,36 @@ def _converge_after_prepare_block(dsn: str, *, run_root: str | None) -> None:
         recover_unarchived_blocked_families(dsn, run_root=run_root)
 
 
+def recover_unarchived_blocked_campaigns(
+    dsn: str, *, run_root: str | None = None
+) -> int:
+    """Archive campaigns blocked before their first approval without a bundle.
+
+    P2 #73 R5-S3: a failed ``record_blocked`` after a prepare-time block
+    leaves the campaign ``BLOCKED`` with ``evidence_status IS NULL``. Once
+    its lease expired this sweep archives it idempotently (before
+    ``converge_families``, which waits for it); the claim path then
+    finalizes it. A write that fails again is retried on the next poll.
+    """
+    archived = 0
+    for row in state_store.unarchived_blocked_campaign_children(dsn):
+        try:
+            if execution.record_blocked(
+                dsn,
+                row["job_id"],
+                reason_code=row.get("reason_code") or "INVALID_STATE",
+                message=row.get("last_error") or "campaign blocked",
+                generation=row["generation"],
+                run_root=run_root,
+            ):
+                archived += 1
+        except state_store.StateError as error:
+            logger.warning(
+                "campaign %s blocked bundle deferred: %s", row["job_id"], error
+            )
+    return archived
+
+
 def recover_unarchived_blocked_families(
     dsn: str, *, run_root: str | None = None
 ) -> int:
@@ -1933,8 +1963,23 @@ def _sync_v2_claim(
                 generation=generation,
                 run_root=run_root,
             )
-        except state_store.StateError:
-            pass
+        except state_store.StateError as error:
+            logger.warning("v2 job %s blocked bundle deferred: %s", job_id, error)
+        current = state_store.load_job(dsn, job_id)
+        if (
+            current is not None
+            and current["state"] == "BLOCKED"
+            and current.get("evidence_status") is None
+        ):
+            # P2 #73 R5-S3: never finalize a BLOCKED row without its bundle;
+            # workflow_synced stays false (drain set) and the lease expires,
+            # so a later poll (claim or recovery sweep) archives it.
+            return {
+                "processed": 1,
+                "job_id": str(job_id),
+                "state": current["state"],
+                "workflow": "deferred",
+            }
     try:
         state_store.finalize_workflow(dsn, job_id, generation)
     except state_store.StateError:
@@ -1982,6 +2027,11 @@ def run_worker(
             recovered_blocked_rounds = recover_unarchived_blocked_rounds(
                 dsn, run_root=run_root
             )
+            # P2 #73 R5-S3: campaigns blocked before approval whose bundle
+            # write failed, archived before family convergence evaluates them.
+            recovered_blocked_campaigns = recover_unarchived_blocked_campaigns(
+                dsn, run_root=run_root
+            )
             # T12 B1: take pending family decisions (campaign point and
             # round points) before sealing, so a family with a remaining seed
             # derives its next round and a seedless one records no_next_round.
@@ -2022,6 +2072,7 @@ def run_worker(
                         "families_terminated": len(family_sweep.terminated),
                         "rounds_recovered": recovered_rounds,
                         "blocked_rounds_archived": recovered_blocked_rounds,
+                        "blocked_campaigns_archived": recovered_blocked_campaigns,
                         "charges_recovered": recovered_charges,
                         "family_transitions": transitions,
                     }
@@ -2057,6 +2108,7 @@ def run_worker(
             result["families_terminated"] = len(family_sweep.terminated)
             result["rounds_recovered"] = recovered_rounds
             result["blocked_rounds_archived"] = recovered_blocked_rounds
+            result["blocked_campaigns_archived"] = recovered_blocked_campaigns
             result["charges_recovered"] = recovered_charges
             result["family_transitions"] = transitions
             if once:

@@ -1013,3 +1013,58 @@ def test_deterministic_block_survives_transient_db_errors_on_its_terminal_write(
         (campaign_id,),
     ).fetchall()
     assert all(row[1] != "started" for row in attempts), attempts
+
+
+def _flaky_record_blocked(monkeypatch, job_id, times):
+    """``execution.record_blocked`` for ``job_id`` raises StateError ``times`` times."""
+    real = execution.record_blocked
+    fired = []
+
+    def _record(dsn, target, **kwargs):
+        if str(target) == str(job_id) and len(fired) < times:
+            fired.append(1)
+            raise state.StateError("blocked bundle write failed (injected)")
+        return real(dsn, target, **kwargs)
+
+    monkeypatch.setattr(execution, "record_blocked", _record)
+    return fired
+
+
+def test_campaign_blocked_bundle_write_failure_heals(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R5-S3: a campaign whose blocked bundle failed is archived later.
+
+    While record_blocked fails, the campaign is never finalized
+    (workflow_synced stays false) and its family is not converged; once the
+    write works again a later poll archives the campaign, then the family,
+    and another poll changes nothing. ac8745f finalized the campaign after
+    the second failure and left it ('BLOCKED','POLICY_DENIED',None,True).
+    """
+    root = _case_root_copy(
+        tmp_path, lambda doc: doc["cases"]["fixture-c-parser"].pop("build_spec")
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    fired = _flaky_record_blocked(monkeypatch, campaign_id, 2)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    for _ in range(3):
+        worker()
+        child, family = _rows(isolated_database, family_id, campaign_id)
+        if len(fired) >= 2 and child[2] is not None:
+            break
+        if child[0] == "BLOCKED" and child[2] is None:
+            # Injected failure in force: not finalized, family not converged.
+            assert child == ("BLOCKED", "POLICY_DENIED", None, False), child
+            assert family[0] == "AGGREGATING", family
+        time.sleep(1.1)
+    assert len(fired) == 2, fired
+    for _ in range(3):
+        worker()
+        time.sleep(1.1)
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "POLICY_DENIED", worker
+    )
+    assert _rows(isolated_database, family_id, campaign_id)[0][3] is True
+    _settled(isolated_database, family_id, campaign_id, worker)
+

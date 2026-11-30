@@ -1372,6 +1372,26 @@ def unarchived_blocked_families(dsn: str) -> list[dict[str, Any]]:
         ]
 
 
+def unarchived_blocked_campaign_children(dsn: str) -> list[dict[str, Any]]:
+    """BLOCKED v2 campaigns without a blocked bundle whose lease expired (R5-S3).
+
+    A campaign blocked before its first approval (prepare or freeze) whose
+    ``record_blocked`` failed keeps ``evidence_status IS NULL``; the worker
+    archives it before ``converge_families``.
+    """
+    with _connect(dsn) as connection:
+        rows = connection.execute(
+            "SELECT job_id, family_id, reason_code, last_error, generation "
+            "FROM jobs "
+            "WHERE job_contract_version = 2 AND job_kind = 'campaign' "
+            "AND state = 'BLOCKED' AND evidence_status IS NULL "
+            "AND (lease_expires_at IS NULL "
+            "OR lease_expires_at <= clock_timestamp()) "
+            "ORDER BY updated_at, job_id"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def unarchived_blocked_round_children(dsn: str) -> list[dict[str, Any]]:
     """List BLOCKED v2 rounds with a frozen plan whose blocked bundle was not archived (B4).
 
