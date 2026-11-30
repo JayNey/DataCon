@@ -54,9 +54,21 @@ def _parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="look up one job")
     status.add_argument("job_id")
 
+    propose = commands.add_parser(
+        "propose-envelope",
+        help="propose a changed family envelope for human re-approval",
+    )
+    propose.add_argument("family_id")
+    propose.add_argument("--request", required=True, type=Path)
+
     review = commands.add_parser("review", help="record an operator review decision")
     review.add_argument("job_id")
     review.add_argument("--plan-digest", required=True)
+    review.add_argument(
+        "--envelope-digest",
+        default=None,
+        help="v2 family envelope digest (sha256)",
+    )
     review.add_argument("--decision", required=True, choices=("approve", "reject"))
 
     worker = commands.add_parser("worker", help="claim and advance queued jobs")
@@ -73,7 +85,13 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     export = commands.add_parser("export", help="export the archived evidence bundle")
-    export.add_argument("job_id")
+    export.add_argument("job_id", nargs="?", default=None)
+    export.add_argument(
+        "--family",
+        dest="family_id",
+        default=None,
+        help="aggregate-export one family (mutually exclusive with JOB_ID)",
+    )
     export.add_argument("--out", required=True, type=Path)
 
     verify = commands.add_parser(
@@ -180,10 +198,41 @@ def _status(args) -> int:
         return _error(1, "DATABASE_NOT_CONFIGURED", "set DATACON_DATABASE_URL")
     try:
         result = store.status(dsn, job_id)
+    except state.StateError as error:
+        return _error(3, "STATE_ERROR", str(error))
     except psycopg.Error as error:
         return _error(1, "DATABASE_ERROR", _database_error_message(error))
     if result is None:
         return _error(3, "JOB_NOT_FOUND", "job does not exist")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _propose_envelope(args) -> int:
+    family_id = _parse_job_id(args.family_id)
+    if family_id is None:
+        return _error(2, "INVALID_REQUEST", "family_id must be a UUID")
+    try:
+        size = args.request.stat().st_size
+        if size > MAX_REQUEST_BYTES:
+            raise ValueError(f"envelope payload exceeds {MAX_REQUEST_BYTES} bytes")
+        envelope = jsonutil.loads_strict(
+            args.request.read_text(encoding="utf-8")
+        )
+        operator = _operator_id()
+    except (jsonutil.StrictJsonError, UnicodeError, OSError, ValueError) as error:
+        return _error(2, "INVALID_REQUEST", f"cannot read envelope: {error}")
+    dsn = _database_url()
+    if not dsn:
+        return _error(1, "DATABASE_NOT_CONFIGURED", "set DATACON_DATABASE_URL")
+    try:
+        result = state.propose_envelope(
+            dsn, family_id, envelope, operator_id=operator
+        )
+    except psycopg.Error as error:
+        return _error(1, "DATABASE_ERROR", _database_error_message(error))
+    except state.StateError as error:
+        return _error(3, "STATE_ERROR", str(error))
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -194,6 +243,10 @@ def _review(args) -> int:
         return _error(2, "INVALID_REQUEST", "job_id must be a UUID")
     if not _DIGEST.fullmatch(args.plan_digest):
         return _error(2, "INVALID_REQUEST", "plan_digest must be a sha256 digest")
+    if args.envelope_digest is not None and not _DIGEST.fullmatch(
+        args.envelope_digest
+    ):
+        return _error(2, "INVALID_REQUEST", "envelope_digest must be a sha256 digest")
     try:
         operator = _operator_id()
     except ValueError as error:
@@ -208,6 +261,7 @@ def _review(args) -> int:
             plan_digest=args.plan_digest,
             decision=args.decision,
             reviewer_id=operator,
+            envelope_digest=args.envelope_digest,
         )
     except psycopg.Error as error:
         return _error(1, "DATABASE_ERROR", _database_error_message(error))
@@ -249,7 +303,82 @@ def _worker(args) -> int:
     return 0
 
 
+def _export_family(args) -> int:
+    family_id = _parse_job_id(args.family_id)
+    if family_id is None:
+        return _error(2, "INVALID_REQUEST", "family_id must be a UUID")
+    dsn = _database_url()
+    if not dsn:
+        return _error(1, "DATABASE_NOT_CONFIGURED", "set DATACON_DATABASE_URL")
+    try:
+        job = state.load_job(dsn, family_id)
+    except psycopg.Error as error:
+        return _error(1, "DATABASE_ERROR", _database_error_message(error))
+    if job is None:
+        return _error(3, "JOB_NOT_FOUND", "family does not exist")
+    if job.get("job_kind") != "family":
+        return _error(2, "INVALID_REQUEST", "job is not a family")
+    if (
+        job.get("evidence_status") != "archived"
+        or not job.get("evidence_path")
+        or not job.get("evidence_digest")
+    ):
+        return _error(
+            3,
+            "EVIDENCE_NOT_AVAILABLE",
+            "no archived family index is available for this family",
+        )
+    try:
+        sources = state.family_export_sources(dsn, family_id)
+    except state.StateError as error:
+        return _error(3, "EVIDENCE_NOT_AVAILABLE", str(error))
+    except psycopg.Error as error:
+        return _error(1, "DATABASE_ERROR", _database_error_message(error))
+    campaign = sources["campaign"]
+    try:
+        exported = evidence.export_family(
+            sources["family_path"],
+            args.out,
+            campaign_source=None if campaign is None else campaign["source"],
+            rounds=[
+                (entry["round_no"], entry["source"])
+                for entry in sources["rounds"]
+            ],
+            expected_family_digest=sources["family_digest"],
+        )
+    except evidence.BundleError as error:
+        return _error(3, error.reason_code, error.message)
+    except OSError as error:
+        return _error(3, "EVIDENCE_NOT_AVAILABLE", str(error))
+    print(
+        json.dumps(
+            {
+                "family_id": str(family_id),
+                "out": str(exported.root),
+                "family_digest": exported.family_digest,
+                "rounds": exported.round_digests,
+                "campaign_digest": exported.campaign_digest,
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+    )
+    return 0
+
+
 def _export(args) -> int:
+    if args.family_id is not None:
+        if args.job_id is not None:
+            return _error(
+                2,
+                "INVALID_REQUEST",
+                "JOB_ID and --family are mutually exclusive",
+            )
+        return _export_family(args)
+    if args.job_id is None:
+        return _error(
+            2, "INVALID_REQUEST", "export requires JOB_ID or --family FAMILY_ID"
+        )
     job_id = _parse_job_id(args.job_id)
     if job_id is None:
         return _error(2, "INVALID_REQUEST", "job_id must be a UUID")
@@ -262,6 +391,12 @@ def _export(args) -> int:
         return _error(1, "DATABASE_ERROR", _database_error_message(error))
     if job is None:
         return _error(3, "JOB_NOT_FOUND", "job does not exist")
+    if job.get("job_kind") == "family":
+        return _error(
+            2,
+            "INVALID_REQUEST",
+            "use --family FAMILY_ID to export a family",
+        )
     if (
         job.get("evidence_status") != "archived"
         or not job.get("evidence_path")
@@ -460,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
         return _submit(args)
     if args.command == "status":
         return _status(args)
+    if args.command == "propose-envelope":
+        return _propose_envelope(args)
     if args.command == "review":
         return _review(args)
     if args.command == "worker":

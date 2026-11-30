@@ -19,7 +19,11 @@ REQUIRED_PHASES = ("normal", *CANDIDATE_PHASES)
 # evidence verifier imports these sets instead of hard-coding a second copy.
 REPRODUCED_REASONS = frozenset({"ASAN_SIGNATURE_MATCHED"})
 NOT_REPRODUCED_REASONS = frozenset({"CANDIDATE_CLEAN"})
-INCONCLUSIVE_REASONS = frozenset(
+# The v1 writer/verifier is frozen. These sets are copied item-for-item from
+# the v1 branch and must not grow when v0.2 adds codes: the v1 control plane
+# only reads v1-era evidence (interface-contract-delta §12.1, README
+# invariant 9). ``reason_allowed`` defaults to this table.
+V1_INCONCLUSIVE_REASONS = frozenset(
     {
         "CONTROL_FAILED",
         "EVIDENCE_INCOMPLETE",
@@ -33,8 +37,7 @@ INCONCLUSIVE_REASONS = frozenset(
         "VERDICT_UNCLASSIFIED",
     }
 )
-# BLOCKED/FAILED codes are the closed sets execution.py can actually return.
-BLOCKED_REASONS = frozenset(
+V1_BLOCKED_REASONS = frozenset(
     {
         "DEADLINE_EXCEEDED",
         "INVALID_REQUEST",
@@ -50,14 +53,53 @@ BLOCKED_REASONS = frozenset(
         "UNSUPPORTED_TARGET",
     }
 )
-FAILED_REASONS = frozenset({"BUILD_FAILED", "EVIDENCE_WRITE_FAILED"})
-VERDICT_REASONS = {
+V1_FAILED_REASONS = frozenset({"BUILD_FAILED", "EVIDENCE_WRITE_FAILED"})
+V1_VERDICT_REASONS = {
     "REPRODUCED": REPRODUCED_REASONS,
     "NOT_REPRODUCED": NOT_REPRODUCED_REASONS,
-    "INCONCLUSIVE": INCONCLUSIVE_REASONS,
-    "BLOCKED": BLOCKED_REASONS,
-    "FAILED": FAILED_REASONS,
+    "INCONCLUSIVE": V1_INCONCLUSIVE_REASONS,
+    "BLOCKED": V1_BLOCKED_REASONS,
+    "FAILED": V1_FAILED_REASONS,
 }
+
+# The v0.2 terminal sets are the v1 sets plus the additive codes from
+# interface-contract-delta §10. A code belongs to every terminal verdict the
+# spec's disposition column allows; REVIEW_ENVELOPE_MISMATCH deliberately
+# stays out of all of them because it is a review-call rejection code, not a
+# job terminal reason.
+V2_INCONCLUSIVE_REASONS = V1_INCONCLUSIVE_REASONS | frozenset(
+    {"BUDGET_EXHAUSTED"}
+)
+V2_BLOCKED_REASONS = V1_BLOCKED_REASONS | frozenset(
+    {
+        "ADMISSION_DENIED",
+        "BUILD_PROVENANCE_MISSING",
+        "ENVELOPE_VIOLATION",
+        "HARNESS_REJECTED",
+    }
+)
+V2_FAILED_REASONS = V1_FAILED_REASONS | frozenset(
+    {
+        "BUILD_PROVENANCE_MISSING",
+        "BUDGET_EXHAUSTED",
+        "REUSE_MISMATCH",
+    }
+)
+V2_VERDICT_REASONS = {
+    "REPRODUCED": REPRODUCED_REASONS,
+    "NOT_REPRODUCED": NOT_REPRODUCED_REASONS,
+    "INCONCLUSIVE": V2_INCONCLUSIVE_REASONS,
+    "BLOCKED": V2_BLOCKED_REASONS,
+    "FAILED": V2_FAILED_REASONS,
+}
+
+# Backwards-compatible names keep the v1 default. Code that validates v0.2
+# evidence must opt in through ``reason_allowed_v2`` (or
+# ``reason_allowed(..., schema_version=2)``).
+INCONCLUSIVE_REASONS = V1_INCONCLUSIVE_REASONS
+BLOCKED_REASONS = V1_BLOCKED_REASONS
+FAILED_REASONS = V1_FAILED_REASONS
+VERDICT_REASONS = V1_VERDICT_REASONS
 
 # Completed is the only status that can support a positive outcome. The other
 # values are the concrete ReplayResult/execution states that may appear in an
@@ -67,10 +109,30 @@ REPLAY_STATUSES = frozenset(
 )
 
 
-def reason_allowed(verdict: str, reason: str | None) -> bool:
-    """Return whether ``reason`` belongs to the closed set for ``verdict``."""
-    allowed = VERDICT_REASONS.get(verdict)
+def _reason_table(schema_version: int) -> dict[str, frozenset[str]]:
+    if schema_version == 1:
+        return V1_VERDICT_REASONS
+    if schema_version == 2:
+        return V2_VERDICT_REASONS
+    raise ValueError("schema_version must be 1 or 2")
+
+
+def reason_allowed(
+    verdict: str, reason: str | None, *, schema_version: int = 1
+) -> bool:
+    """Return whether ``reason`` belongs to the closed set for ``verdict``.
+
+    The default is the frozen v1 table. v0.2 evidence must pass
+    ``schema_version=2`` (or use ``reason_allowed_v2``) so a v1 verifier can
+    never silently accept a v0.2-only terminal code.
+    """
+    allowed = _reason_table(schema_version).get(verdict)
     return allowed is not None and reason in allowed
+
+
+def reason_allowed_v2(verdict: str, reason: str | None) -> bool:
+    """Return whether ``reason`` is a v0.2 terminal reason for ``verdict``."""
+    return reason_allowed(verdict, reason, schema_version=2)
 
 
 def replay_status_allowed(verdict: str, status: str) -> bool:
@@ -99,12 +161,19 @@ class VerdictPolicy:
     signature: Mapping[str, Any]
     expected_exit: Mapping[str, int]
     expected_stdout: Mapping[str, str]
+    # 改9 增补 (T12 C): a guided validation round that reuses the campaign
+    # build replays a campaign crash seed, whose clean output is not
+    # registered. Only for those rounds is the candidate "clean" decided by
+    # the exit code and the absence of an ASan diagnostic alone. The normal
+    # control and every other rule are unchanged; True is the v0.1 rule.
+    candidate_stdout_checked: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "signature": dict(self.signature),
             "expected_exit": dict(self.expected_exit),
             "expected_stdout": dict(self.expected_stdout),
+            "candidate_stdout_checked": self.candidate_stdout_checked,
         }
 
 
@@ -202,7 +271,12 @@ def classify_candidate(policy: VerdictPolicy, run: RunObservation) -> str:
         return "target_signature"
     if (
         _exit_matches(run.exit_code, policy.expected_exit.get("candidate_clean"))
-        and _stdout_matches(run.stdout, policy.expected_stdout.get("candidate_clean"))
+        and (
+            not policy.candidate_stdout_checked
+            or _stdout_matches(
+                run.stdout, policy.expected_stdout.get("candidate_clean")
+            )
+        )
         and not has_asan_diagnostic(run.stderr)
     ):
         return "clean"
@@ -215,14 +289,24 @@ def decide_verdict(
     *,
     builds: Mapping[str, Mapping[str, Any]] | None = None,
     expected_inputs: Mapping[str | tuple[str, str], str] | None = None,
+    hypotheses: Sequence[Mapping[str, Any]] = (),
 ) -> VerdictDecision:
-    """Apply the SRS priority order to the six required observations."""
+    """Apply the SRS priority order to the six required observations.
+
+    ``hypotheses`` is accepted so a caller can pass the whole model output
+    through one entry point, but it is deliberately unread: hypothesis text
+    never changes the verdict (REQ-13). The decision stays a product of the
+    six replay observations and the deterministic rules below; quality
+    reporting on hypotheses is B04-H's job, never the verdict's.
+    """
+    _ = hypotheses
     checks: dict[str, Any] = {
         "priority": list(PRIORITY),
         "runs": len(runs),
         "vulnerable_candidates": [],
         "fixed_candidates": [],
         "controls": {},
+        "candidate_stdout_checked": policy.candidate_stdout_checked,
     }
 
     comparable_error = _compare_builds(builds)

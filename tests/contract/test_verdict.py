@@ -16,6 +16,8 @@ from datacon.verdict import (
     VerdictPolicy,
     _exit_matches,
     decide_verdict,
+    reason_allowed,
+    reason_allowed_v2,
 )
 
 SIGNATURE = {
@@ -402,9 +404,63 @@ def test_forged_asan_source_prefix_is_rejected():
     assert signature_matches(replace(forged, source="parser.c"), SIGNATURE)
 
 
-def test_blocked_reasons_cover_non_execution_terminals():
-    from datacon.verdict import reason_allowed
+V02_REASON_VERDICTS = {
+    "BUILD_PROVENANCE_MISSING": frozenset({"BLOCKED", "FAILED"}),
+    "ENVELOPE_VIOLATION": frozenset({"BLOCKED"}),
+    "ADMISSION_DENIED": frozenset({"BLOCKED"}),
+    "REUSE_MISMATCH": frozenset({"FAILED"}),
+    "HARNESS_REJECTED": frozenset({"BLOCKED"}),
+    "BUDGET_EXHAUSTED": frozenset({"INCONCLUSIVE", "FAILED"}),
+}
+ALL_TERMINAL_VERDICTS = (
+    "REPRODUCED",
+    "NOT_REPRODUCED",
+    "INCONCLUSIVE",
+    "BLOCKED",
+    "FAILED",
+)
 
+
+@pytest.mark.parametrize("code,expected", sorted(V02_REASON_VERDICTS.items()))
+def test_v02_reason_codes_belong_to_the_expected_closed_sets(code, expected):
+    for verdict in ALL_TERMINAL_VERDICTS:
+        assert reason_allowed_v2(verdict, code) is (verdict in expected), (
+            f"{code} was wrongly classified for {verdict}"
+        )
+
+
+@pytest.mark.parametrize(
+    "verdict,code",
+    [
+        ("BLOCKED", "ADMISSION_DENIED"),
+        ("BLOCKED", "ENVELOPE_VIOLATION"),
+        ("BLOCKED", "HARNESS_REJECTED"),
+        ("BLOCKED", "BUILD_PROVENANCE_MISSING"),
+        ("FAILED", "BUILD_PROVENANCE_MISSING"),
+        ("FAILED", "REUSE_MISMATCH"),
+        ("INCONCLUSIVE", "BUDGET_EXHAUSTED"),
+        ("FAILED", "BUDGET_EXHAUSTED"),
+    ],
+)
+def test_v1_default_rejects_v02_only_reason_codes(verdict, code):
+    assert not reason_allowed(verdict, code)
+    assert not reason_allowed(verdict, code, schema_version=1)
+    assert reason_allowed_v2(verdict, code)
+    assert reason_allowed(verdict, code, schema_version=2)
+
+
+@pytest.mark.parametrize("verdict", ALL_TERMINAL_VERDICTS)
+def test_review_envelope_mismatch_is_not_a_terminal_reason(verdict):
+    assert not reason_allowed(verdict, "REVIEW_ENVELOPE_MISMATCH")
+    assert not reason_allowed_v2(verdict, "REVIEW_ENVELOPE_MISMATCH")
+
+
+def test_unknown_reason_schema_version_is_rejected():
+    with pytest.raises(ValueError, match="schema_version"):
+        reason_allowed("BLOCKED", "ADMISSION_DENIED", schema_version=3)
+
+
+def test_blocked_reasons_cover_non_execution_terminals():
     for code in ("UNSUPPORTED_TARGET", "REVIEW_REJECTED", "REVIEW_EXPIRED"):
         assert reason_allowed("BLOCKED", code)
     # These codes still belong to the non-execution block set; they must not
@@ -413,3 +469,53 @@ def test_blocked_reasons_cover_non_execution_terminals():
         assert reason_allowed("BLOCKED", code)
     for code in ("REVIEW_REJECTED", "REVIEW_EXPIRED", "UNSUPPORTED_TARGET"):
         assert not reason_allowed("FAILED", code)
+
+
+def test_reuse_round_candidate_clean_ignores_stdout():
+    """改9 增补 (T12 C): a reuse validation round's candidate clean ignores stdout.
+
+    A campaign crash seed is not the registered candidate, so its clean
+    output is not registered either. Under the reuse policy a candidate is
+    clean on exit code + no ASan diagnostic; the normal control still compares
+    the registered normal stdout, and every other rule is unchanged.
+    """
+    reuse_policy = replace(POLICY, candidate_stdout_checked=False)
+    seed_runs = [
+        replace(item, stdout="WXYZ\n") if item.phase != "normal" and item.version == "fixed" else item
+        for item in six_runs()
+    ]
+    # The strict policy cannot conclude on an unregistered seed's output.
+    strict = decide_verdict(POLICY, seed_runs, builds=builds())
+    assert (strict.verdict, strict.reason_code) == ("INCONCLUSIVE", "OTHER_CRASH")
+    # The reuse policy concludes and records which policy it applied.
+    decided = decide_verdict(reuse_policy, seed_runs, builds=builds())
+    assert (decided.verdict, decided.reason_code) == ("REPRODUCED", "ASAN_SIGNATURE_MATCHED")
+    assert decided.checks["candidate_stdout_checked"] is False
+    assert decide_verdict(POLICY, six_runs(), builds=builds()).checks[
+        "candidate_stdout_checked"
+    ] is True
+    # Both versions clean on any output is NOT_REPRODUCED under the reuse policy.
+    clean_runs = [
+        replace(item, stdout="ZZ\n") if item.phase != "normal" else item
+        for item in six_runs(vulnerable_clean=True)
+    ]
+    assert decide_verdict(reuse_policy, clean_runs, builds=builds()).verdict == "NOT_REPRODUCED"
+    # Exit code and ASan diagnostics still decide "clean".
+    wrong_exit = [
+        replace(item, exit_code=2) if item.phase == "candidate_1" and item.version == "fixed" else item
+        for item in seed_runs
+    ]
+    assert decide_verdict(reuse_policy, wrong_exit, builds=builds()).reason_code == "OTHER_CRASH"
+    asan_noise = [
+        replace(item, stderr="==1==ERROR: AddressSanitizer: SEGV on unknown address")
+        if item.phase == "candidate_2" and item.version == "fixed"
+        else item
+        for item in seed_runs
+    ]
+    assert decide_verdict(reuse_policy, asan_noise, builds=builds()).verdict == "INCONCLUSIVE"
+    # The normal control stdout is still compared.
+    bad_control = [
+        replace(item, stdout="NOPE\n") if item.phase == "normal" and item.version == "fixed" else item
+        for item in seed_runs
+    ]
+    assert decide_verdict(reuse_policy, bad_control, builds=builds()).reason_code == "CONTROL_FAILED"

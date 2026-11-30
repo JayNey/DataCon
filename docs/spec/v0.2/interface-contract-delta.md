@@ -86,12 +86,16 @@
 | `mutation_limits.max_input_bytes` | integer | 单次输入字节上限；`ExperimentSpec.mutation_constraints.max_input_bytes` 不得大于该值；`fixed` 必须为 `0` |
 | `seed_corpus_digest` | digest | 经审核种子语料的规范化摘要；guided 必填，fixed 为 null |
 | `fuzz_image_digest` | digest | fuzz 固定镜像摘要；guided 必填且默认等于固定工具链镜像摘要，独立 fuzz 镜像必须显式审批；fixed 为 null |
-| `harness_digest` | digest | 经审核 harness 的摘要，与 build recipe 同级冻结 |
+| `harness_digest` | digest | 经审核 harness 的摘要，与 build recipe 同级冻结；guided（改9）绑定 `{harness, fuzz_shim}` 规范化对（见下），fixed 只绑定 harness |
 | `max_rounds` | integer | family 级轮次上限，由准入 predicate 校验 `round_no <= max_rounds` |
 | `max_total_seconds` | integer | family 级总时长上限 |
 | `max_fuzz_seconds` | integer | 总时长内的 fuzz 子预算 |
 | `accepted_signature_set` | array[object] | 只接受其中签名；每项与 plan `asan_signature` 同结构：`error`/`function`/`source` 必填，`operation`/`access_size` 可选 |
 | `admission_predicate_version` | string | 准入谓词版本；与 plan、admission、证据同时记录 |
+
+**固定 fuzz shim 与 guided `harness_digest`（改9）**。libFuzzer 入口由仓库固定的 fuzz shim 提供（`LLVMFuzzerTestOneInput` 把输入字节交给已审核 harness 的同一解析入口），不新增 per-case fuzz harness，模型不得合成或改写 shim。guided 信封的 `harness_digest` 为规范化对 `{"harness": <harness 文件 SHA-256>, "fuzz_shim": <shim 文件 SHA-256>}` 的 `digest_json`；fixed 信封不含 fuzz，`harness_digest` 仍为 harness 文件摘要。shim 未审核、字节与登记摘要不符或该对的摘要与信封不符时返回 `HARNESS_REJECTED`，执行入口在容器启动前再校验一次（准入阶段已查过也不例外）。
+
+**种子语料登记（改9）**。初始 seed corpus 在案例注册表 `exploration_ceilings.<case_id>.seed_corpus` 显式登记为数组，每项 `{"name": <basename>, "path": <材料相对路径>, "digest": <sha256>}`；缺省登记该案例的 `normal` 与 `candidate` 两个输入。`name` 为不含 `/` 的唯一文件名，`path` 遵守材料路径规则。`seed_corpus_digest = digest_json(sorted([{"name", "sha256"}], by name))`：只由文件名与字节摘要决定，与路径、登记顺序无关。语料受[安全 §5](security-design-delta.md) 上限约束（总 64 MiB、单文件 8 MiB、4096 个文件），超限归 `POLICY_DENIED`，审计 `detail.sub_reason` 为 `CORPUS_TOTAL_BYTES_EXCEEDED`、`CORPUS_FILE_BYTES_EXCEEDED` 或 `CORPUS_FILE_COUNT_EXCEEDED`（见第 10 节）。
 
 `mutation_limits`、`allowed_mutation_families` 以及两个预算上限都参与 `envelope_digest`。fixed 的退化信封固定为 `allowed_mutation_families=[]`、`mutation_limits={"allowed_ops":[],"max_input_bytes":0}`、`max_fuzz_seconds=0`、`seed_corpus_digest=null`、`fuzz_image_digest=null`，`harness_digest` 与 `accepted_signature_set` 仍必填。这些 null/空值是规范化信封的一部分，必须参与 `envelope_digest`；`envelope_digest` 不属于信封正文，计算时排除自身，并进入 plan、admission、manifest 与 report。
 
@@ -210,7 +214,7 @@ Plan v2 在 v0.1 `_PLAN_FIELDS`（21 个既有字段）之上**新增且仅新�
 | `parent_job_id` / `round_no` | 绑定 child job 与轮次；`family_id = parent_job_id`，round 的 `round_no >= 1`，campaign 的 `round_no = null`；与数据库 CHECK 和唯一约束一致；均计入 `plan_digest` |
 | `parent_approval_digest` | 父审批摘要；首份计划为 `null`，后续轮次引用 `family_approvals.approval_digest` 的当前链尾；计入 `plan_digest` |
 | `envelope_digest` | 信封规范化摘要（含 `mutation_limits`）；v2 execution/campaign 必填，fixed 的退化信封同样非空；计入 `plan_digest` |
-| `build_ref` | 仅复用 campaign 的 validation execution 非空；fixed/non-reuse 与 campaign 必须为 null；含 `vulnerable`/`fixed` 两版 artifacts，全部计入 `plan_digest`；`generation` 是 campaign 构建 attempt 的 generation，两版共享同一值 |
+| `build_ref` | 仅复用 campaign 的 validation execution 非空；fixed/non-reuse 与 campaign 必须为 null；含 `vulnerable`/`fixed` 两版 artifacts，全部计入 `plan_digest`；`generation` 是 campaign 构建 attempt 的 generation，两版共享同一值；每版 `artifact_digest` 绑回放 parser，guided validation 另加 `fuzzer_digest` 绑 fuzzer（改9 增补：两版同绑或都不绑，`reuse_origin.artifacts` 同形） |
 | `build_spec` | 结构化构建输入；字段见第 5 节，`kind` 为 `cmake`、`make` 或 `shell`；计入 `plan_digest` |
 | `compile_flags` | 冻结的声明参数，按第 5 节规则归一化后与 `build_spec.declared_compile_flags` 一致，保留顺序；计入 `plan_digest` |
 | `experiment_digest` | ExperimentSpec 规范化摘要；fixed 与 campaign 为 null 但仍参与规范化，并计入 `plan_digest` |
@@ -288,6 +292,8 @@ BuildSpec 只有一套字段：`kind`、`configure`（仅 cmake）、`build`、`
 | `cmake` | `configure`、`build`、`env`、`outputs`、`declared_compile_flags` | 构建目录中的 `compile_commands.json` |
 | `make` | `build`、`env`、`outputs`、`declared_compile_flags` | `env.CC` 指向的 `CC` shim 日志；不得依赖未记录的隐式规则 |
 | `shell` | `build`、`env`、`outputs`、`declared_compile_flags`、`shell_recipe_digest`、`shell_face_digest`、`shell_face_review` | 经审核的日志核对面；默认不构成可比性证据 |
+
+**campaign 双产物（改9）**。campaign child 每版只构建一次，`outputs` 同时列出回放用 parser（ASan）与 fuzzer（libFuzzer + 固定 shim）两个产物，二者都以 `build_artifact` 角色归档；按“固定路径”的 `BuildSpec.outputs` 映射落在 `build/{version}/` 下（默认 `build/{version}/parser` 与 `build/{version}/fuzzer`）。guided validation 复用 campaign 两版的这两个产物，不重新构建；fixed execution/validation 照常构建两版回放产物，不产 fuzzer。
 
 `install` 为可选数组，缺省等价于 `[]`。`shell_recipe_digest` 只表示配方摘要，不是核对面；`shell_face_digest` 为案例注册表预审基线核对面（已做路径与时间戳归一化）的 SHA-256，`shell_face_review` 记录审核人、审核时间与核对面类型。冻结阶段校验 `shell_face_digest` 与 `shell_face_review` 非空；构建阶段对实际构建日志执行同一路径/时间戳归一化后计算摘要并与 `shell_face_digest` 比对，不符即返回 `BUILD_PROVENANCE_MISSING`。
 
@@ -551,6 +557,18 @@ CREATE TABLE IF NOT EXISTS budget_charges (
 2. **容器退出后独立短事务落账**：容器执行本身在数据库事务外进行；容器退出后在独立短事务内计算 `charged_seconds = min(ceil(elapsed), remaining_total_seconds)`（fuzz 步骤另算 `charged_fuzz = min(max(1, ceil(elapsed_fuzz)), remaining_fuzz_seconds, charged_seconds)`），按幂等键 `(job_id, step_key, attempt_no)` 执行原子条件 `UPDATE budget_ledger ... WHERE remaining_total_seconds >= charged_seconds`（fuzz 同时校验 `remaining_fuzz_seconds >= charged_fuzz`）并写入 `budget_charges` 与步骤结果记录；若实耗触达或超过余额（扣减后归零或因并发/超时无法再扣），同时触发 `BUDGET_EXHAUSTED`。
 3. **幂等与恢复**：同一 `(job_id, step_key, attempt_no)` 重复扣费返回既有记录；恢复同一 attempt 不重复扣费，重试产生新 `attempt_no` 并新扣费。`family_id` 冗余在 charge 上，便于按 family 离线重建 `spent_seconds` 与 `spent_fuzz_seconds`。未真正启动的 fuzz 不落 charge，因此 `charge_kind='fuzz'` 的 `fuzz_seconds` 恒 ≥ 1，且始终满足 `0 <= fuzz_seconds <= seconds`。
 
+**runtime 接线（改9）**。上述协议由执行器对 v2 `campaign`/`round` child 的每个容器步骤执行（probe、build、replay 为 `general`，fuzz 为 `fuzz`）；`step_key` 为执行器步骤键（如 `build:vulnerable`、`replay:fixed:normal`），`attempt_no` 为该步骤的执行 attempt 号。门禁在写 attempt 行与创建容器之前执行，下发的上限同时约束该步容器的硬超时；容器退出后无论完成、超时、OOM、失败或被取消都按实耗落账，落账失败不掩盖步骤自身的异常。步骤开始前余额不足时，当前 child 以 `BUDGET_EXHAUSTED` 收束：尚无回放时为 `FAILED`，已有回放时为 `INCONCLUSIVE`，均保留已产出证据；campaign/family 仍按既有 `COMPLETED` 收敛。report 与 `budget/snapshot.json` 的预算按扣费后的 family charge 重建。
+
+**派生轮次与准入（改9）**。边 #23/#26 的 family 级转移先 gate、后建 child，首份人批计划（含 fixed 的 round 1）不经此路径：
+
+1. **派生前 gate**（`check_round_derivation`）：先校验前置条件——family 须为 guided 模式（fixed 不走该路径）、处于 `AGGREGATING`、无 `pending` 信封、无非终态（含未同步或未归档的 blocked）child（串行，`sub_reason=CHILD_NOT_TERMINAL`）、有且仅有一个 `COMPLETED` campaign child，且 `round_no` 等于已有最大轮次 +1（不满足时无原因码，返回对应 `sub_reason` 或 `StateError`）。随后只按 `max_rounds` 与总余额 ≥ 1 秒做容量门禁：`round_no` 超过有效 `max_rounds` 或总余额不足 1 秒时返回 `BUDGET_EXHAUSTED`。guided 的 validation 轮次只执行 general 步骤（构建/回放），不检查 fuzz 子预算；fuzz 子预算只在 fuzz 步骤自身的门禁生效。gate 不通过时**不创建任何 child**，family 按归档门禁收敛（总余额耗尽或轮次用尽可归档）。
+2. **建 child**：gate 通过后创建 `job_kind=round` child 与其冻结 plan（按非首份 plan 规则绑定审批链尾），child 以 `READY`、`workflow_synced=true`、`stage='admission'` 落库，v2 领取门禁在 policy admission 行存在前不领取；准入输入（信封正文、seed 摘要、ExperimentSpec、campaign 佐证）经结构与大小（64 KiB）校验后随 plan 存入 `plans.summary.admission_inputs`（对 `status()` 隐藏，同轮重入须一致否则 `PlanConflict`）。
+3. **准入**：随后调用 `record_admission`。通过后 child 可被领取执行；已有 `admissions` 行的 round 不得再被阻断。拒绝时 child 不启动任何容器，直接 `BLOCKED` 并归档 blocked 包，`ADMISSION_DENIED`、`ENVELOPE_VIOLATION`、`HARNESS_REJECTED` 原样作为原因码；`record_admission` 遇确定性错误（`StateError`/`KeyError`/`TypeError`）时 fail closed 为 `BLOCKED(ADMISSION_DENIED)` 并归档，遇瞬时数据库错误（`psycopg.Error`）时不阻断、保持 `READY` 待恢复重试。单轮被 policy 拒绝（`ENVELOPE_VIOLATION`/`ADMISSION_DENIED`/`HARNESS_REJECTED` 且无 admission 行）不立即终结 family：family 保持 `AGGREGATING` 可继续派生下一轮（`round_no + 1`），仍受 `max_rounds` 与总余额约束；当轮次用尽、总余额不足 1 秒或当前决策点记录 `no_next_round` 时，若存在其他合法轮次则归档 `family.json`（索引已归档的 blocked round）并收敛 `COMPLETED`，若全部轮次均被 policy 拒绝且无其他合法轮次则终态 `BLOCKED`（对应 §10）。
+4. **竞态兜底（仅防御路径）**：正常路径不会带着耗尽的预算进入准入。只有极端竞态（gate 与准入谓词之间账本变化）下谓词仍以 `BUDGET_EXHAUSTED` 拒绝时，才允许“先建后封”：已建 child 记为 `BLOCKED(ADMISSION_DENIED)`（`BUDGET_EXHAUSTED` 不属于 `BLOCKED` 封闭集），细因保留在 `round_admission_denied` 审计；这不是预算耗尽的正常语义。
+5. **崩溃恢复**：建 child 后、准入前崩溃会留下 `READY`/`stage='admission'`、无 admission 行的 round；worker 每轮扫描超过宽限期（300 秒，数据库时钟）的此类 round，在事务内复核仍无 admission 行后用已存准入输入幂等重试 `record_admission`；仍被拒或遇确定性错误按第 3 条阻断归档。阻断 round 与 `record_blocked` 归档之间崩溃（或 I/O 失败）会留下有 plan 但 `evidence_status IS NULL` 的 `BLOCKED` round；worker 在 `converge_families` 前幂等补归档 blocked 包，family 收敛前等待补归档完成。
+
+**扣费崩溃恢复（改9）**。预算步骤在容器启动前写入 `started` attempt 行（`started_at` 与 `result.budget = {charge_kind, ceiling_seconds}`，其中 `ceiling_seconds` 为该步下发给容器的硬超时，即 `min(步骤自身超时, 剩余 deadline, gate 上限)`，不超过 gate 上限）。若进程在容器退出后、落账前崩溃，该行保持 `started` 且无 `budget_charges` 行；worker 扫描按“先补扣再封存”顺序（`expire_pending_envelopes` → `recover_uncharged_attempts` → `recover_unadmitted_rounds` → `recover_unarchived_blocked_rounds` → `converge_families`）运行，在该 job 租约过期（或已由更新 generation 接管）后按 `min(ceil(now - started_at), ceiling_seconds)` 补扣（再经本节公式按余额截断），沿用幂等键 `(job_id, step_key, attempt_no)`，并写 `budget_charge_recovered` 审计。family 存在待补扣候选 attempt 时暂不封存；已封存（非 `AGGREGATING`）的 family 不再改账；不可补扣的行（已封存 family、fuzz 子预算已归零或 `ceiling_seconds` 非有限/非正）关闭为 `status='infra_error'`（`result.budget_recovery="unchargeable"`）并写 `budget_charge_recovery_skipped` 审计移出候选集，避免每个 tick 重扫。child 归档前先补扣同 child 旧 generation 未扣费 attempt，并按最新 charge 重建 `budget/snapshot.json` 与 `report.budget`。补扣偏保守，可能计入停机时间，但不超过该步下发给容器的硬超时，也不会漏扣；租约仍有效的 attempt 不补扣。
+
 预算不变量（D41）：`budget_ledger` 除上述上下界与 `max_fuzz_seconds <= max_total_seconds` 约束外，**不得**新增 `CHECK (remaining_fuzz_seconds <= remaining_total_seconds)`。原因是 `charge_kind='general'` 的 build/replay 只扣总预算、不扣 fuzz 子预算，正常运行中 `remaining_fuzz_seconds` 完全可能大于 `remaining_total_seconds`；加该 CHECK 会把合法账本判为脏数据。实际可执行的 fuzz 上限为 `min(remaining_total_seconds, remaining_fuzz_seconds)`（JSON 对应 `min(remaining_seconds, remaining_fuzz_seconds)`）：任一余额不足即返回 `BUDGET_EXHAUSTED`，不以单一余额判断。
 
 `job_contract_version` 是 job/worker 契约版本，独立于证据 `schema_version`，也独立于发布 manifest 的 `contract_version`：
@@ -562,7 +580,7 @@ CREATE TABLE IF NOT EXISTS budget_charges (
 **v2 终态 `COMPLETED` 与无租约收敛（D40）**。campaign child 搜索结束/预算耗尽并归档后、family 聚合归档后，`jobs.state=COMPLETED`。它是 v2 新增终态：`verdict` 与 `reason_code` 为 null，`evidence_status='archived'`（因此仍满足归档指针 CHECK 与“无 verdict 的失败行”检查，不需要为它放宽 v1 约束）。两条收敛接口职责分离：
 - `finish_execution`：**仅用于持有有效 worker lease 且状态为 `RUNNING`/`ARCHIVING` 的 child job**（含 `campaign` child 落 `COMPLETED`）；其终态白名单从 `REPRODUCED`/`NOT_REPRODUCED`/`INCONCLUSIVE`/`BLOCKED`/`FAILED` 扩展为包含 `COMPLETED`，archived 分支要求 `evidence_path` 与 `evidence_digest` 同时非空。
 - `complete_family(family_id, evidence_path, evidence_digest)`：**无执行租约的 family 终态收敛接口**。在锁住 `job_kind='family'` 行后，将状态从 `AGGREGATING` 迁移至 `COMPLETED`，设置 `evidence_status='archived'`、非空 `evidence_path` 与 `evidence_digest`、`verdict=NULL`、`reason_code=NULL`，无需执行租约，仍受 007 `jobs_archived_evidence_check` 约束；若 family 已为 `COMPLETED` 且指针一致则幂等返回，状态非法则拒绝。
-- **崩溃恢复路径**：若末轮 child 已归档终态，但进程在 `family.json` 落盘或 `complete_family` 提交前崩溃，worker 恢复扫描检测到“全部 child 已终态（或已满足预算/轮次/结论终止条件）且 family 仍为 `AGGREGATING`”时，幂等补落盘 `family.json` 并调用 `complete_family` 收敛，不让 family 永久滞留 `AGGREGATING` 阻塞回滚。
+- **崩溃恢复路径**：若末轮 child 已归档终态，但进程在 `family.json` 落盘或 `complete_family` 提交前崩溃，worker 恢复扫描检测到“全部 child 已终态（或已满足预算/轮次/结论终止条件，或存在与当前轮次匹配的 `no_next_round` 决策，见 §9.2）且 family 仍为 `AGGREGATING`”时，幂等补落盘 `family.json` 并调用 `complete_family` 收敛，不让 family 永久滞留 `AGGREGATING` 阻塞回滚。
 
 `claim_next` 不领取 `COMPLETED`；回滚排空集合不包含它。campaign 不再用 `INCONCLUSIVE` 表示搜索完成；`INCONCLUSIVE` 仍只表示复现判定未形成结论。v1 终态枚举不变。迁移 007 允许的 `state='INCONCLUSIVE'`、`verdict=NULL`、`evidence_status='archived'` 组合继续有效；新增 `COMPLETED` 的行为属于 T10 的迁移与实现，不在 007 中回改。
 
@@ -690,7 +708,7 @@ v2 manifest 保留 v1 的 `verdict`、`reason_code`、`created_at`，并新增 f
 | `reuse_origin` | 复用型 validation 必填并指向 campaign；fixed/normal execution 为 null；campaign 为 null |
 | `files` | 路径、角色、字节数、SHA-256；角色必须来自 v2 封闭角色表，路径必须符合“固定路径”表；完整 validation 必须列出六组回放的 18 个条目 |
 
-validation 与 fixed execution 包必须包含 `metadata/execution.json`、`metadata/probe.json`、`metadata/case.json`、两版 `build_metadata`、`build_log`、`build_artifact` 与 `build_provenance`（按分阶段生效规则）、六组回放的 `stdout.log`/`stderr.log`/`metadata.json`（18 个条目），以及 `envelope` 与 `budget_snapshot`；campaign 包必须包含两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance`、fuzz 日志与 fuzz provenance（不含 18 个回放文件），记录到候选 crash seed 时还必须包含 crash seed 与对应 provenance；0 crash 的 campaign 允许没有 `crash_seed`，验包不得因此失败。`reuse_origin.artifacts` 必须与 plan `build_ref.artifacts` 逐字段相等；不一致返回 `REUSE_MISMATCH`，plan 的 `build_ref` 是唯一权威。
+validation 与 fixed execution 包必须包含 `metadata/execution.json`、`metadata/probe.json`、`metadata/case.json`、两版 `build_metadata`、`build_log`、`build_artifact` 与 `build_provenance`（按分阶段生效规则）、六组回放的 `stdout.log`/`stderr.log`/`metadata.json`（18 个条目），以及 `envelope` 与 `budget_snapshot`；campaign 包必须包含两版 `build_metadata`/`build_log`/`build_artifact`/`build_provenance`、fuzz 日志与 fuzz provenance（不含 18 个回放文件），记录到候选 crash seed 时还必须包含 crash seed 与对应 provenance；0 crash 的 campaign 允许没有 `crash_seed`，验包不得因此失败。campaign 包与复用型 validation 包的两版 `build_artifact` 同时包含 parser 与 fuzzer 两个产物（改9）；validation 复用 campaign 两版的这两个产物。`reuse_origin.artifacts` 必须与 plan `build_ref.artifacts` 逐字段相等；不一致返回 `REUSE_MISMATCH`，plan 的 `build_ref` 是唯一权威。复用型 validation 的每版 artifacts 为 `{artifact_digest, build_log_digest, fuzzer_digest}`：`artifact_digest` 绑 `build/{version}/parser`，`fuzzer_digest` 绑 `build/{version}/fuzzer`，二者与 `build.log` 的字节摘要任一不符即 `REUSE_MISMATCH`（改9 增补）；`build_inputs_digest` 为 `digest_json({build_recipe_digest, build_spec, compile_flags, image_digest, staged_materials})`，只覆盖构建材料、工具链与 BuildSpec。
 
 ### 固定路径
 
@@ -824,6 +842,49 @@ v2 角色表由“v0.1 完整角色集 + v0.2 新增角色集”组成，不是�
 | `outcome` | string | 结果状态（如 `offline`、`ok`、`timeout`、`rejected`、`fallback_offline`）；offline 时固定为 `"offline"` |
 
 v2 `execution` 恰好包含 `review` 或 `admission` 之一，不得两者都缺，也不得用两者互相代替；`campaign` 与 fixed 人批轮次的 `review.json` 是 family 人批决议的副本，路径仍在包根目录，校验以 `plan_digest` 绑定，不以包内 `job_id` 绑定。文件角色只扩展，不改变 v1 已有角色语义；v1 角色集合仍由冻结分支维护。
+
+### `intel/snapshot.json` 与 `intel/license.json`（`intel_snapshot` / `license_record` 完整 schema）
+
+两个情报文档的形状由 T15 提出并经规范 owner 评审认可（PR #60）。快照文档承载注册身份、采集事实与快照原字节；许可文档承载同一注册身份与授予。两份文档的键集均封闭。
+
+```json
+// intel/snapshot.json（role: intel_snapshot）
+{
+  "case_id": "cve-2099-0001",
+  "source_id": "advisory-primary",
+  "snapshot_digest": "sha256:…",          // 恰好对 body 的原字节求值
+  "source_url": "https://advisory.example.com/cve-2099-0001.txt",
+  "license": "CC-BY-4.0",                 // 未登记时为 null，缺口保持可见
+  "fetched_at": "2026-11-26T00:00:00Z",   // 以下四项：没有采集记录时 redirect 与三者同为 null
+  "http_status": 200,
+  "redirect_chain_digest": "sha256:…",    // 未跟随重定向或无采集记录时为 null
+  "tool_version": "datacon.intel_fetch/0.1.0",
+  "body_base64": "…"                      // 正文原字节的规范 base64
+}
+
+// intel/license.json（role: license_record）
+{
+  "case_id": "cve-2099-0001",
+  "source_id": "advisory-primary",
+  "source_url": "https://advisory.example.com/cve-2099-0001.txt",
+  "snapshot_digest": "sha256:…",          // 这份许可覆盖的那个快照
+  "license": "CC-BY-4.0",
+  "permitted_uses": ["research", "reproduction"]
+}
+```
+
+| 字段 | 规则 |
+| --- | --- |
+| `case_id` / `source_id` | 非空文本。`case_id` 必须与所在包的 plan/report 一致（`SOURCE_CONFLICT`/`SOURCE_CASE_MISMATCH`）；`source_id` 无离线锚点，仅供展示，待注册摘要随 plan 归档后再绑定 |
+| `snapshot_digest` | sha256 摘要，恰好描述 `body_base64` 解码后的字节 |
+| `source_url` | 去凭据后的 https 源（`public_source_url` 规则）；无法归因 → `POLICY_DENIED`/`SOURCE_URL_INVALID` |
+| `license` | 许可标识或 null（缺口可见，由许可判定拒绝） |
+| `fetched_at` / `http_status` / `tool_version` | 采集事实，三者同有同无；`http_status` 为 100–599 的整数 |
+| `redirect_chain_digest` | 摘要或 null；没有采集记录时必须为 null |
+| `body_base64` | 正文原字节的规范 base64 拼写；解码后不得超过采集上限（32 MiB，文档最坏约 43 MiB，仍在包读取的 128 MiB 单文件上限内）；离线案例与 `materials/advisory` 的字节重复是自校验包的已知代价 |
+| `permitted_uses` | 互异用途名组成的 JSON 数组；空数组是「什么都没授予」的合规记录 |
+
+验包绑定（`execution`/`campaign` 调用，`blocked` 不携带这两份文档）：两份文档的五个共享字段一致；`report.intel` 是封闭三字段摘要且与快照文档一致；`plan.intel` 按 `contracts` 的封闭规则校验（四字段、`sources` 非空且全 https、无未知键）后绑定 `content_digest` 与 `collected_at`，且 `sources`（本次分析采信的来源）必须包含快照的 `source_url`（两侧去凭据后比较；plan 生成侧负责把线上抓取的来源加进 `sources`，而不是放宽验包）。最后仅凭归档的许可授予离线重推许可判定：不覆盖系统用途 → `POLICY_DENIED`/`LICENSE_REJECTED`。验包可出现的细因记号：`SNAPSHOT_DOCUMENT_INVALID`、`LICENSE_DOCUMENT_INVALID`、`INTEL_REGISTRATION_INVALID`、`INTEL_BINDING_MISMATCH`、`SOURCE_URL_MISMATCH`、`LICENSE_MISMATCH`（后两者为构造时记录与注册矛盾的细因）；`SOURCE_CASE_MISMATCH` 沿用 §10 既有记号。
 
 ### report
 
@@ -983,6 +1044,7 @@ v2 `execution` 恰好包含 `review` 或 `admission` 之一，不得两者都缺
 | `experiments` | ExperimentSpec 摘要与结果引用（含对应 `evidence_refs`） |
 | `budget` | family 预算汇总，必须含 `max_total_seconds`、`max_fuzz_seconds`、`spent_seconds`、`spent_fuzz_seconds`、`remaining_seconds`（对应 DB 列 `remaining_total_seconds`）、`remaining_fuzz_seconds`，并能由 `budget_charges` 重建 |
 | `reuse_origin` | 复用型 validation 指向 campaign；fixed/normal execution 为 null；campaign 为 null |
+| `fuzz` | 改9 增补：只出现在 campaign report，execution/blocked 不带；封闭对象 `{engine, status, rng_seed, fuzz_log_digest, crash_count, crash_seeds}`，`engine` 固定 `libfuzzer`，`status` 为 fuzz 搜索状态（`COMPLETED` campaign 恒为 `completed`），`rng_seed` 为确定性 libFuzzer `-seed`，`fuzz_log_digest` 为 `fuzz/fuzz.log` 的 SHA-256，`crash_seeds` 每项 `{path, sha256}`；与 `fuzz/provenance.json` 同口径，`crash_count` 等于 `crash_seeds` 项数，每项与一个 `crash_seed` 文件及 provenance 中同 `path`/`sha256` 的记录一一对应；只是搜索观测，不产 verdict |
 | `evidence_refs` | 位于 `report` 发现项或 `experiments[]` 内的可解析构建、回放、fuzz 引用（语法见第 11 节）；越界、日志缺失或摘要不符视为不可解析并失败 |
 
 `replays` 在完整 validation 报告中必须恰好覆盖两版的 `normal`、`candidate_1`、`candidate_2` 六项。campaign report 的 `verdict` 与 `reason_code` 为 null，不要求六次回放，但必须记录搜索观测、候选 seed 与 provenance。`spent_seconds` 与 `spent_fuzz_seconds` 必须等于 `budget_charges` 中 `seconds` 与 `fuzz_seconds` 的 family 汇总；不一致即证据不可对账。
@@ -1091,12 +1153,45 @@ campaign 的 job `state` 在搜索结束/预算耗尽并归档后固定为 `COMP
 
 `export --family` 的输出目录结构固定为 `family.json`、`campaign/` 与 `rounds/<round_no>/`；`family.json` 记录轮次索引、预算与摘要，不改写任何单轮 manifest。
 
+### 9.2 family 转移决策（改8）
+
+campaign 完成且无候选 seed 时，runtime 记录 `no_next_round` 决策后 family 归档；无决策保持 `AGGREGATING`。该决策由 P1 的 state 入口承载，P2 的 runtime 调用：
+
+```python
+record_family_transition_decision(
+    dsn, family_id, *,
+    campaign_job_id, after_round_no, decision,
+    reason_code=None, candidate_seed_count=None, next_round_no=None,
+) -> dict
+```
+
+**决策点 `after_round_no`**（必填，非负整数，布尔值不算整数）：
+- `0`：campaign child 归档 `COMPLETED` 后（边 #23/#24）。前置条件：family 尚无任何 `round` child。
+- `k ≥ 1`：第 k 轮 round 归档后（边 #26）。前置条件：family 当前最大 `round_no` 恰为 k，round k 为 `INCONCLUSIVE`，不存在 `round_no > k` 的 child。
+
+调用时机：campaign 归档后调用一次（`after_round_no=0`）；之后每轮 round 以 `INCONCLUSIVE` 归档、且 runtime 判定不再继续时调用一次（`after_round_no=k`）。轮次或预算耗尽、末轮形成结论时 family 按既有规则归档，不需要决策。
+
+**参数值域（fail-closed）**：
+
+| `decision` | `reason_code` | `candidate_seed_count` | `next_round_no` |
+| --- | --- | --- | --- |
+| `no_next_round` | 必填；`after_round_no=0` 只允许 `NO_CANDIDATE_SEED`，`after_round_no≥1` 只允许 `NO_REMAINING_SEEDS` | 必填且为 `0` | 必须为空 |
+| `next_round` | 必须为空 | 必填且 `≥ 1` | 必填，等于 `after_round_no + 1`，且不超过锁内按审批链尾解析出的有效 `max_rounds` |
+
+决策子码的封闭集合 `FAMILY_TRANSITION_REASON_CODES = {NO_CANDIDATE_SEED, NO_REMAINING_SEEDS}`；其余组合、类型（布尔值、浮点数、负数）一律拒绝，不写事件。
+
+**锁与校验顺序**：只锁 family 行（与 §9.1“换信封重批只锁 family”一致）。① family 必须是 v2 `job_kind='family'`；② 按幂等键 `(campaign_job_id, after_round_no)` 查既有决策：`detail` 完全相同则返回既有记录（family 已终态时同样返回，这不代表之后还会归档），不同则以 `StateError` 拒绝；③ family 为 `AGGREGATING`；④ `campaign_job_id` 是本 family 的 `job_kind='campaign'` child 且为 `COMPLETED`；⑤ 无 `pending` 信封；⑥ 决策点前置条件；⑦ `next_round` 的 `max_rounds` 上限。不同决策点的决策可以共存。
+
+**写入形态**：一条 `audit_events`，`job_id=family_id`、`stage='transition'`、`event_type='family_transition_decided'`、审计 `reason_code` 列为 NULL、`detail={campaign_job_id, after_round_no, decision, candidate_seed_count, next_round_no, reason_code}`；事件时间取数据库 `clock_timestamp()`，返回值的 `created_at` 为 UTC RFC 3339 字符串。入口不创建 child、不写 `family.json`、不改预算。
+
+**归档采纳规则**：family 归档门禁保留 unindexable/terminal/verdict/`max_rounds`/预算规则；在判定等待前，只采纳 `campaign_job_id` 等于当前 campaign 且 `after_round_no` 等于已用轮次的那条决策，其为 `no_next_round` 时归档。`next_round`、其他决策点或缺少 `after_round_no` 的事件一律忽略。决策以 `audit_events` 为唯一来源，不读证据文件。
+
 ## 10. 新增原因码
 
 | 原因码 | 触发条件 | 终态或去向 |
 | --- | --- | --- |
 | `BUILD_PROVENANCE_MISSING` | 没有可核对生效参数的核对面；或声明不 ⊆ 生效；或两版生效有序序列不相等 | 冻结阶段 `BLOCKED`；构建阶段 `FAILED`；保留已有证据 |
-| `ENVELOPE_VIOLATION` | 轮次或 ExperimentSpec 超出信封的 family、mutation 上限、预算、签名集合或模式 | 拒绝该轮次；不产生 build/replay；父 job 可继续其他合法轮次或终态 `BLOCKED` |
+| `ENVELOPE_VIOLATION` | 轮次或 ExperimentSpec 超出信封的 family、mutation 上限、预算、签名集合或模式 | 拒绝该轮次；不产生 build/replay；父 job 保持 `AGGREGATING` 可继续其他合法轮次，若轮次/总预算用尽或记录 `no_next_round` 且无其他合法轮次则终态 `BLOCKED`（已有合法轮次则归档 `COMPLETED` 并索引该 blocked round） |
 | `ADMISSION_DENIED` | 准入谓词不通过（重复轮次、人批缺失、摘要不符、不可重算且无佐证） | 该轮不执行；审计 `round_admission_denied` |
 | `REVIEW_ENVELOPE_MISMATCH` | `(family_id, envelope_digest)` 不存在或非该 family 当前 `pending`（含首轮显式信封与首份 plan 的 `envelope_digest` 不符），且未命中已审 `approved`/`rejected`/`expired` 记录 | 拒绝该次 `review`；不写 `reviews`/`family_approvals`；首轮人批时 child 保持 `AWAITING_REVIEW`、换信封重批时 child 状态不变，family 保持 `AGGREGATING` |
 | `BUDGET_EXHAUSTED` | family 总预算或 fuzz 子预算不足以启动下一轮或下一步 | 当前执行 child 的判定按已有回放为 `INCONCLUSIVE` 或 `FAILED`；campaign/family 完成归档后 job `state=COMPLETED`；不再建轮次 |
@@ -1106,7 +1201,13 @@ campaign 的 job `state` 在搜索结束/预算耗尽并归档后固定为 `COMP
 **T15 在线情报抓取与许可原因码归属**：T15 不新增顶层原因码枚举，按既有原因码归属并在审计事件 `detail.sub_reason` 中精确记录细因：
 - 抓取失败（非 HTTPS、超时、超 5 跳重定向、超 8 MiB/32 MiB/100:1、快照缺失）：归属 `MATERIAL_MISSING`（`BLOCKED`），`detail.sub_reason` 记录 `REDIRECT_LIMIT_EXCEEDED` / `FETCH_TIMEOUT` / `SIZE_LIMIT_EXCEEDED` / `DECOMPRESSION_BOMB` 等；
 - 情报来源冲突：归属 `SOURCE_CONFLICT`（`BLOCKED`）；
+- 抓取路径的成帧与状态失败同归 `MATERIAL_MISSING`（`BLOCKED`）：正文截断 `CONTENT_TRUNCATED`、缺少或自相矛盾的 `Content-Length` `RESPONSE_UNFRAMED`、空正文 `EMPTY_CONTENT`、最终状态不在 2xx `HTTP_STATUS_REJECTED`、响应头超过 64 KiB `RESPONSE_HEAD_TOO_LARGE`；
+- 固定快照（离线案例）沿用 v0.1 的归类：内容摘要与登记值不符属材料无法校验，归 `MATERIAL_MISSING`（`detail.sub_reason=DIGEST_MISMATCH`）；读不到、读取出错、登记摘要格式非法分别为 `SNAPSHOT_MISSING` / `SNAPSHOT_UNREADABLE` / `SNAPSHOT_DIGEST_INVALID`，为空或超过线上上限分别为 `EMPTY_CONTENT` / `SIZE_LIMIT_EXCEEDED`。来源登记给了别的案例属 `SOURCE_CONFLICT`（`detail.sub_reason=SOURCE_CASE_MISMATCH`，该快照不被打开）；来源 URL 缺失或无法解析属 `POLICY_DENIED`（`detail.sub_reason=SOURCE_URL_INVALID`）；
 - 域名不在白名单、私网/回环/CGNAT/元数据/IPv4-mapped IPv6 被拒、缺许可或许可用途不符：归属 `POLICY_DENIED`（`BLOCKED`），其中许可拒绝的 `detail.sub_reason` 记录 `LICENSE_REJECTED`。
+
+**corpus 超限细因（改9）**：种子语料或 fuzz 语料超过总 64 MiB、单文件 8 MiB 或 4096 个文件时归属 `POLICY_DENIED`（`BLOCKED`），审计 `detail.sub_reason` 分别为 `CORPUS_TOTAL_BYTES_EXCEEDED`、`CORPUS_FILE_BYTES_EXCEEDED`、`CORPUS_FILE_COUNT_EXCEEDED`；不用 `MATERIAL_MISSING`，不新增顶层原因码。
+
+family 转移决策子码 `NO_CANDIDATE_SEED`、`NO_REMAINING_SEEDS`（见 §9.2）不是本节原因码：它们只出现在 `family_transition_decided` 审计事件的 `detail.reason_code`，不进入 `jobs.reason_code`、审计 `reason_code` 列或任何终态封闭集合。
 
 这些原因码与 v0.1 原因码并集使用。T10 起应把新码加入对应终态的封闭集合（`ENVELOPE_VIOLATION`、`ADMISSION_DENIED`、`REUSE_MISMATCH`、`HARNESS_REJECTED` 按阻断或失败归属，`BUDGET_EXHAUSTED` 与 `BUILD_PROVENANCE_MISSING` 按上表归属）；`REVIEW_ENVELOPE_MISMATCH` 是审核调用的拒绝码，不进入 job 终态，也不新增 `reviews` 行。T09 不修改判定实现。
 

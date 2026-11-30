@@ -13,19 +13,22 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
+import shlex
 import shutil
 import stat
 import uuid
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
-from datacon import contracts, fileio, jsonutil
+from datacon import build_provenance, contracts, fileio, jsonutil
 from datacon.asan import has_asan_diagnostic, parse_asan, signature_matches
 from datacon.verdict import (
     RunObservation,
     VerdictPolicy,
     decide_verdict,
     reason_allowed,
+    reason_allowed_v2,
     replay_status_allowed,
 )
 
@@ -70,6 +73,9 @@ _BLOCKED_REQUIRED_PATHS = {
     "report.md": "report_markdown",
 }
 _BUNDLE_KINDS = frozenset({"execution", "blocked"})
+# v2 adds campaign as a third archive shape. ``family`` is deliberately absent:
+# a family index is not a bundle and must never be accepted by verify_bundle.
+_V2_BUNDLE_KINDS = frozenset({"execution", "blocked", "campaign"})
 _ROLE_NAMES = frozenset(
     {
         "report_json",
@@ -101,7 +107,169 @@ _ROLE_NAMES = frozenset(
         "symbolizer_log",
     }
 )
+# The v2 verifier accepts the frozen v0.1 role set plus the roles archived by
+# the v0.2 execution, campaign and policy paths. The table is additive: every
+# v1 bundle keeps verifying with the v1 branch, and a v2 bundle may carry any
+# role from either generation.
+_V2_ROLE_NAMES = _ROLE_NAMES | frozenset(
+    {
+        "envelope",
+        "budget_snapshot",
+        "build_provenance",
+        "admission",
+        "budget_ledger",
+        "budget_charge",
+        "experiment_spec",
+        "model_audit",
+        "fuzz_log",
+        "crash_seed",
+        "fuzz_provenance",
+        "intel_snapshot",
+        "license_record",
+    }
+)
+# Public alias used by contract tests and later v2 producers. Keep the private
+# name as well so existing internal imports do not change.
+V2_ROLE_NAMES = _V2_ROLE_NAMES
+# Roles a v2 bundle must carry today. T13 activates ``build_provenance`` as a
+# mandatory role for full v2 execution and campaign bundles; roles introduced
+# for T14/T15 (model_audit, intel_snapshot, license_record) are accepted by
+# _V2_ROLE_NAMES until their producers land.
+# crash_seed is conditionally required only when a campaign records at least
+# one candidate seed; a zero-crash campaign legitimately has none
+# (enforced in ``_verify_v2_campaign_crash_seeds`` rather than the unconditional
+# role table so ``test_campaign_bundle_allows_zero_crash_seed`` passes).
+_V2_EXECUTION_REQUIRED_ROLES = frozenset(
+    {
+        "report_json",
+        "report_markdown",
+        "plan",
+        "envelope",
+        "budget_snapshot",
+        "execution_metadata",
+        "probe",
+        "case_config",
+        "build_metadata",
+        "build_log",
+        "build_artifact",
+        "build_provenance",
+        "normal_output",
+        "normal_error",
+        "asan_log",
+        "replay_stdout",
+        # ``replay_stderr`` remains an allowed v0.1 role but the fixed
+        # 18-file replay layout uses ``asan_log`` for candidate stderr.
+        "replay_metadata",
+    }
+)
+_V2_CAMPAIGN_REQUIRED_ROLES = frozenset(
+    {
+        "report_json",
+        "report_markdown",
+        "plan",
+        "review",
+        "envelope",
+        "budget_snapshot",
+        "execution_metadata",
+        "probe",
+        "case_config",
+        "build_metadata",
+        "build_log",
+        "build_artifact",
+        "build_provenance",
+        "fuzz_log",
+        "fuzz_provenance",
+    }
+)
+_V2_REQUIRED_ROLES = {
+    "execution": _V2_EXECUTION_REQUIRED_ROLES,
+    "blocked": _BLOCKED_REQUIRED_ROLES,
+    "campaign": _V2_CAMPAIGN_REQUIRED_ROLES,
+}
+_V2_REQUIRED_PATHS = {
+    "execution": {
+        "report.json": "report_json",
+        "report.md": "report_markdown",
+        "plan.json": "plan",
+        "envelope.json": "envelope",
+        "budget/snapshot.json": "budget_snapshot",
+    },
+    "campaign": {
+        "report.json": "report_json",
+        "report.md": "report_markdown",
+        "plan.json": "plan",
+        "review.json": "review",
+        "envelope.json": "envelope",
+        "budget/snapshot.json": "budget_snapshot",
+    },
+}
+# A FAILED or pre-rule INCONCLUSIVE execution bundle is allowed to archive
+# only the evidence that was actually produced. It still carries the fixed
+# documents needed to interpret the partial run, but build/replay roles are
+# required only when their paths exist (and are always validated when they do).
+# This is deliberately narrower than the full execution role table: a complete
+# REPRODUCED/NOT_REPRODUCED/rule-backed INCONCLUSIVE bundle keeps the strict
+# table, and empty replay/build files never satisfy the partial layout.
+_V2_PARTIAL_EXECUTION_REQUIRED_ROLES = frozenset(
+    {
+        "report_json",
+        "report_markdown",
+        "plan",
+        "envelope",
+        "budget_snapshot",
+        "execution_metadata",
+        "case_config",
+    }
+)
+_V2_PARTIAL_EXECUTION_REQUIRED_PATHS = {
+    "report.json": "report_json",
+    "report.md": "report_markdown",
+    "plan.json": "plan",
+    "envelope.json": "envelope",
+    "budget/snapshot.json": "budget_snapshot",
+    "metadata/execution.json": "execution_metadata",
+    "metadata/case.json": "case_config",
+}
+# Pre-rule INCONCLUSIVE reasons that can legitimately occur before a complete
+# 6-replay verdict decision. Rule-backed 6-replay reasons (CONTROL_FAILED,
+# FIXED_STILL_VULNERABLE, INTERMITTENT, OTHER_CRASH, VERDICT_UNCLASSIFIED)
+# must always carry the complete execution layout.
+_V2_PARTIAL_INCONCLUSIVE_REASONS = frozenset(
+    {
+        "BUDGET_EXHAUSTED",
+        "EVIDENCE_INCOMPLETE",
+        "NOT_COMPARABLE",
+        "RESOURCE_LIMITED",
+        "RUN_INCOMPLETE",
+        "TIMEOUT",
+    }
+)
 _ENTRY_FIELDS = frozenset({"path", "role", "size_bytes", "sha256"})
+# Closed top-level key set for Manifest v2 (§8 / §12.5). Blocked bundles may
+# omit nullable identity keys (§12.2), but unknown top-level keys are always
+# rejected. TODO(T12/T13): a new manifest field (for example execution_kind)
+# must be added here in the same change as its writer/verifier; otherwise the
+# verifier would reject every bundle that carries it.
+_V2_MANIFEST_FIELDS = frozenset(
+    {
+        "schema_version",
+        "bundle_kind",
+        "job_id",
+        "family_id",
+        "parent_job_id",
+        "round_no",
+        "plan_digest",
+        "envelope_digest",
+        "experiment_digest",
+        "build_provenance_rules_version",
+        "verdict",
+        "reason_code",
+        "created_at",
+        "build_ref",
+        "reuse_origin",
+        "files",
+    }
+)
 _VERDICTS = frozenset(
     {"REPRODUCED", "NOT_REPRODUCED", "INCONCLUSIVE", "BLOCKED", "FAILED"}
 )
@@ -142,6 +310,17 @@ class BundleError(RuntimeError):
         super().__init__(message)
         self.reason_code = reason_code
         self.message = message
+
+
+class EvidenceRefError(BundleError):
+    """A v2 log evidence reference cannot be resolved from bundle bytes.
+
+    ``reason_code`` is one of ``INVALID_REFERENCE`` (malformed/unsupported
+    syntax or non-UTF-8 log), ``MISSING_LOG`` (manifest role/path missing or
+    ambiguous), ``DIGEST_MISMATCH`` (bytes changed after the manifest was
+    signed) or ``LINE_OUT_OF_RANGE`` (start/end outside the 1-based line
+    count).
+    """
 
 
 @dataclass(frozen=True)
@@ -199,8 +378,14 @@ def _normalize_file_path(value: Any) -> str:
     return pure.as_posix()
 
 
-def _entry(path: str, role: str, data: bytes) -> dict[str, Any]:
-    if role not in _ROLE_NAMES:
+def _entry(
+    path: str,
+    role: str,
+    data: bytes,
+    *,
+    role_names: frozenset[str] = _ROLE_NAMES,
+) -> dict[str, Any]:
+    if role not in role_names:
         raise BundleError("INVALID_MANIFEST", f"unknown evidence role: {role}")
     return {
         "path": _normalize_file_path(path),
@@ -242,6 +427,22 @@ def _read_artifact(value: bytes | bytearray | memoryview | Path | str) -> bytes:
     return data
 
 
+def _map_unsafe_file_error(
+    error: fileio.UnsafeFileError, label: Path | str
+) -> BundleError:
+    if error.kind == "SYMLINK":
+        return BundleError("SYMLINK", f"file is a symlink: {label}")
+    if error.kind == "NOT_REGULAR":
+        return BundleError(
+            "INVALID_MANIFEST", f"file is not a regular file: {label}"
+        )
+    if error.kind in ("TOO_LARGE", "CHANGED"):
+        return BundleError(
+            "DIGEST_MISMATCH", f"file changed while reading: {label}"
+        )
+    return BundleError("MISSING_FILE", f"file is not readable: {label}")
+
+
 def _read_bounded(path: Path, *, expected_size: int) -> bytes:
     """Read at most ``expected_size + 1`` bytes from a regular file.
 
@@ -255,19 +456,19 @@ def _read_bounded(path: Path, *, expected_size: int) -> bytes:
     try:
         return fileio.read_regular_file_bounded(path, max_bytes=expected_size)
     except fileio.UnsafeFileError as error:
-        if error.kind == "SYMLINK":
-            raise BundleError("SYMLINK", f"file is a symlink: {path}") from error
-        if error.kind == "NOT_REGULAR":
-            raise BundleError(
-                "INVALID_MANIFEST", f"file is not a regular file: {path}"
-            ) from error
-        if error.kind in ("TOO_LARGE", "CHANGED"):
-            raise BundleError(
-                "DIGEST_MISMATCH", f"file changed while reading: {path}"
-            ) from error
-        raise BundleError(
-            "MISSING_FILE", f"file is not readable: {path}"
-        ) from error
+        raise _map_unsafe_file_error(error, path) from error
+
+
+def _read_bounded_under_root(
+    root: Path, relative_path: str, *, expected_size: int
+) -> bytes:
+    """Read a bundle file step-by-step from ``root`` without following symlinks."""
+    try:
+        return fileio.read_regular_file_under_root_bounded(
+            root, relative_path, max_bytes=expected_size
+        )
+    except fileio.UnsafeFileError as error:
+        raise _map_unsafe_file_error(error, root / PurePosixPath(relative_path)) from error
 
 
 def _apply_bundle_modes(
@@ -300,6 +501,7 @@ def write_bundle(
     verify: Callable[[Path], object] | None = None,
     dir_mode: int = 0o755,
     file_mode: int = 0o644,
+    schema_version: int = SCHEMA_VERSION,
 ) -> BundleInfo:
     """Create a new bundle directory and its manifest.
 
@@ -315,6 +517,17 @@ def write_bundle(
     job_text = str(uuid.UUID(str(job_id)))
     if not isinstance(bundle_kind, str) or bundle_kind not in _BUNDLE_KINDS:
         raise BundleError("INVALID_MANIFEST", "bundle_kind is invalid")
+    if type(schema_version) is not int or schema_version not in (1, 2):
+        raise BundleError("INVALID_MANIFEST", "evidence schema_version is invalid")
+    if schema_version == 2 and bundle_kind != "blocked":
+        # T10 only needs the v2 blocked archive path (review expiry/rejection
+        # and policy blocks). The execution/campaign writers are later tasks;
+        # refusing them here is safer than emitting a manifest missing their
+        # required identity fields.
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "the v2 bundle writer currently supports only blocked bundles",
+        )
     if plan_digest is not None and (
         not isinstance(plan_digest, str) or not _DIGEST.fullmatch(plan_digest)
     ):
@@ -342,9 +555,11 @@ def write_bundle(
         raise BundleError("INVALID_MANIFEST", "report reason_code is invalid")
     if (
         type(report.get("schema_version")) is not int
-        or report.get("schema_version") != SCHEMA_VERSION
+        or report.get("schema_version") != schema_version
     ):
-        raise BundleError("INVALID_MANIFEST", "report schema_version must be 1")
+        raise BundleError(
+            "INVALID_MANIFEST", f"report schema_version must be {schema_version}"
+        )
     if report.get("state") != report_verdict:
         raise BundleError(
             "INVALID_MANIFEST", "report state must equal report verdict"
@@ -370,7 +585,14 @@ def write_bundle(
             raise BundleError(
                 "INVALID_MANIFEST", "a blocked bundle must record verdict BLOCKED"
             )
-        if report_reason is None or not reason_allowed("BLOCKED", report_reason):
+        reason_is_allowed = (
+            reason_allowed_v2
+            if schema_version == contracts.SCHEMA_VERSION_V2
+            else reason_allowed
+        )
+        if report_reason is None or not reason_is_allowed(
+            "BLOCKED", report_reason
+        ):
             raise BundleError(
                 "INVALID_MANIFEST",
                 "a blocked bundle requires an allowed BLOCKED reason_code",
@@ -380,6 +602,24 @@ def write_bundle(
                 "INVALID_MANIFEST",
                 "a review requires a plan digest in a blocked bundle",
             )
+        if schema_version == contracts.SCHEMA_VERSION_V2:
+            # A v2 blocked report carries the bundle kind and the created_at
+            # the verifier binds (§8 report table, §12.2). Read them as
+            # required here too so the writer cannot emit a bundle its own
+            # strict verifier would reject.
+            if report.get("bundle_kind") != "blocked":
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    "a v2 blocked report requires bundle_kind=blocked",
+                )
+            try:
+                jsonutil.require_rfc3339(
+                    report.get("created_at"), "report.created_at"
+                )
+            except ValueError as invalid_created_at:
+                raise BundleError(
+                    "INVALID_MANIFEST", str(invalid_created_at)
+                ) from invalid_created_at
     if report_verdict in ("REPRODUCED", "NOT_REPRODUCED"):
         if evidence_complete is False:
             raise BundleError(
@@ -448,6 +688,11 @@ def write_bundle(
                 "FILE_TOO_LARGE", "bundle exceeds the total evidence size cap"
             )
 
+        allowed_roles = (
+            _V2_ROLE_NAMES
+            if schema_version == contracts.SCHEMA_VERSION_V2
+            else _ROLE_NAMES
+        )
         for path, data in payloads.items():
             destination = temporary / PurePosixPath(path)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -460,21 +705,55 @@ def write_bundle(
                 if path == "report.md"
                 else artifacts[path][0]  # type: ignore[index]
             )
-            entries.append(_entry(path, role, data))
+            entries.append(_entry(path, role, data, role_names=allowed_roles))
         entries.sort(key=lambda item: item["path"])
 
         roles = {entry["role"] for entry in entries}
-        required_roles = (
-            _REQUIRED_ROLES if bundle_kind == "execution" else _BLOCKED_REQUIRED_ROLES
-        )
+        listed = {entry["path"]: entry for entry in entries}
+        partial_execution = False
+        if schema_version == contracts.SCHEMA_VERSION_V2:
+            payload_verdict = (
+                verdict if isinstance(verdict, str) else report.get("verdict")
+            )
+            payload_reason = report.get("reason_code")
+            partial_execution = _is_partial_execution(
+                bundle_kind,
+                payload_verdict,
+                payload_reason if isinstance(payload_reason, str) else None,
+                report,
+                listed,
+            )
+            required_roles, required_paths = _v2_required_roles_and_paths(
+                bundle_kind, partial_execution
+            )
+        else:
+            required_paths = _REQUIRED_PATHS
+            required_roles = (
+                _REQUIRED_ROLES
+                if bundle_kind == "execution"
+                else _BLOCKED_REQUIRED_ROLES
+            )
         if not required_roles <= roles:
             missing = sorted(required_roles - roles)
             raise BundleError(
                 "INVALID_MANIFEST",
                 "bundle is missing required roles: " + ", ".join(missing),
             )
-        listed = {entry["path"]: entry for entry in entries}
-        if bundle_kind == "execution":
+        if schema_version == contracts.SCHEMA_VERSION_V2:
+            if bundle_kind == "blocked":
+                _require_blocked_paths(listed)
+                _verify_v2_layout(listed, bundle_kind)
+                _validate_blocked_artifacts(
+                    payloads, plan_digest=plan_digest, report=report
+                )
+            else:
+                _require_required_paths(listed, required_paths)
+                _verify_v2_layout(
+                    listed,
+                    bundle_kind,
+                    partial_execution=partial_execution,
+                )
+        elif bundle_kind == "execution":
             _require_required_paths(listed, _REQUIRED_PATHS)
         else:
             _require_blocked_paths(listed)
@@ -483,7 +762,7 @@ def write_bundle(
             )
 
         manifest = {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": schema_version,
             "bundle_kind": bundle_kind,
             "job_id": job_text,
             "plan_digest": plan_digest,
@@ -581,7 +860,341 @@ def _validate_manifest_header(
     return job_id, bundle_kind, plan_digest, files, verdict, reason_code
 
 
-def _validate_entry(entry: Any, seen: set[str]) -> dict[str, Any]:
+def _v2_uuid(value: Any, label: str, *, allow_none: bool = False) -> str | None:
+    if value is None and allow_none:
+        return None
+    try:
+        return str(uuid.UUID(str(value)))
+    except (TypeError, ValueError, AttributeError) as error:
+        raise BundleError(
+            "INVALID_MANIFEST", f"manifest {label} must be a UUID"
+        ) from error
+
+
+def _v2_digest(value: Any, label: str, *, allow_none: bool = False) -> str | None:
+    if value is None and allow_none:
+        return None
+    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
+        raise BundleError(
+            "INVALID_MANIFEST", f"manifest {label} must be a sha256 digest"
+        )
+    return value
+
+
+def _v2_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise BundleError(
+            "INVALID_MANIFEST", f"manifest {label} must be a non-empty string"
+        )
+    return value
+
+
+def _v2_artifacts(value: Any, label: str) -> dict[str, dict[str, str]]:
+    if not isinstance(value, dict) or set(value) != set(_REPLAY_VERSIONS):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"{label} must contain exactly vulnerable and fixed",
+        )
+    result: dict[str, dict[str, str]] = {}
+    for version in _REPLAY_VERSIONS:
+        artifact = value.get(version)
+        if not isinstance(artifact, dict) or set(artifact) not in (
+            {"artifact_digest", "build_log_digest"},
+            {"artifact_digest", "build_log_digest", "fuzzer_digest"},
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label}.{version} must contain artifact_digest and "
+                "build_log_digest (and optionally fuzzer_digest)",
+            )
+        entry: dict[str, str] = {}
+        for field in sorted(artifact):
+            digest = _v2_digest(
+                artifact.get(field), f"{label}.{version}.{field}"
+            )
+            if digest is None:
+                raise BundleError(
+                    "INVALID_MANIFEST", f"{label}.{version}.{field} is required"
+                )
+            entry[field] = digest
+        result[version] = entry
+    if len({"fuzzer_digest" in item for item in result.values()}) != 1:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"{label} must bind fuzzer_digest for both versions or neither",
+        )
+    return result
+
+
+def _v2_build_ref(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {
+        "source_job_id",
+        "generation",
+        "build_inputs_digest",
+        "artifacts",
+    }:
+        raise BundleError(
+            "INVALID_MANIFEST", f"{label} has missing or unknown fields"
+        )
+    generation = value.get("generation")
+    if type(generation) is not int or generation < 0:
+        raise BundleError(
+            "INVALID_MANIFEST", f"{label}.generation must be a non-negative integer"
+        )
+    return {
+        "source_job_id": _v2_uuid(value.get("source_job_id"), f"{label}.source_job_id"),
+        "generation": generation,
+        "build_inputs_digest": _v2_digest(
+            value.get("build_inputs_digest"), f"{label}.build_inputs_digest"
+        ),
+        "artifacts": _v2_artifacts(value.get("artifacts"), f"{label}.artifacts"),
+    }
+
+
+def _v2_reuse_origin(
+    value: Any, label: str, build_ref: Mapping[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {
+        "source_job_id",
+        "generation",
+        "campaign_bundle_digest",
+        "artifacts",
+    }:
+        raise BundleError(
+            "INVALID_MANIFEST", f"{label} has missing or unknown fields"
+        )
+    generation = value.get("generation")
+    if type(generation) is not int or generation < 0:
+        raise BundleError(
+            "INVALID_MANIFEST", f"{label}.generation must be a non-negative integer"
+        )
+    origin = {
+        "source_job_id": _v2_uuid(value.get("source_job_id"), f"{label}.source_job_id"),
+        "generation": generation,
+        "campaign_bundle_digest": _v2_digest(
+            value.get("campaign_bundle_digest"), f"{label}.campaign_bundle_digest"
+        ),
+        "artifacts": _v2_artifacts(value.get("artifacts"), f"{label}.artifacts"),
+    }
+    if origin["generation"] != build_ref["generation"]:
+        raise BundleError(
+            "REUSE_MISMATCH",
+            "reuse_origin.generation must equal build_ref.generation",
+        )
+    if origin["source_job_id"] != build_ref["source_job_id"]:
+        raise BundleError(
+            "REUSE_MISMATCH",
+            "reuse_origin.source_job_id must equal build_ref.source_job_id",
+        )
+    if origin["artifacts"] != build_ref["artifacts"]:
+        raise BundleError(
+            "REUSE_MISMATCH",
+            "reuse_origin.artifacts must equal build_ref.artifacts",
+        )
+    return origin
+
+
+def _validate_v2_manifest_header(
+    manifest: Mapping[str, Any],
+) -> tuple[str, str, str | None, list[dict[str, Any]], str | None, str | None]:
+    """Validate the version-2 manifest identity and conditional fields.
+
+    v2 is stricter than v1: the family identity, round shape, envelope,
+    provenance rules version, reuse conditions and fixed paths are all part of
+    the manifest contract. Semantic replay of report/plan belongs to later
+    evidence tasks; this header is the T10/T12 dispatch surface.
+    """
+    if (
+        type(manifest.get("schema_version")) is not int
+        or manifest.get("schema_version") != contracts.SCHEMA_VERSION_V2
+    ):
+        raise BundleError("INVALID_MANIFEST", "manifest schema_version must be 2")
+    unknown_fields = sorted(set(manifest) - _V2_MANIFEST_FIELDS)
+    if unknown_fields:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "manifest contains unknown fields: " + ", ".join(unknown_fields),
+        )
+    bundle_kind = manifest.get("bundle_kind")
+    if not isinstance(bundle_kind, str) or bundle_kind not in _V2_BUNDLE_KINDS:
+        raise BundleError("INVALID_MANIFEST", "manifest bundle_kind is invalid")
+    job_id = _v2_uuid(manifest.get("job_id"), "job_id")
+    if job_id is None:
+        raise BundleError("INVALID_MANIFEST", "manifest job_id is required")
+    identity_kind = bundle_kind in ("execution", "campaign")
+    family_id = _v2_uuid(
+        manifest.get("family_id"), "family_id", allow_none=not identity_kind
+    )
+    parent_job_id = _v2_uuid(
+        manifest.get("parent_job_id"),
+        "parent_job_id",
+        allow_none=not identity_kind,
+    )
+    if identity_kind and family_id != parent_job_id:
+        raise BundleError(
+            "INVALID_MANIFEST", "manifest family_id must equal parent_job_id"
+        )
+    round_no = manifest.get("round_no")
+    if bundle_kind == "campaign":
+        if round_no is not None:
+            raise BundleError(
+                "INVALID_MANIFEST", "campaign manifest round_no must be null"
+            )
+    elif bundle_kind == "execution":
+        if type(round_no) is not int or round_no < 1:
+            raise BundleError(
+                "INVALID_MANIFEST", "execution manifest round_no must be positive"
+            )
+    elif round_no is not None and (type(round_no) is not int or round_no < 1):
+        raise BundleError("INVALID_MANIFEST", "manifest round_no is invalid")
+
+    plan_digest = manifest.get("plan_digest")
+    if identity_kind:
+        plan_digest = _v2_digest(plan_digest, "plan_digest")
+    else:
+        _v2_digest(plan_digest, "plan_digest", allow_none=True)
+    envelope_digest = manifest.get("envelope_digest")
+    if identity_kind:
+        _v2_digest(envelope_digest, "envelope_digest")
+    else:
+        _v2_digest(envelope_digest, "envelope_digest", allow_none=True)
+    experiment_digest = manifest.get("experiment_digest")
+    _v2_digest(experiment_digest, "experiment_digest", allow_none=True)
+    if bundle_kind == "campaign" and experiment_digest is not None:
+        raise BundleError(
+            "INVALID_MANIFEST", "campaign manifest experiment_digest must be null"
+        )
+
+    rules_version = manifest.get("build_provenance_rules_version")
+    if identity_kind or rules_version is not None:
+        _v2_text(rules_version, "build_provenance_rules_version")
+        if (
+            rules_version != rules_version.strip()
+            or build_provenance.has_control_chars(rules_version)
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "manifest build_provenance_rules_version must not have "
+                "leading/trailing whitespace or control characters",
+            )
+    try:
+        jsonutil.require_rfc3339(manifest.get("created_at"), "manifest.created_at")
+    except ValueError as error:
+        raise BundleError("INVALID_MANIFEST", str(error)) from error
+
+    build_ref_value = manifest.get("build_ref")
+    reuse_origin_value = manifest.get("reuse_origin")
+    if bundle_kind == "campaign":
+        if build_ref_value is not None or reuse_origin_value is not None:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "campaign manifest build_ref/reuse_origin must be null",
+            )
+    elif bundle_kind == "execution":
+        if reuse_origin_value is None:
+            if build_ref_value is not None:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    "a non-reuse execution must not carry build_ref",
+                )
+            # TODO(T13): a fixed execution must carry experiment_digest=null
+            # (§8 manifest / §12.3 report). A non-reuse manifest cannot tell a
+            # fixed run from a guided validation-only run: both omit build_ref
+            # and both may carry a non-null experiment_digest here. Deciding it
+            # needs the report/plan semantic replay (execution mode + report
+            # experiment_digest), which belongs to T13. Do not add a new
+            # manifest field (for example execution_kind) to shortcut it; that
+            # would be a spec change. T13 must reject fixed + non-null
+            # experiment_digest and add the fixed/validation matrix tests.
+        else:
+            if build_ref_value is None:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    "a reuse execution requires build_ref",
+                )
+            if experiment_digest is None:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    "a reuse execution requires experiment_digest",
+                )
+            build_ref = _v2_build_ref(build_ref_value, "build_ref")
+            _v2_reuse_origin(reuse_origin_value, "reuse_origin", build_ref)
+    elif bundle_kind == "blocked":
+        # §12.2 relaxes the *identity* fields a blocked bundle must carry; it
+        # does not make a present build_ref/reuse_origin unvalidated. Apply
+        # the same schema checks as an execution bundle when they appear, so
+        # a malformed or inconsistent provenance record fails closed instead
+        # of riding along on a blocked archive. (T12 must still decide whether
+        # it may write blocked+build_ref at all; T10 only refuses garbage.)
+        if reuse_origin_value is not None:
+            if build_ref_value is None:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    "a blocked bundle with reuse_origin requires build_ref",
+                )
+            build_ref = _v2_build_ref(build_ref_value, "build_ref")
+            _v2_reuse_origin(reuse_origin_value, "reuse_origin", build_ref)
+        elif build_ref_value is not None:
+            _v2_build_ref(build_ref_value, "build_ref")
+
+    verdict = manifest.get("verdict")
+    if bundle_kind == "campaign":
+        if verdict is not None:
+            raise BundleError(
+                "INVALID_MANIFEST", "campaign bundle must not carry a verdict"
+            )
+    elif not isinstance(verdict, str) or verdict not in _VERDICTS:
+        raise BundleError("INVALID_MANIFEST", "manifest verdict is invalid")
+    elif bundle_kind == "blocked" and verdict != "BLOCKED":
+        raise BundleError(
+            "INVALID_MANIFEST", "blocked bundle verdict must be BLOCKED"
+        )
+    reason_code = manifest.get("reason_code")
+    if bundle_kind == "campaign":
+        if reason_code is not None:
+            raise BundleError(
+                "INVALID_MANIFEST", "campaign bundle must not carry a reason_code"
+            )
+    elif bundle_kind == "blocked":
+        # A blocked bundle is a terminal non-execution record: its reason must
+        # be one of the closed BLOCKED codes. This is the same table the v1
+        # writer and the execution archiver consult.
+        if (
+            not isinstance(reason_code, str)
+            or not _REASON_CODE.fullmatch(reason_code)
+        ):
+            raise BundleError("INVALID_MANIFEST", "manifest reason_code is invalid")
+        if not reason_allowed_v2("BLOCKED", reason_code):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "manifest reason_code is not allowed for BLOCKED",
+            )
+    else:
+        if reason_code is not None and (
+            not isinstance(reason_code, str)
+            or not _REASON_CODE.fullmatch(reason_code)
+        ):
+            raise BundleError("INVALID_MANIFEST", "manifest reason_code is invalid")
+        if reason_code is not None and not reason_allowed_v2(
+            verdict, reason_code
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"manifest reason_code is not allowed for {verdict}",
+            )
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise BundleError("INVALID_MANIFEST", "manifest files must be a list")
+    if len(files) > MAX_FILES:
+        raise BundleError("INVALID_MANIFEST", "manifest lists too many files")
+    return job_id, bundle_kind, plan_digest, files, verdict, reason_code
+
+
+def _validate_entry(
+    entry: Any,
+    seen: set[str],
+    role_names: frozenset[str] = _ROLE_NAMES,
+) -> dict[str, Any]:
     if not isinstance(entry, dict):
         raise BundleError("INVALID_MANIFEST", "manifest entry must be an object")
     if set(entry) != _ENTRY_FIELDS:
@@ -597,7 +1210,7 @@ def _validate_entry(entry: Any, seen: set[str]) -> dict[str, Any]:
     role = entry["role"]
     if not isinstance(role, str) or not role or len(role) > MAX_ROLE_LENGTH:
         raise BundleError("INVALID_MANIFEST", f"invalid role for {path}")
-    if role not in _ROLE_NAMES:
+    if role not in role_names:
         raise BundleError("INVALID_MANIFEST", f"unknown evidence role: {role}")
     size = entry["size_bytes"]
     if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
@@ -606,6 +1219,146 @@ def _validate_entry(entry: Any, seen: set[str]) -> dict[str, Any]:
     if not isinstance(sha, str) or not _SHA256_HEX.fullmatch(sha):
         raise BundleError("INVALID_MANIFEST", f"invalid sha256 for {path}")
     return {"path": path, "role": role, "size_bytes": size, "sha256": sha}
+
+
+def resolve_evidence_ref(bundle_root: Path | str, ref: str) -> list[str]:
+    """Resolve a v2 ``log/build``/``log/fuzz`` reference from verified bytes.
+
+    Resolution is fail-closed and follows interface-contract-delta §11:
+
+    1. parse the reference with the frozen grammar (``contracts`` remains the
+       single parser, so ``analysis_digest`` and this resolver cannot drift);
+    2. read the bundle manifest and locate the role/path: ``build_log`` at
+       ``build/{version}/build.log`` for ``log/build``, the unique
+       ``fuzz_log`` entry for ``log/fuzz``. Only ``log/fuzz:0`` is defined
+       today (the campaign fuzz log); a non-zero selector is reserved for
+       future per-round fuzz and fails closed instead of silently resolving
+       to the campaign log;
+    3. read the file without following symlinks and require its byte count and
+       SHA-256 to equal the manifest entry;
+    4. require ``1 <= start <= end <= line_count``.
+
+    Returns the selected lines as UTF-8 text **without** their trailing line
+    terminators, in ascending order (``["line 3", "line 4"]``). A single-line
+    reference returns a one-element list; blank lines are returned as ``""``.
+
+    Raises :class:`EvidenceRefError` with a fixed ``reason_code`` for malformed
+    syntax/non-UTF-8 (``INVALID_REFERENCE``), missing or ambiguous role/path
+    (``MISSING_LOG``), digest/size mismatch (``DIGEST_MISMATCH``) and an
+    out-of-range start/end (``LINE_OUT_OF_RANGE``).
+
+    T13 handoff: the v2 report/plan semantic replay must call this resolver
+    (or a wrapper) before claiming that a report line reference is backed by
+    verified bytes. When it does, a ``log/fuzz`` reference must be resolved
+    against the campaign bundle: this resolver rejects a fuzz log carried by
+    an execution or blocked bundle (or a campaign with a non-null round), so
+    T13 cannot silently replay the wrong archive. T10 ships the API and its
+    fail-closed tests but does not wire it into the not-yet-implemented v2
+    report replay; the API must not be deleted as "dead code" before T13
+    connects it.
+    """
+    try:
+        parsed = contracts.parse_log_evidence_ref(ref)
+    except (TypeError, ValueError) as error:
+        raise EvidenceRefError("INVALID_REFERENCE", str(error)) from error
+    if parsed is None:
+        raise EvidenceRefError(
+            "INVALID_REFERENCE",
+            "only log/build and log/fuzz references can be resolved",
+        )
+    if parsed.kind == "fuzz" and parsed.selector != "0":
+        raise EvidenceRefError(
+            "INVALID_REFERENCE",
+            f"log/fuzz:{parsed.selector} is reserved for future per-round "
+            "fuzz logs and is not implemented",
+        )
+    root = Path(bundle_root)
+    if root.is_symlink():
+        raise EvidenceRefError("SYMLINK", "bundle root must not be a symlink")
+    try:
+        manifest, _ = _load_manifest(root)
+    except BundleError as error:
+        raise EvidenceRefError(
+            error.reason_code, f"the bundle manifest is not readable: {error.message}"
+        ) from error
+    if manifest.get("schema_version") != contracts.SCHEMA_VERSION_V2:
+        raise EvidenceRefError(
+            "INVALID_REFERENCE",
+            "log/build and log/fuzz references require a v2 manifest",
+        )
+    if manifest.get("bundle_kind") not in _V2_BUNDLE_KINDS:
+        raise EvidenceRefError(
+            "INVALID_REFERENCE",
+            "log/build and log/fuzz references require a v2 bundle_kind",
+        )
+    if parsed.kind == "fuzz" and (
+        manifest.get("bundle_kind") != "campaign"
+        or manifest.get("round_no") is not None
+    ):
+        # §11: log/fuzz:0 is the campaign fuzz log, not any bundle that happens
+        # to carry a fuzz_log role. An execution/blocked bundle (or a campaign
+        # row with a round) cannot back a campaign line reference.
+        raise EvidenceRefError(
+            "INVALID_REFERENCE",
+            "log/fuzz references require a campaign bundle with round_no=null",
+        )
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise EvidenceRefError("INVALID_REFERENCE", "manifest files must be a list")
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    try:
+        for entry in files:
+            entries.append(_validate_entry(entry, seen, _V2_ROLE_NAMES))
+    except BundleError as error:
+        raise EvidenceRefError("INVALID_REFERENCE", error.message) from error
+
+    if parsed.kind == "build":
+        expected_path = f"build/{parsed.selector}/build.log"
+        matches = [entry for entry in entries if entry["path"] == expected_path]
+        if len(matches) != 1 or matches[0]["role"] != "build_log":
+            raise EvidenceRefError(
+                "MISSING_LOG",
+                f"manifest has no build_log at {expected_path}",
+            )
+        entry = matches[0]
+    else:
+        matches = [entry for entry in entries if entry["role"] == "fuzz_log"]
+        if len(matches) != 1:
+            raise EvidenceRefError(
+                "MISSING_LOG",
+                "manifest must carry exactly one fuzz_log evidence entry",
+            )
+        entry = matches[0]
+
+    try:
+        data = _read_bounded_under_root(
+            root,
+            entry["path"],
+            expected_size=entry["size_bytes"],
+        )
+    except BundleError as error:
+        if error.reason_code == "DIGEST_MISMATCH":
+            raise EvidenceRefError("DIGEST_MISMATCH", error.message) from error
+        raise EvidenceRefError("MISSING_LOG", error.message) from error
+    if len(data) != entry["size_bytes"] or _sha256(data) != entry["sha256"]:
+        raise EvidenceRefError(
+            "DIGEST_MISMATCH",
+            f"{entry['path']} does not match its manifest digest",
+        )
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise EvidenceRefError(
+            "INVALID_REFERENCE", f"{entry['path']} is not valid UTF-8"
+        ) from error
+    lines = text.splitlines()
+    if parsed.start < 1 or parsed.end < parsed.start or parsed.end > len(lines):
+        raise EvidenceRefError(
+            "LINE_OUT_OF_RANGE",
+            f"{parsed.text} does not fit within {len(lines)} log lines",
+        )
+    return lines[parsed.start - 1 : parsed.end]
 
 
 def _parse_json_file(data: Mapping[str, bytes], relative: str) -> dict[str, Any]:
@@ -1112,7 +1865,48 @@ def _verify_named_material(
         )
 
 
+def _extract_compile_args_v1(recipe: bytes) -> tuple[str, ...]:
+    """Frozen copy of the v1 compile-argument extractor.
+
+    §12.1 requires the v1 verifier to keep its own copy: a rollback must verify
+    v1-era bundles with the baked semantics, not with whatever
+    ``datacon.tools.sandbox`` happens to expose after a later change. Do not
+    refactor this into a call to the v2 implementation.
+    """
+    try:
+        text = recipe.decode("utf-8")
+    except UnicodeError:
+        return ()
+    text = text.replace("\\\n", " ")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if "clang" not in stripped or stripped.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            continue
+        try:
+            index = tokens.index("clang")
+        except ValueError:
+            continue
+        return tuple(
+            token
+            for token in tokens[index + 1 :]
+            if token.startswith("-")
+        )
+    return ()
+
+
+def _compile_args_from_recipe_v1(recipe: bytes) -> list[str]:
+    return list(_extract_compile_args_v1(recipe))
+
+
 def _compile_args_from_recipe(recipe: bytes) -> list[str]:
+    """v2 extractor: the live sandbox implementation.
+
+    The v1 branch must not call this function; see ``_compile_args_from_recipe_v1``.
+    """
     from datacon.tools.sandbox import _extract_compile_args
 
     return list(_extract_compile_args(recipe))
@@ -1914,7 +2708,7 @@ def _verify_partial_inconclusive(
         case_config, materials, recipe = _case_binding(plan, listed, data)
         _expected_stdout_from_case_config(case_config)
         _verify_materials(plan, listed, data, case_config, materials)
-        expected_compile_args = _compile_args_from_recipe(recipe)
+        expected_compile_args = _compile_args_from_recipe_v1(recipe)
         if list(environment.get("compile_args") or []) != expected_compile_args:
             raise BundleError(
                 "INVALID_MANIFEST",
@@ -2562,7 +3356,7 @@ def _verify_semantics(
     case_config, materials, recipe = _case_binding(plan, listed, data)
     expected_stdout = _expected_stdout_from_case_config(case_config)
     _verify_materials(plan, listed, data, case_config, materials)
-    expected_compile_args = _compile_args_from_recipe(recipe)
+    expected_compile_args = _compile_args_from_recipe_v1(recipe)
     if list(environment.get("compile_args") or []) != expected_compile_args:
         raise BundleError(
             "INVALID_MANIFEST",
@@ -2584,8 +3378,7 @@ def _verify_semantics(
     _verify_outcome(plan, verdict, report, observations, expected_stdout)
 
 
-def verify_bundle(root: Path | str) -> BundleVerification:
-    """Verify a bundle without database or network access."""
+def _resolve_bundle_root(root: Path | str) -> Path:
     path = Path(root)
     if path.is_symlink():
         raise BundleError("SYMLINK", "bundle root must not be a symlink")
@@ -2595,8 +3388,33 @@ def verify_bundle(root: Path | str) -> BundleVerification:
         raise BundleError("MISSING_FILE", f"bundle root is not readable: {error}") from error
     if not root_path.is_dir():
         raise BundleError("INVALID_MANIFEST", "bundle root must be a directory")
+    return root_path
 
+
+def verify_bundle(root: Path | str) -> BundleVerification:
+    """Verify a bundle without database or network access.
+
+    The manifest's ``schema_version`` selects the verifier before any other
+    field is interpreted: v1 bundles keep the frozen v1 validator, v2 bundles
+    use the versioned validator. A manifest with an absent or non-integer
+    version still follows the historical v1 error surface.
+    """
+    root_path = _resolve_bundle_root(root)
     manifest, manifest_bytes = _load_manifest(root_path)
+    schema_version = manifest.get("schema_version")
+    if (
+        type(schema_version) is int
+        and schema_version == contracts.SCHEMA_VERSION_V2
+    ):
+        return _verify_bundle_v2(root_path, manifest, manifest_bytes)
+    return _verify_bundle_v1(root_path, manifest, manifest_bytes)
+
+
+def _verify_bundle_v1(
+    root_path: Path,
+    manifest: dict[str, Any],
+    manifest_bytes: bytes,
+) -> BundleVerification:
     (
         job_id,
         bundle_kind,
@@ -2625,6 +3443,31 @@ def verify_bundle(root: Path | str) -> BundleVerification:
         _require_required_paths(listed)
     else:
         _require_blocked_paths(listed)
+    data = _read_listed_files(root_path, listed)
+
+    _verify_semantics(
+        job_id=job_id,
+        bundle_kind=bundle_kind,
+        plan_digest=plan_digest,
+        verdict=verdict,
+        manifest_reason=manifest_reason,
+        listed=listed,
+        data=data,
+    )
+
+    return BundleVerification(
+        root=root_path,
+        manifest=manifest,
+        manifest_digest=canonical_manifest_digest(manifest),
+        manifest_bytes=manifest_bytes,
+        file_data=data,
+    )
+
+
+def _read_listed_files(
+    root_path: Path,
+    listed: Mapping[str, Mapping[str, Any]],
+) -> dict[str, bytes]:
     actual: dict[str, Path] = {}
     entries_seen = 0
     files_seen = 0
@@ -2734,16 +3577,1330 @@ def verify_bundle(root: Path | str) -> BundleVerification:
         if _sha256(content) != entry["sha256"]:
             raise BundleError("DIGEST_MISMATCH", f"sha256 mismatch for {relative}")
         data[relative] = content
+    return data
 
-    _verify_semantics(
-        job_id=job_id,
-        bundle_kind=bundle_kind,
-        plan_digest=plan_digest,
-        verdict=verdict,
-        manifest_reason=manifest_reason,
-        listed=listed,
-        data=data,
+
+_V2_FIXED_PATH_ROLES = {
+    "report.json": "report_json",
+    "report.md": "report_markdown",
+    "plan.json": "plan",
+    "envelope.json": "envelope",
+    "budget/snapshot.json": "budget_snapshot",
+    "budget/ledger.json": "budget_ledger",
+    "budget/charges.json": "budget_charge",
+    "metadata/execution.json": "execution_metadata",
+    "metadata/probe.json": "probe",
+    "metadata/case.json": "case_config",
+    "review.json": "review",
+    "admission.json": "admission",
+    "model/audit.json": "model_audit",
+    "intel/snapshot.json": "intel_snapshot",
+    "intel/license.json": "license_record",
+}
+_V2_FIXED_ROLE_PATHS = {
+    role: path for path, role in _V2_FIXED_PATH_ROLES.items()
+}
+_V2_BUILD_ROLES = frozenset(
+    {"build_metadata", "build_log", "build_artifact", "build_provenance"}
+)
+_V2_REPLAY_ROLES = frozenset(
+    {
+        "normal_output",
+        "normal_error",
+        "asan_log",
+        "replay_stdout",
+        "replay_stderr",
+        "replay_metadata",
+    }
+)
+
+
+def _v2_replay_expected_paths() -> dict[str, str]:
+    expected: dict[str, str] = {}
+    for version in _REPLAY_VERSIONS:
+        for phase in _REPLAY_PHASES:
+            base = f"replay/{version}/{phase}/"
+            if phase == "normal":
+                expected[base + "stdout.log"] = "normal_output"
+                expected[base + "stderr.log"] = "normal_error"
+            else:
+                expected[base + "stdout.log"] = "replay_stdout"
+                expected[base + "stderr.log"] = "asan_log"
+            expected[base + "metadata.json"] = "replay_metadata"
+    return expected
+
+
+def _v2_required_role_paths(
+    listed: Mapping[str, Mapping[str, Any]], path: str, role: str
+) -> None:
+    entry = listed.get(path)
+    if entry is None:
+        raise BundleError(
+            "INVALID_MANIFEST", f"manifest is missing required evidence path: {path}"
+        )
+    if entry.get("role") != role:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"evidence {path} must carry the {role} role, "
+            f"not {entry.get('role')!r}",
+        )
+
+
+# D4: v2 build records describe build materials only. The two reviewed input
+# aliases stay in the frozen v1 branch; a v2 build record that stages them is
+# rejected rather than silently accepting an input digest in build provenance.
+_V2_BUILD_INPUT_ALIASES = frozenset(
+    {"inputs/normal.txt", "inputs/candidate.txt"}
+)
+# D39: only the three reviewed provenance faces are fixed build evidence.
+_V2_BUILD_PROVENANCE_FACES = frozenset(build_provenance.FACE_FILENAMES.values())
+
+
+def _normalized_v2_staged_key(value: Any) -> str | None:
+    """Normalize a staged-material key for the D4 alias comparison.
+
+    ``staged_materials`` keys are POSIX paths. ``posixpath.normpath`` folds
+    ``./`` and ``a/../`` spellings that would otherwise bypass an exact-key
+    check; a leading slash is stripped so an absolute spelling cannot hide an
+    input alias either.
+    """
+    if not isinstance(value, str):
+        return None
+    return posixpath.normpath(value.replace("\\", "/")).lstrip("/")
+
+
+def _check_v2_build_record(record: Mapping[str, Any], label: str) -> None:
+    """Reject a v1 input alias in one v2 build record.
+
+    A record without ``staged_materials`` is not a build-material record and is
+    left to the later semantic replay; when the map is present every key is
+    normalized before comparison.
+    """
+    staged = record.get("staged_materials")
+    if staged is None:
+        return
+    if not isinstance(staged, Mapping):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"{label}.staged_materials must be an object",
+        )
+    aliases = sorted(
+        key
+        for key in staged
+        if _normalized_v2_staged_key(key) in _V2_BUILD_INPUT_ALIASES
     )
+    if aliases:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"{label} must not stage v1 input aliases: " + ", ".join(aliases),
+        )
+
+
+def _check_v2_build_list(builds: Any, label: str) -> None:
+    if not isinstance(builds, list):
+        raise BundleError("INVALID_MANIFEST", f"{label} must be a list")
+    for index, build in enumerate(builds):
+        if not isinstance(build, Mapping):
+            raise BundleError(
+                "INVALID_MANIFEST", f"{label}[{index}] must be an object"
+            )
+        _check_v2_build_record(build, f"{label}[{index}]")
+
+
+def _verify_v2_build_records(
+    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+) -> None:
+    """Reject v1-only input aliases in every v2 build-record carrier.
+
+    D4 applies to the archived build metadata and the execution metadata as
+    well as ``report.json["builds"]``; checking only the report left a
+    reproducible bypass. The scan is additive so a carrier without a build
+    list or a record without ``staged_materials`` is not rejected here.
+    """
+    report = _parse_json_file(data, "report.json")
+    if "builds" in report:
+        _check_v2_build_list(report["builds"], "report.json.builds")
+
+    execution_metadata = data.get("metadata/execution.json")
+    if execution_metadata is not None:
+        execution = _parse_json_file(data, "metadata/execution.json")
+        if "builds" in execution:
+            _check_v2_build_list(
+                execution["builds"], "metadata/execution.json.builds"
+            )
+
+    # Scan every build_metadata role entry, not only the two fixed default
+    # paths: a blocked bundle could otherwise place a build record elsewhere
+    # and bypass both D4 and the D39 path check.
+    for path, entry in listed.items():
+        if entry["role"] == "build_metadata":
+            _check_v2_build_record(_parse_json_file(data, path), path)
+
+
+def _declared_build_outputs(plan_build_spec: Any) -> list[str]:
+    """Return normalized ``build_spec.outputs`` paths when validly declared."""
+    if not isinstance(plan_build_spec, Mapping):
+        return []
+    raw_outputs = plan_build_spec.get("outputs")
+    if (
+        not isinstance(raw_outputs, Sequence)
+        or isinstance(raw_outputs, (str, bytes))
+        or not raw_outputs
+    ):
+        return []
+    normalized: list[str] = []
+    for index, raw_output in enumerate(raw_outputs):
+        if not isinstance(raw_output, str):
+            return []
+        try:
+            norm_rel, _ = build_provenance.validate_build_spec_output_path(
+                raw_output, index
+            )
+        except ValueError:
+            return []
+        normalized.append(norm_rel)
+    return normalized
+
+
+def _verify_v2_reuse_artifacts(
+    plan_build_ref: Mapping[str, Any],
+    data: Mapping[str, bytes],
+    *,
+    plan_build_spec: Any = None,
+) -> None:
+    """Bind the archived build bytes to the plan's per-version digests.
+
+    A validation bundle is self-contained only when its own ``build.log`` and
+    primary artifact bytes hash to the same digests declared in the plan's
+    authoritative ``build_ref``. When ``plan_build_spec`` is provided, it must
+    declare exactly one valid output path and the bundle must ship that exact
+    path; multi-output or invalid ``build_spec.outputs`` fail closed. Only when
+    ``plan_build_spec`` is ``None`` does verification fall back to the default
+    ``parser`` path.
+
+    Multi-output reuse is intentionally fail-closed: §3 defines
+    ``build_ref.artifacts.<version>.artifact_digest`` as one digest per
+    version, so binding several outputs requires extending the ``build_ref``
+    contract first rather than widening this verifier.
+    """
+    artifacts = plan_build_ref["artifacts"]
+    binds_fuzzer = all(
+        "fuzzer_digest" in artifacts[version] for version in _REPLAY_VERSIONS
+    )
+    if binds_fuzzer:
+        # 改9 (T12 C): a guided validation reuses the campaign's two products
+        # per version: the replay parser (artifact_digest) and the fuzzer
+        # (fuzzer_digest), at the plan's exact two output paths.
+        declared = (
+            _declared_build_outputs(plan_build_spec)
+            if plan_build_spec is not None
+            else []
+        )
+        by_name = {PurePosixPath(item).name: item for item in declared}
+        if (
+            len(declared) != 2
+            or set(by_name) != {"parser", "fuzzer"}
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "a build_ref with fuzzer_digest requires build_spec.outputs to "
+                "declare exactly the parser and the fuzzer",
+            )
+        for version in _REPLAY_VERSIONS:
+            prefix = f"build/{version}/"
+            shipped = sorted(
+                path
+                for path in data
+                if path.startswith(prefix)
+                and path not in (prefix + "metadata.json", prefix + "build.log")
+                and not path.startswith(prefix + "build_provenance/")
+            )
+            expected_paths = sorted(prefix + item for item in declared)
+            if shipped != expected_paths:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{version} build artifact layout does not match the "
+                    f"campaign products {expected_paths}",
+                )
+            expected = artifacts[version]
+            for field, relative in (
+                ("build_log_digest", prefix + "build.log"),
+                ("artifact_digest", prefix + by_name["parser"]),
+                ("fuzzer_digest", prefix + by_name["fuzzer"]),
+            ):
+                if _digest(data[relative]) != expected[field]:
+                    raise BundleError(
+                        "REUSE_MISMATCH",
+                        f"{relative} sha256 does not match plan "
+                        f"build_ref.{version}.{field}",
+                    )
+        return
+    if plan_build_spec is None:
+        expected_rel = "parser"
+    else:
+        declared_outputs = _declared_build_outputs(plan_build_spec)
+        if len(declared_outputs) != 1:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "reusable build_spec.outputs must declare exactly one valid "
+                "output path (default parser or single custom output); "
+                "multi-artifact reuse is not supported yet",
+            )
+        expected_rel = declared_outputs[0]
+    artifacts = plan_build_ref["artifacts"]
+    for version in _REPLAY_VERSIONS:
+        prefix = f"build/{version}/"
+        shipped_artifacts = sorted(
+            path
+            for path in data
+            if path.startswith(prefix)
+            and path
+            not in (prefix + "metadata.json", prefix + "build.log")
+            and not path.startswith(prefix + "build_provenance/")
+        )
+        expected_artifact = prefix + expected_rel
+        if shipped_artifacts != [expected_artifact]:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{version} build artifact layout does not match expected "
+                f"{expected_artifact} (default parser / build_spec.outputs[0])",
+            )
+        bound_artifact = shipped_artifacts[0]
+        expected = artifacts[version]
+        for field, relative in (
+            ("build_log_digest", prefix + "build.log"),
+            ("artifact_digest", bound_artifact),
+        ):
+            actual = _digest(data[relative])
+            if actual != expected[field]:
+                raise BundleError(
+                    "REUSE_MISMATCH",
+                    f"{relative} sha256 does not match plan "
+                    f"build_ref.{version}.{field}",
+                )
+
+
+def _verify_v2_reuse_plan(
+    manifest: Mapping[str, Any], data: Mapping[str, bytes]
+) -> None:
+    """Bind a reusable validation bundle to the plan's authoritative build_ref.
+
+    The plan's ``build_ref`` is the single authority (§8). The manifest copies
+    it for offline inventory and ``reuse_origin`` points at the campaign; a
+    disagreement between any of the three is a reuse mismatch, not a silent
+    fallback. The plan itself is bound by ``plan_digest`` so copying its JSON
+    fields into the manifest cannot launder a modified plan.
+    """
+    plan = _parse_json_file(data, "plan.json")
+    if plan.get("schema_version") != contracts.SCHEMA_VERSION_V2:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "a reuse execution plan requires schema_version=2",
+        )
+    try:
+        actual_plan_digest = contracts.plan_digest(plan)
+    except (KeyError, TypeError, ValueError) as error:
+        raise BundleError(
+            "INVALID_MANIFEST", f"plan.json is not a valid Plan v2: {error}"
+        ) from error
+    if actual_plan_digest != manifest.get("plan_digest"):
+        raise BundleError(
+            "DIGEST_MISMATCH",
+            "manifest plan_digest does not match plan.json",
+        )
+
+    plan_build_ref = plan.get("build_ref")
+    if not isinstance(plan_build_ref, Mapping):
+        raise BundleError(
+            "INVALID_MANIFEST", "a reuse execution plan requires build_ref"
+        )
+    normalized_plan_ref = _v2_build_ref(plan_build_ref, "plan.build_ref")
+    normalized_manifest_ref = _v2_build_ref(
+        manifest.get("build_ref"), "build_ref"
+    )
+    if normalized_plan_ref != normalized_manifest_ref:
+        raise BundleError(
+            "REUSE_MISMATCH",
+            "manifest build_ref must equal plan.build_ref",
+        )
+    _v2_reuse_origin(
+        manifest.get("reuse_origin"), "reuse_origin", normalized_plan_ref
+    )
+    _verify_v2_reuse_artifacts(
+        normalized_plan_ref, data, plan_build_spec=plan.get("build_spec")
+    )
+
+    report = _parse_json_file(data, "report.json")
+    if report.get("plan_digest") != manifest.get("plan_digest"):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.plan_digest does not match manifest/plan",
+        )
+    if report.get("build_ref") != manifest.get("build_ref"):
+        raise BundleError(
+            "REUSE_MISMATCH", "report.build_ref does not match manifest"
+        )
+    if report.get("reuse_origin") != manifest.get("reuse_origin"):
+        raise BundleError(
+            "REUSE_MISMATCH", "report.reuse_origin does not match manifest"
+        )
+
+
+def _verify_v2_non_reuse(data: Mapping[str, bytes], bundle_kind: str) -> None:
+    """A fixed/non-reuse plan and report must not claim a reused campaign."""
+    plan = _parse_json_file(data, "plan.json")
+    if plan.get("build_ref") is not None:
+        raise BundleError(
+            "INVALID_MANIFEST", "a non-reuse plan must not carry build_ref"
+        )
+    report = _parse_json_file(data, "report.json")
+    if report.get("build_ref") is not None or report.get("reuse_origin") is not None:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "a non-reuse report must not carry build_ref/reuse_origin",
+        )
+    if bundle_kind == "campaign":
+        for field in ("verdict", "reason_code", "state"):
+            if report.get(field) is not None:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"campaign report must not carry {field}",
+                )
+
+
+def _verify_v2_build_role_paths(
+    listed: Mapping[str, Mapping[str, Any]]
+) -> None:
+    """D39 role+path check for every build role, including blocked bundles.
+
+    A blocked bundle only relaxes identity fields; it does not allow a build
+    role at an arbitrary path, a non-build role under ``build/``, or more than
+    one ``build_provenance`` face per version. Non-default artifact names are
+    allowed at the path level because BuildSpec.outputs may name them; reuse
+    byte binding rejects unsupported layouts separately.
+    """
+    provenance_faces_by_version: dict[str, str] = {}
+    for path, entry in listed.items():
+        role = entry["role"]
+        is_build_path = path.startswith("build/")
+        is_build_role = role in _V2_BUILD_ROLES
+        if not is_build_path and not is_build_role:
+            continue
+        if is_build_path and not is_build_role:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"evidence {path} under build/ must carry a build role, not {role!r}",
+            )
+        parts = PurePosixPath(path).parts
+        if len(parts) < 3 or parts[0] != "build" or parts[1] not in _REPLAY_VERSIONS:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"build evidence {path} is not at a fixed build path",
+            )
+        version = parts[1]
+        relative = "/".join(parts[2:])
+        if role == "build_metadata" and relative != "metadata.json":
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"build metadata {path} must live at build/<version>/metadata.json",
+            )
+        if role == "build_log" and relative != "build.log":
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"build log {path} must live at build/<version>/build.log",
+            )
+        if role == "build_artifact" and (
+            parts[2] in ("metadata.json", "build.log", "build_provenance")
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"build artifact {path} collides with a non-artifact build role",
+            )
+        if role == "build_provenance":
+            if not relative.startswith("build_provenance/"):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"build provenance {path} must live under build/<version>/build_provenance/",
+                )
+            face = relative[len("build_provenance/") :]
+            if face not in _V2_BUILD_PROVENANCE_FACES:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"build provenance face {path} is not at a fixed face path",
+                )
+            if version in provenance_faces_by_version:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"manifest must carry at most one build_provenance face for build/{version}/",
+                )
+            provenance_faces_by_version[version] = face
+    if (
+        len(provenance_faces_by_version) == 2
+        and provenance_faces_by_version["vulnerable"]
+        != provenance_faces_by_version["fixed"]
+    ):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "build_provenance face filenames must match across vulnerable and fixed "
+            f"({provenance_faces_by_version['vulnerable']} vs "
+            f"{provenance_faces_by_version['fixed']})",
+        )
+
+
+_V2_REPORT_PROVENANCE_KEYS = frozenset({"vulnerable", "fixed", "comparable"})
+_V2_REPORT_PROVENANCE_VERSION_KEYS = frozenset({"face", "declared", "effective"})
+
+
+def _verify_v2_flag_list(value: Any, label: str) -> None:
+    if not isinstance(value, list):
+        raise BundleError("INVALID_MANIFEST", f"{label} must be a list of strings")
+    for item in value:
+        if not isinstance(item, str) or build_provenance.has_control_chars(item):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} entries must be strings without control characters",
+            )
+
+
+def _verify_v2_provenance_rules_version(
+    manifest: Mapping[str, Any],
+    data: Mapping[str, bytes],
+    listed: Mapping[str, Mapping[str, Any]],
+    *,
+    bundle_kind: str,
+    partial_execution: bool = False,
+) -> None:
+    """Bind ``build_provenance_rules_version``, ``report.build_provenance`` and ``build_spec.kind``."""
+    expected = manifest.get("build_provenance_rules_version")
+    if (
+        not isinstance(expected, str)
+        or not expected
+        or expected != expected.strip()
+        or build_provenance.has_control_chars(expected)
+    ):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "manifest build_provenance_rules_version must be a trimmed non-empty "
+            "string without control characters",
+        )
+    report = _parse_json_file(data, "report.json")
+    report_rules = report.get("build_provenance_rules_version")
+    if not isinstance(report_rules, str) or report_rules != expected:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json build_provenance_rules_version is missing or does not "
+            "match manifest",
+        )
+    plan = _parse_json_file(data, "plan.json")
+    plan_rules = plan.get("build_provenance_rules_version")
+    if not isinstance(plan_rules, str) or plan_rules != expected:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "plan.json build_provenance_rules_version is missing or does not "
+            "match manifest",
+        )
+
+    archived_faces: dict[str, str] = {}
+    for path, entry in listed.items():
+        if entry["role"] != "build_provenance":
+            continue
+        parts = PurePosixPath(path).parts
+        if len(parts) == 4 and parts[0] == "build" and parts[1] in _REPLAY_VERSIONS:
+            archived_faces[parts[1]] = parts[3]
+
+    expected_kind_face: str | None = None
+    if "build_spec" in plan and plan["build_spec"] is not None:
+        plan_build_spec = plan["build_spec"]
+        if not isinstance(plan_build_spec, Mapping):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "plan.json build_spec must be a JSON object",
+            )
+        if "kind" not in plan_build_spec:
+            # S-1: imported bundles never went through plan freeze, so a
+            # build_spec without kind must not silently skip the face binding.
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "plan.json build_spec is missing kind",
+            )
+        kind = plan_build_spec.get("kind")
+        expected_kind_face = (
+            build_provenance.FACE_FILENAMES.get(kind)
+            if isinstance(kind, str)
+            else None
+        )
+        if expected_kind_face is None:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"plan.json build_spec.kind is not a supported provenance kind: {kind!r}",
+            )
+        for version, face in archived_faces.items():
+            if face != expected_kind_face:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"build provenance face build/{version}/build_provenance/{face} "
+                    f"does not match plan build_spec.kind {kind!r} "
+                    f"(expected {expected_kind_face})",
+                )
+
+    # B-2 (§8): report.json["build_provenance"] is a closed 3-key object
+    # ({vulnerable, fixed, comparable}) bound to archived faces and build_spec.kind.
+    report_prov = report.get("build_provenance")
+    if not isinstance(report_prov, Mapping):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json build_provenance must be a JSON object",
+        )
+    if set(report_prov) != _V2_REPORT_PROVENANCE_KEYS:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json build_provenance must contain exactly "
+            "vulnerable, fixed, and comparable",
+        )
+    comparable = report_prov["comparable"]
+    if type(comparable) is not bool:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json build_provenance.comparable must be a boolean",
+        )
+    if not partial_execution and not comparable:
+        # B-2 (§8, D4/D39): a non-comparable build ends as FAILED /
+        # BUILD_PROVENANCE_MISSING at the build stage, before any replay or
+        # fuzzing. A complete execution bundle (rule-backed verdict) therefore
+        # always records comparable=true, and a campaign bundle, whose verdict
+        # is null and so cannot express FAILED, has no non-comparable shape.
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json build_provenance.comparable must be true for a "
+            f"complete {bundle_kind} bundle",
+        )
+    if comparable and len(archived_faces) != 2:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json build_provenance.comparable=true requires both "
+            "archived build_provenance faces",
+        )
+    report_faces: dict[str, str] = {}
+    for version in _REPLAY_VERSIONS:
+        ver_entry = report_prov[version]
+        if not isinstance(ver_entry, Mapping):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json build_provenance.{version} must be a JSON object",
+            )
+        if set(ver_entry) != _V2_REPORT_PROVENANCE_VERSION_KEYS:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json build_provenance.{version} must contain exactly "
+                "face, declared, and effective",
+            )
+        _verify_v2_flag_list(
+            ver_entry["declared"], f"report.json build_provenance.{version}.declared"
+        )
+        _verify_v2_flag_list(
+            ver_entry["effective"], f"report.json build_provenance.{version}.effective"
+        )
+        face_val = ver_entry["face"]
+        if not isinstance(face_val, str) or build_provenance.has_control_chars(
+            face_val
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json build_provenance.{version}.face must be a string "
+                "without control characters",
+            )
+        archived_face = archived_faces.get(version)
+        if archived_face is not None and face_val != archived_face:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json build_provenance.{version}.face ({face_val!r}) does not "
+                f"match archived face {archived_face!r}",
+            )
+        if expected_kind_face is not None and face_val != expected_kind_face:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json build_provenance.{version}.face ({face_val!r}) does not "
+                f"match plan build_spec.kind face {expected_kind_face!r}",
+            )
+        if not partial_execution or comparable:
+            if face_val not in _V2_BUILD_PROVENANCE_FACES:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"report.json build_provenance.{version}.face ({face_val!r}) "
+                    "is not a known provenance face filename",
+                )
+        elif face_val != "" and face_val not in _V2_BUILD_PROVENANCE_FACES:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json build_provenance.{version}.face ({face_val!r}) "
+                "is not a known provenance face filename",
+            )
+        report_faces[version] = face_val
+    if (
+        report_faces["vulnerable"]
+        and report_faces["fixed"]
+        and report_faces["vulnerable"] != report_faces["fixed"]
+    ):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json build_provenance face filenames must match across "
+            f"vulnerable and fixed ({report_faces['vulnerable']} vs "
+            f"{report_faces['fixed']})",
+        )
+
+
+def _candidate_crash_seed_lower_bound(
+    document: Mapping[str, Any],
+    label: str,
+    *,
+    seen_seed_digests: set[str],
+) -> int:
+    required = 0
+    for list_key in ("candidate_seeds", "crash_seeds"):
+        if list_key not in document or document[list_key] is None:
+            continue
+        value = document[list_key]
+        if not isinstance(value, list):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} {list_key} must be a list",
+            )
+        required = max(required, len(value))
+    if "crashes" in document and document["crashes"] is not None:
+        crashes = document["crashes"]
+        if isinstance(crashes, list):
+            required = max(required, len(crashes))
+        elif type(crashes) is int:
+            if crashes < 0:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} crashes must be a non-negative integer or list",
+                )
+            required = max(required, crashes)
+        else:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} crashes must be a non-negative integer or list",
+            )
+    for count_key in ("crash_count", "candidate_seed_count"):
+        if count_key not in document or document[count_key] is None:
+            continue
+        value = document[count_key]
+        if type(value) is not int or value < 0:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} {count_key} must be a non-negative integer",
+            )
+        required = max(required, value)
+    if "seed_digest" in document and document["seed_digest"] is not None:
+        seed_digest = document["seed_digest"]
+        if (
+            not isinstance(seed_digest, str)
+            or not seed_digest
+            or seed_digest != seed_digest.strip()
+            or build_provenance.has_control_chars(seed_digest)
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} seed_digest must be a trimmed non-empty string",
+            )
+        seen_seed_digests.add(seed_digest)
+        required = max(required, 1)
+    if "fuzz" in document and document["fuzz"] is not None:
+        nested_fuzz = document["fuzz"]
+        if not isinstance(nested_fuzz, Mapping):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} fuzz must be a JSON object",
+            )
+        nested_required = _candidate_crash_seed_lower_bound(
+            nested_fuzz,
+            f"{label}.fuzz",
+            seen_seed_digests=seen_seed_digests,
+        )
+        required = max(required, nested_required)
+    return required
+
+
+def _verify_v2_campaign_crash_seeds(
+    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+) -> None:
+    """Require sufficient ``crash_seed`` entries whenever a campaign records candidate seeds."""
+    report = _parse_json_file(data, "report.json")
+    seen_seed_digests: set[str] = set()
+    required_crash_seeds = _candidate_crash_seed_lower_bound(
+        report, "report.json", seen_seed_digests=seen_seed_digests
+    )
+    for path, entry in listed.items():
+        if entry["role"] != "fuzz_provenance":
+            continue
+        fuzz_prov = _parse_json_file(data, path)
+        required_crash_seeds = max(
+            required_crash_seeds,
+            _candidate_crash_seed_lower_bound(
+                fuzz_prov, path, seen_seed_digests=seen_seed_digests
+            ),
+        )
+    required_crash_seeds = max(required_crash_seeds, len(seen_seed_digests))
+    actual_crash_seeds = sum(
+        1 for entry in listed.values() if entry["role"] == "crash_seed"
+    )
+    if actual_crash_seeds < required_crash_seeds:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"campaign bundle records at least {required_crash_seeds} candidate "
+            f"crash seed(s) but only carries {actual_crash_seeds} crash_seed "
+            "role entry(s)",
+        )
+
+
+def _verify_v2_build_layout(
+    listed: Mapping[str, Mapping[str, Any]], *, partial_execution: bool = False
+) -> None:
+    faces_by_version: dict[str, str] = {}
+    for version in _REPLAY_VERSIONS:
+        prefix = f"build/{version}/"
+        group = {
+            path: entry for path, entry in listed.items() if path.startswith(prefix)
+        }
+        if not group:
+            if partial_execution:
+                continue
+            raise BundleError(
+                "INVALID_MANIFEST", f"manifest is missing build/{version}/ evidence"
+            )
+        _v2_required_role_paths(listed, prefix + "metadata.json", "build_metadata")
+        _v2_required_role_paths(listed, prefix + "build.log", "build_log")
+        artifacts = 0
+        provenance_faces: list[str] = []
+        for path, entry in group.items():
+            relative = path[len(prefix) :]
+            if relative in ("metadata.json", "build.log"):
+                continue
+            if relative.startswith("build_provenance/"):
+                if entry["role"] != "build_provenance":
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        f"evidence {path} must carry the build_provenance role",
+                    )
+                face = relative[len("build_provenance/") :]
+                if face not in _V2_BUILD_PROVENANCE_FACES:
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        f"build provenance face {path} is not at a fixed face path",
+                    )
+                provenance_faces.append(face)
+                continue
+            if PurePosixPath(relative).parts[0] in (
+                "metadata.json",
+                "build.log",
+                "build_provenance",
+            ):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"build artifact {path} collides with a non-artifact build role",
+                )
+            if entry["role"] != "build_artifact":
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"evidence {path} must carry the build_artifact role",
+                )
+            artifacts += 1
+        if len(provenance_faces) > 1:
+            qualifier = "at most" if partial_execution else "exactly"
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"manifest must carry {qualifier} one build_provenance face for build/{version}/",
+            )
+        if provenance_faces:
+            faces_by_version[version] = provenance_faces[0]
+        if partial_execution:
+            continue
+        if artifacts == 0:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"manifest is missing a build_artifact for build/{version}/",
+            )
+        if not provenance_faces:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"manifest is missing a build_provenance face for build/{version}/",
+            )
+    if (
+        len(faces_by_version) == 2
+        and faces_by_version["vulnerable"] != faces_by_version["fixed"]
+    ):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "build_provenance face filenames must match across vulnerable and fixed "
+            f"({faces_by_version['vulnerable']} vs {faces_by_version['fixed']})",
+        )
+    for path, entry in listed.items():
+        is_build_path = path.startswith("build/")
+        is_build_role = entry["role"] in _V2_BUILD_ROLES
+        if is_build_path and not is_build_role:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"evidence {path} under build/ must carry a build role, "
+                f"not {entry['role']!r}",
+            )
+        if (is_build_path or is_build_role) and not (
+            path.startswith("build/vulnerable/") or path.startswith("build/fixed/")
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"build evidence {path} is not at a fixed build path",
+            )
+
+
+def _verify_v2_replay_layout(
+    listed: Mapping[str, Mapping[str, Any]],
+    bundle_kind: str,
+    *,
+    require_complete: bool = True,
+) -> None:
+    expected = _v2_replay_expected_paths()
+    if bundle_kind == "execution" and require_complete:
+        for path, role in expected.items():
+            _v2_required_role_paths(listed, path, role)
+    for path, entry in listed.items():
+        is_replay_path = path.startswith("replay/")
+        is_replay_role = entry["role"] in _V2_REPLAY_ROLES
+        if not is_replay_path and not is_replay_role:
+            continue
+        if bundle_kind == "campaign":
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "a campaign bundle must not carry replay evidence",
+            )
+        if not is_replay_role:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"evidence {path} under replay/ must carry a replay role, "
+                f"not {entry['role']!r}",
+            )
+        if path not in expected:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"replay evidence {path} is not at a fixed replay path",
+            )
+        if expected[path] != entry["role"]:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"evidence {path} must carry the {expected[path]} role, "
+                f"not {entry['role']!r}",
+            )
+
+
+def _verify_v2_report_verdict_binding(
+    bundle_kind: str,
+    verdict: Any,
+    manifest_reason: Any,
+    report: Mapping[str, Any],
+) -> None:
+    """Bind report ``verdict``/``state``/``reason_code``/``rule`` to the manifest.
+
+    §8 requires ``report.verdict == report.state`` and a ``reason_code`` that
+    matches the manifest (campaign: all null); §12.5 makes any contradiction
+    fail closed. Absent keys are tolerated because the T10 skeleton fixtures
+    and imported partial bundles may omit them, but a present key never
+    disagrees with the manifest. For execution bundles the rule trace written
+    by the verdict engine must name the same verdict/reason, and a ``FAILED``
+    bundle never carries a rule trace (the production writer archives every
+    ``FAILED`` outcome with ``rule: null``).
+    """
+    for key in ("verdict", "state"):
+        if key in report and report[key] != verdict:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json {key} ({report[key]!r}) does not match manifest "
+                f"verdict ({verdict!r})",
+            )
+    if "reason_code" in report and report["reason_code"] != manifest_reason:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"report.json reason_code ({report['reason_code']!r}) does not match "
+            f"manifest reason_code ({manifest_reason!r})",
+        )
+    if bundle_kind != "execution" or "rule" not in report:
+        return
+    rule = report["rule"]
+    if rule is None:
+        return
+    if verdict == "FAILED":
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report.json rule must be null for a FAILED execution bundle",
+        )
+    if not isinstance(rule, Mapping):
+        raise BundleError(
+            "INVALID_MANIFEST", "report.json rule must be a JSON object or null"
+        )
+    for key, expected in (("verdict", verdict), ("reason_code", manifest_reason)):
+        if key in rule and rule[key] != expected:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"report.json rule.{key} ({rule[key]!r}) does not match manifest "
+                f"{key} ({expected!r})",
+            )
+
+
+def _is_partial_execution(
+    bundle_kind: str,
+    verdict: Any,
+    reason_code: str | None,
+    report: Mapping[str, Any],
+    listed: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Return True for a legitimate partial FAILED or pre-rule INCONCLUSIVE bundle.
+
+    Applies the same anti-hollow-shell guard to both ``FAILED`` and
+    ``INCONCLUSIVE``:
+    - rejects contradictory ``report.verdict``, ``report.state``,
+      ``report.reason_code``, or ``evidence_complete: true``;
+    - requires an explicit ``"rule": null`` key in ``report.json``;
+    - requires a valid non-null ``reason_code`` (``reason_allowed_v2("FAILED", ...)``
+      for ``FAILED``, or ``_V2_PARTIAL_INCONCLUSIVE_REASONS`` for ``INCONCLUSIVE``);
+    - requires either role-verified runtime evidence (probe/build/replay) or
+      explicit non-empty failure diagnostics (``missing`` or ``error``).
+    """
+    if bundle_kind != "execution":
+        return False
+    if verdict not in ("FAILED", "INCONCLUSIVE"):
+        return False
+    if "verdict" in report and report["verdict"] != verdict:
+        return False
+    if "state" in report and report["state"] != verdict:
+        return False
+    if report.get("evidence_complete") is True:
+        return False
+    if "rule" not in report or report["rule"] is not None:
+        return False
+    if not isinstance(reason_code, str) or not reason_code:
+        return False
+    if verdict == "FAILED":
+        if not reason_allowed_v2("FAILED", reason_code):
+            return False
+    else:
+        if reason_code not in _V2_PARTIAL_INCONCLUSIVE_REASONS:
+            return False
+    if "reason_code" in report and report["reason_code"] != reason_code:
+        return False
+    probe_entry = listed.get("metadata/probe.json")
+    has_runtime_evidence = (
+        probe_entry is not None and probe_entry.get("role") == "probe"
+    ) or any(
+        (
+            path.startswith(("build/vulnerable/", "build/fixed/"))
+            and entry.get("role") in _V2_BUILD_ROLES
+        )
+        or (
+            path.startswith("replay/")
+            and entry.get("role") in _V2_REPLAY_ROLES
+        )
+        for path, entry in listed.items()
+    )
+    missing_list = report.get("missing")
+    has_missing = isinstance(missing_list, list) and any(
+        isinstance(item, str) and bool(item.strip()) for item in missing_list
+    )
+    report_error = report.get("error")
+    has_error = isinstance(report_error, str) and bool(report_error.strip())
+    return has_runtime_evidence or has_missing or has_error
+
+
+def _v2_required_roles_and_paths(
+    bundle_kind: str, partial_execution: bool
+) -> tuple[frozenset[str], Mapping[str, str]]:
+    if bundle_kind == "blocked":
+        return _BLOCKED_REQUIRED_ROLES, {}
+    if partial_execution:
+        return (
+            _V2_PARTIAL_EXECUTION_REQUIRED_ROLES,
+            _V2_PARTIAL_EXECUTION_REQUIRED_PATHS,
+        )
+    return _V2_REQUIRED_ROLES[bundle_kind], _V2_REQUIRED_PATHS[bundle_kind]
+
+
+def _verify_v2_layout(
+    listed: Mapping[str, Mapping[str, Any]],
+    bundle_kind: str,
+    *,
+    partial_execution: bool = False,
+) -> None:
+    if bundle_kind not in ("execution", "campaign"):
+        # Blocked bundles do not run the build layout; keep D39's role/path
+        # guard first so a build role cannot hide at an arbitrary path.
+        _verify_v2_build_role_paths(listed)
+    for path, role in _V2_FIXED_PATH_ROLES.items():
+        entry = listed.get(path)
+        if entry is not None and entry["role"] != role:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"evidence {path} must carry the {role} role, "
+                f"not {entry['role']!r}",
+            )
+    for path, entry in listed.items():
+        role = entry["role"]
+        fixed_path = _V2_FIXED_ROLE_PATHS.get(role)
+        if fixed_path is not None and fixed_path != path:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"evidence role {role} must live at {fixed_path}, not {path}",
+            )
+        if role == "experiment_spec" and not (
+            path.startswith("experiments/") and path.endswith(".json")
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "experiment_spec evidence must live under experiments/*.json",
+            )
+
+    if bundle_kind in ("execution", "campaign"):
+        fixed_metadata = [
+            ("metadata/execution.json", "execution_metadata"),
+            ("metadata/case.json", "case_config"),
+        ]
+        if not partial_execution:
+            fixed_metadata.insert(1, ("metadata/probe.json", "probe"))
+        for path, role in fixed_metadata:
+            _v2_required_role_paths(listed, path, role)
+        _verify_v2_build_layout(
+            listed, partial_execution=partial_execution
+        )
+        # T13a's partial-build role errors keep precedence; D39 still rejects
+        # any build role left at a non-fixed path after the layout check.
+        _verify_v2_build_role_paths(listed)
+        _verify_v2_replay_layout(
+            listed,
+            bundle_kind,
+            require_complete=not partial_execution,
+        )
+
+    has_review = "review.json" in listed
+    has_admission = "admission.json" in listed
+    if bundle_kind == "execution":
+        if has_review == has_admission:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "an execution bundle must carry exactly one of "
+                "review.json or admission.json",
+            )
+    elif bundle_kind == "campaign":
+        if has_admission:
+            raise BundleError(
+                "INVALID_MANIFEST", "a campaign bundle must not carry admission.json"
+            )
+        if not has_review:
+            raise BundleError(
+                "INVALID_MANIFEST", "a campaign bundle requires review.json"
+            )
+    elif has_admission:
+        raise BundleError(
+            "INVALID_MANIFEST", "a blocked bundle must not carry admission.json"
+        )
+
+
+def _verify_v2_blocked_semantics(
+    *,
+    job_id: str,
+    plan_digest: str | None,
+    verdict: str | None,
+    manifest_reason: str | None,
+    data: Mapping[str, bytes],
+) -> None:
+    """Verify report.json, report.md and optional plan/review on v2 blocked bundles."""
+    report = _parse_json_file(data, "report.json")
+    if type(report.get("schema_version")) is not int or report.get(
+        "schema_version"
+    ) != contracts.SCHEMA_VERSION_V2:
+        raise BundleError(
+            "INVALID_MANIFEST", "report schema_version must be 2"
+        )
+    if report.get("bundle_kind") != "blocked":
+        raise BundleError(
+            "INVALID_MANIFEST", "report bundle_kind must be blocked"
+        )
+    try:
+        jsonutil.require_rfc3339(report.get("created_at"), "report.created_at")
+    except ValueError as error:
+        raise BundleError("INVALID_MANIFEST", str(error)) from error
+    if report.get("job_id") != job_id:
+        raise BundleError(
+            "INVALID_MANIFEST", "report job_id does not match manifest"
+        )
+    if report.get("plan_digest") != plan_digest:
+        raise BundleError(
+            "INVALID_MANIFEST", "report plan_digest does not match manifest"
+        )
+    report_verdict = report.get("verdict")
+    if report_verdict != "BLOCKED" or report_verdict != verdict:
+        raise BundleError(
+            "INVALID_MANIFEST", "a blocked bundle must record verdict BLOCKED"
+        )
+    if report.get("state") != "BLOCKED":
+        raise BundleError(
+            "INVALID_MANIFEST", "report state must equal report verdict"
+        )
+    report_reason = _reason_code_valid(report)
+    if manifest_reason != report_reason:
+        raise BundleError(
+            "INVALID_MANIFEST", "manifest reason_code does not match report"
+        )
+    if report_reason is None or not reason_allowed_v2("BLOCKED", report_reason):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "a blocked bundle requires an allowed BLOCKED reason_code",
+        )
+    missing = report.get("missing")
+    if not isinstance(missing, list) or not all(
+        isinstance(item, str) for item in missing
+    ):
+        raise BundleError(
+            "INVALID_MANIFEST", "report missing must be a list of strings"
+        )
+    report_error = report.get("error")
+    if report_error is not None and not isinstance(report_error, str):
+        raise BundleError(
+            "INVALID_MANIFEST", "report error must be text or null"
+        )
+    evidence_complete = report.get("evidence_complete")
+    if evidence_complete is not None and type(evidence_complete) is not bool:
+        raise BundleError(
+            "INVALID_MANIFEST", "report evidence_complete must be a boolean"
+        )
+    markdown = data.get("report.md")
+    if markdown is None:
+        raise BundleError("INVALID_MANIFEST", "report.md is missing")
+    expected_markdown = report.get("report_markdown_sha256")
+    if (
+        not isinstance(expected_markdown, str)
+        or not _SHA256_HEX.fullmatch(expected_markdown)
+    ):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "report report_markdown_sha256 is missing or invalid",
+        )
+    if _sha256(markdown) != expected_markdown:
+        raise BundleError(
+            "DIGEST_MISMATCH",
+            "report.md digest does not match report.json",
+        )
+    _verify_report_markdown(markdown, "BLOCKED", report_reason)
+    _validate_blocked_artifacts(data, plan_digest=plan_digest, report=report)
+    if plan_digest is None:
+        if report.get("review") is not None:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                "report review must be null when review.json is absent",
+            )
+        return
+    plan = _parse_json_file(data, "plan.json")
+    for field in ("case_id", "cve_id"):
+        if report.get(field) is not None and report.get(field) != plan.get(
+            field
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST", f"report {field} does not match the plan"
+            )
+
+
+def _verify_bundle_v2(
+    root_path: Path,
+    manifest: dict[str, Any],
+    manifest_bytes: bytes,
+) -> BundleVerification:
+    """Verify the v2 manifest skeleton, the blocked semantics and roles.
+
+    T10 owns dispatch, the v2 manifest header/role surface and the blocked
+    bundle semantics: blocked bundles are replayed here by
+    ``_verify_v2_blocked_semantics`` (report shape, plan/review binding and
+    markdown digest). Execution/campaign report replay is still filled in by
+    the later evidence-v2 tasks (T13/T14). The generic inventory walk and
+    digest checks are shared with v1 so path traversal, symlinks, extra/missing
+    files and digest tampering keep the same guarantees.
+
+    T13a adds one narrow partial-execution layout: a ``FAILED`` execution or an
+    ``INCONCLUSIVE`` execution whose report has no rule trace may archive only
+    the evidence that was actually produced. The fixed documents (report, plan,
+    envelope, budget, execution/case metadata) are still mandatory; build and
+    replay roles are validated whenever present, but an absent build artifact
+    or replay file is not fabricated to satisfy the full role table.
+    """
+    (
+        job_id,
+        bundle_kind,
+        plan_digest,
+        files,
+        verdict,
+        manifest_reason,
+    ) = _validate_v2_manifest_header(manifest)
+    entries = []
+    seen: set[str] = set()
+    for entry in files:
+        entries.append(_validate_entry(entry, seen, _V2_ROLE_NAMES))
+    listed = {entry["path"]: entry for entry in entries}
+    roles = {entry["role"] for entry in entries}
+    data: dict[str, bytes] | None = None
+    partial_execution = False
+    if bundle_kind in ("execution", "campaign"):
+        # The report binding and the partial decision both depend on
+        # report.json, so read the listed files once here and reuse the
+        # verified bytes below. A malformed/missing report still fails closed
+        # before any layout is accepted.
+        data = _read_listed_files(root_path, listed)
+        report = _parse_json_file(data, "report.json")
+        _verify_v2_report_verdict_binding(
+            bundle_kind, verdict, manifest_reason, report
+        )
+        if bundle_kind == "execution" and verdict in ("FAILED", "INCONCLUSIVE"):
+            partial_execution = _is_partial_execution(
+                bundle_kind, verdict, manifest_reason, report, listed
+            )
+    required_roles, required_paths = _v2_required_roles_and_paths(
+        bundle_kind, partial_execution
+    )
+    if not required_roles <= roles:
+        missing = sorted(required_roles - roles)
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "manifest is missing required roles: " + ", ".join(missing),
+        )
+
+    if bundle_kind == "blocked":
+        _require_blocked_paths(listed)
+    else:
+        _require_required_paths(listed, required_paths)
+    _verify_v2_layout(
+        listed, bundle_kind, partial_execution=partial_execution
+    )
+    if data is None:
+        data = _read_listed_files(root_path, listed)
+    _verify_v2_build_records(listed, data)
+    if bundle_kind in ("execution", "campaign"):
+        _verify_v2_provenance_rules_version(
+            manifest,
+            data,
+            listed,
+            bundle_kind=bundle_kind,
+            partial_execution=partial_execution,
+        )
+    if bundle_kind == "execution":
+        if manifest.get("reuse_origin") is not None:
+            _verify_v2_reuse_plan(manifest, data)
+        else:
+            _verify_v2_non_reuse(data, bundle_kind)
+    elif bundle_kind == "campaign":
+        _verify_v2_non_reuse(data, bundle_kind)
+        _verify_v2_campaign_crash_seeds(listed, data)
+    if bundle_kind == "blocked":
+        _verify_v2_blocked_semantics(
+            job_id=job_id,
+            plan_digest=plan_digest,
+            verdict=verdict,
+            manifest_reason=manifest_reason,
+            data=data,
+        )
 
     return BundleVerification(
         root=root_path,
@@ -2868,4 +5025,581 @@ def export_bundle(
         root=target,
         manifest=copied.manifest,
         manifest_digest=copied.manifest_digest,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Family archive index and aggregate export (D43, T12)
+# ---------------------------------------------------------------------------
+
+FAMILY_INDEX_FILENAME = "family.json"
+FAMILY_INDEX_SCHEMA_VERSION = 2
+FAMILY_INDEX_KIND = "family_index"
+MAX_FAMILY_INDEX_BYTES = 4 * 1024 * 1024
+# A round entry records the terminal job state, never an "archived" state:
+# archival lives in jobs.evidence_status and must not leak into the enum.
+# A round index entry is the terminal *job* state of a validation round.
+# ``COMPLETED`` is the campaign/family terminal introduced by D40 and is not a
+# validation-round verdict; allowing it here would let a campaign completion
+# masquerade as a round conclusion.
+_FAMILY_ROUND_STATES = frozenset(
+    {
+        "REPRODUCED",
+        "NOT_REPRODUCED",
+        "INCONCLUSIVE",
+        "BLOCKED",
+        "FAILED",
+    }
+)
+_FAMILY_INDEX_FIELDS = frozenset(
+    {
+        "schema_version",
+        "kind",
+        "family_id",
+        "state",
+        "created_at",
+        "family_approval_digest",
+        "rounds",
+        "campaign",
+        "budget",
+    }
+)
+_FAMILY_ROUND_FIELDS = frozenset(
+    {"round_no", "job_id", "plan_digest", "state", "evidence_digest"}
+)
+_FAMILY_CAMPAIGN_FIELDS = frozenset({"job_id", "bundle_digest"})
+_FAMILY_BUDGET_FIELDS = (
+    "max_total_seconds",
+    "max_fuzz_seconds",
+    "spent_seconds",
+    "spent_fuzz_seconds",
+    "remaining_seconds",
+    "remaining_fuzz_seconds",
+)
+
+
+@dataclass(frozen=True)
+class FamilyIndexInfo:
+    path: Path
+    document: dict[str, Any]
+    data: bytes
+    digest: str
+
+
+@dataclass(frozen=True)
+class FamilyExportInfo:
+    root: Path
+    family: FamilyIndexInfo
+    round_digests: dict[int, str]
+    campaign_digest: str | None
+
+    @property
+    def family_digest(self) -> str:
+        return self.family.digest
+
+
+def _family_fail(message: str) -> None:
+    raise BundleError("INVALID_MANIFEST", f"family index {message}")
+
+
+def _family_uuid(value: Any, label: str) -> str:
+    """Return ``value`` only when it is canonical lowercase provider text.
+
+    ``uuid.UUID`` accepts braces, ``urn:uuid:`` prefixes and uppercase input;
+    the family index schema requires the canonical provider representation so
+    two spellings can never name the same family under a different digest.
+    """
+    if not isinstance(value, str):
+        raise BundleError(
+            "INVALID_MANIFEST", f"family index {label} must be a UUID"
+        )
+    try:
+        parsed = uuid.UUID(value)
+    except (TypeError, ValueError, AttributeError) as error:
+        raise BundleError(
+            "INVALID_MANIFEST", f"family index {label} must be a UUID"
+        ) from error
+    if str(parsed) != value:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"family index {label} must be a canonical lowercase UUID",
+        )
+    return value
+
+
+def _family_digest(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"family index {label} must be a sha256 digest",
+        )
+    return value
+
+
+def _family_int(value: Any, label: str) -> int:
+    if type(value) is not int:
+        raise BundleError(
+            "INVALID_MANIFEST", f"family index {label} must be an integer"
+        )
+    return value
+
+
+def validate_family_index(document: Any) -> None:
+    """Validate the D43 family index (not an evidence bundle).
+
+    The schema is closed: an unknown or missing field fails closed. A round's
+    ``state`` is the terminal job state; archived status never appears here.
+    """
+    if not isinstance(document, dict):
+        _family_fail("must be a JSON object")
+    if set(document) != _FAMILY_INDEX_FIELDS:
+        missing = _FAMILY_INDEX_FIELDS - set(document)
+        unknown = set(document) - _FAMILY_INDEX_FIELDS
+        detail = []
+        if missing:
+            detail.append("missing " + ", ".join(sorted(missing)))
+        if unknown:
+            detail.append("unknown " + ", ".join(sorted(unknown)))
+        _family_fail("fields are invalid: " + "; ".join(detail))
+    if (
+        type(document["schema_version"]) is not int
+        or document["schema_version"] != FAMILY_INDEX_SCHEMA_VERSION
+    ):
+        _family_fail(f"schema_version must be integer {FAMILY_INDEX_SCHEMA_VERSION}")
+    if document["kind"] != FAMILY_INDEX_KIND:
+        _family_fail(f"kind must be {FAMILY_INDEX_KIND!r}")
+    family_id = _family_uuid(document["family_id"], "family_id")
+    if document["state"] != "COMPLETED":
+        _family_fail("state must be 'COMPLETED'")
+    created_at = document["created_at"]
+    if not isinstance(created_at, str):
+        _family_fail("created_at must be an RFC 3339 timestamp")
+    try:
+        normalized = jsonutil.require_rfc3339(created_at, "family index created_at")
+    except ValueError as error:
+        _family_fail(str(error))
+    if normalized != created_at:
+        _family_fail("created_at must be a UTC 'Z' RFC 3339 timestamp")
+    _family_digest(
+        document["family_approval_digest"], "family_approval_digest"
+    )
+
+    rounds = document["rounds"]
+    if not isinstance(rounds, list):
+        _family_fail("rounds must be a list")
+    previous_round = 0
+    seen_jobs: set[str] = set()
+    for position, entry in enumerate(rounds):
+        label = f"rounds[{position}]"
+        if not isinstance(entry, dict) or set(entry) != _FAMILY_ROUND_FIELDS:
+            _family_fail(f"{label} fields are invalid")
+        round_no = entry["round_no"]
+        if type(round_no) is not int or round_no < 1:
+            _family_fail(f"{label}.round_no must be a positive integer")
+        if round_no <= previous_round:
+            _family_fail("rounds must be strictly ascending by round_no")
+        previous_round = round_no
+        job_id = _family_uuid(entry["job_id"], f"{label}.job_id")
+        if job_id in seen_jobs:
+            _family_fail(f"{label}.job_id is duplicated")
+        seen_jobs.add(job_id)
+        _family_digest(entry["plan_digest"], f"{label}.plan_digest")
+        state = entry["state"]
+        if not isinstance(state, str) or state not in _FAMILY_ROUND_STATES:
+            _family_fail(f"{label}.state is not a terminal job state")
+        _family_digest(entry["evidence_digest"], f"{label}.evidence_digest")
+
+    campaign = document["campaign"]
+    campaign_job_id: str | None = None
+    if campaign is not None:
+        if not isinstance(campaign, dict) or set(campaign) != _FAMILY_CAMPAIGN_FIELDS:
+            _family_fail("campaign fields are invalid")
+        campaign_job_id = _family_uuid(campaign["job_id"], "campaign.job_id")
+        _family_digest(campaign["bundle_digest"], "campaign.bundle_digest")
+    if campaign is None and not rounds:
+        _family_fail("a fixed family must contain at least one round")
+    if family_id in seen_jobs or (
+        campaign_job_id is not None
+        and (campaign_job_id == family_id or campaign_job_id in seen_jobs)
+    ):
+        _family_fail(
+            "family_id, campaign.job_id and rounds[].job_id must be distinct"
+        )
+
+    budget = document["budget"]
+    if not isinstance(budget, dict) or set(budget) != set(_FAMILY_BUDGET_FIELDS):
+        _family_fail("budget fields are invalid")
+    values = {
+        field: _family_int(budget[field], f"budget.{field}")
+        for field in _FAMILY_BUDGET_FIELDS
+    }
+    max_total = values["max_total_seconds"]
+    max_fuzz = values["max_fuzz_seconds"]
+    spent = values["spent_seconds"]
+    spent_fuzz = values["spent_fuzz_seconds"]
+    remaining = values["remaining_seconds"]
+    remaining_fuzz = values["remaining_fuzz_seconds"]
+    if max_total <= 0:
+        _family_fail("budget.max_total_seconds must be positive")
+    if not 0 <= max_fuzz <= max_total:
+        _family_fail("budget.max_fuzz_seconds must be within max_total_seconds")
+    if spent < 0 or spent_fuzz < 0 or spent_fuzz > spent:
+        _family_fail("budget spent fields are invalid")
+    if not 0 <= remaining <= max_total or not 0 <= remaining_fuzz <= max_fuzz:
+        _family_fail("budget remaining fields are invalid")
+    if spent + remaining != max_total or spent_fuzz + remaining_fuzz != max_fuzz:
+        _family_fail("budget does not reconcile with the ledger")
+
+
+def build_family_index(
+    *,
+    family_id: Any,
+    created_at: str,
+    family_approval_digest: str,
+    rounds: Any,
+    campaign: Mapping[str, Any] | None,
+    budget: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Assemble and validate one D43 family index document."""
+    entries = []
+    try:
+        for entry in rounds:
+            entries.append(
+                {
+                    "round_no": entry["round_no"],
+                    "job_id": str(entry["job_id"]),
+                    "plan_digest": entry["plan_digest"],
+                    "state": entry["state"],
+                    "evidence_digest": entry["evidence_digest"],
+                }
+            )
+    except (KeyError, TypeError) as error:
+        raise BundleError(
+            "INVALID_MANIFEST", "family index round input is incomplete"
+        ) from error
+    entries.sort(key=lambda entry: entry["round_no"])
+    campaign_document: dict[str, Any] | None = None
+    if campaign is not None:
+        try:
+            campaign_document = {
+                "job_id": str(campaign["job_id"]),
+                "bundle_digest": campaign["bundle_digest"],
+            }
+        except (KeyError, TypeError) as error:
+            raise BundleError(
+                "INVALID_MANIFEST", "family index campaign input is incomplete"
+            ) from error
+    budget_document = {field: budget[field] for field in _FAMILY_BUDGET_FIELDS}
+    document = {
+        "schema_version": FAMILY_INDEX_SCHEMA_VERSION,
+        "kind": FAMILY_INDEX_KIND,
+        "family_id": str(family_id),
+        "state": "COMPLETED",
+        "created_at": created_at,
+        "family_approval_digest": family_approval_digest,
+        "rounds": entries,
+        "campaign": campaign_document,
+        "budget": budget_document,
+    }
+    validate_family_index(document)
+    return document
+
+
+def canonical_family_index_bytes(document: Any) -> bytes:
+    validate_family_index(document)
+    return jsonutil.canonical_bytes(document) + b"\n"
+
+
+def _read_family_index(path: Path | str) -> tuple[dict[str, Any], bytes]:
+    family_path = Path(path)
+    if family_path.is_symlink():
+        raise BundleError("SYMLINK", "family index must not be a symlink")
+    try:
+        data = family_path.read_bytes()
+    except FileNotFoundError as error:
+        raise BundleError(
+            "INVALID_MANIFEST", "family index is missing"
+        ) from error
+    except OSError as error:
+        raise BundleError(
+            "EVIDENCE_NOT_AVAILABLE", f"family index cannot be read: {error}"
+        ) from error
+    if len(data) > MAX_FAMILY_INDEX_BYTES:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"family index exceeds {MAX_FAMILY_INDEX_BYTES} bytes",
+        )
+    try:
+        document = jsonutil.loads_strict(data)
+    except jsonutil.StrictJsonError as error:
+        raise BundleError(
+            "INVALID_MANIFEST", f"family index is not strict JSON: {error}"
+        ) from error
+    validate_family_index(document)
+    if canonical_family_index_bytes(document) != data:
+        raise BundleError(
+            "INVALID_MANIFEST", "family index bytes are not canonical"
+        )
+    return document, data
+
+
+def _atomic_write_family_index(
+    path: Path, data: bytes, *, file_mode: int
+) -> None:
+    parent = path.parent
+    try:
+        parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    except OSError as error:
+        raise BundleError(
+            "EVIDENCE_WRITE_FAILED", f"cannot create family evidence root: {error}"
+        ) from error
+    if parent.is_symlink():
+        raise BundleError("SYMLINK", "family evidence root must not be a symlink")
+    temporary = parent / f".{path.name}.tmp-{uuid.uuid4().hex}"
+    try:
+        with open(temporary, "xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, file_mode)
+        os.replace(temporary, path)
+        try:
+            directory = os.open(parent, os.O_RDONLY)
+        except OSError:
+            directory = None
+        if directory is not None:
+            try:
+                os.fsync(directory)
+            except OSError:
+                pass
+            finally:
+                os.close(directory)
+    except OSError as error:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise BundleError(
+            "EVIDENCE_WRITE_FAILED", f"cannot write family index: {error}"
+        ) from error
+
+
+def load_family_index(path: Path | str) -> FamilyIndexInfo:
+    family_path = Path(path)
+    document, data = _read_family_index(family_path)
+    return FamilyIndexInfo(
+        path=family_path,
+        document=document,
+        data=data,
+        digest="sha256:" + hashlib.sha256(data).hexdigest(),
+    )
+
+
+def finalize_family_index(
+    path: Path | str,
+    document: Mapping[str, Any] | None = None,
+    *,
+    expected_digest: str | None = None,
+    complete: Callable[[str, str], None] | None = None,
+    replace_unprotected: bool = False,
+    file_mode: int = 0o444,
+) -> FamilyIndexInfo:
+    """Ensure ``family.json`` exists and only then compute its digest.
+
+    The existing file always wins, so a crash after the atomic write but before
+    ``complete_family`` replays the same bytes instead of rewriting them with a
+    new ``created_at``. When a rebuilt document is supplied, every field except
+    the archive timestamp must still match the existing index; a stale or
+    tampered file fails closed.
+
+    ``replace_unprotected`` is only for a family that is still ``AGGREGATING``
+    and has no database evidence pointer: a leftover ``family.json`` from an
+    aborted attempt (for example with an older approval digest) is an orphan,
+    not the authoritative index, so it may be atomically replaced. A completed
+    family always passes ``False`` and can never be overwritten.
+    ``complete`` is invoked only after validation and digest computation
+    succeed.
+    """
+    family_path = Path(path)
+    if family_path.name != FAMILY_INDEX_FILENAME:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"family index basename must be {FAMILY_INDEX_FILENAME}",
+        )
+    candidate: bytes | None = None
+    candidate_document: dict[str, Any] | None = None
+    if document is not None:
+        validate_family_index(document)
+        candidate_document = dict(document)
+        candidate = canonical_family_index_bytes(candidate_document)
+
+    if family_path.exists() or family_path.is_symlink():
+        existing = load_family_index(family_path)
+        replaced = False
+        if candidate_document is not None and candidate is not None:
+            mismatch = [
+                field
+                for field in _FAMILY_INDEX_FIELDS - {"created_at"}
+                if existing.document[field] != candidate_document[field]
+            ]
+            if mismatch:
+                if not replace_unprotected:
+                    _family_fail(
+                        f"existing {mismatch[0]} does not match the rebuilt index"
+                    )
+                _atomic_write_family_index(
+                    family_path, candidate, file_mode=file_mode
+                )
+                replaced = True
+            elif existing.document["state"] != "COMPLETED":
+                _family_fail("existing state must be 'COMPLETED'")
+        if replaced:
+            info = FamilyIndexInfo(
+                path=family_path,
+                document=candidate_document,
+                data=candidate,
+                digest="sha256:" + hashlib.sha256(candidate).hexdigest(),
+            )
+        else:
+            info = existing
+    else:
+        if candidate is None or candidate_document is None:
+            raise BundleError("INVALID_MANIFEST", "family index is missing")
+        _atomic_write_family_index(family_path, candidate, file_mode=file_mode)
+        info = FamilyIndexInfo(
+            path=family_path,
+            document=candidate_document,
+            data=candidate,
+            digest="sha256:" + hashlib.sha256(candidate).hexdigest(),
+        )
+
+    if expected_digest is not None and info.digest != expected_digest:
+        raise BundleError(
+            "DIGEST_MISMATCH", "family index digest does not match the trusted record"
+        )
+    if complete is not None:
+        complete(str(family_path), info.digest)
+    return info
+
+
+def export_family(
+    family_index: Path | str,
+    destination: Path | str,
+    *,
+    campaign_source: Path | str | None = None,
+    rounds: Any = (),
+    expected_family_digest: str | None = None,
+    dir_mode: int = 0o755,
+    file_mode: int = 0o644,
+) -> FamilyExportInfo:
+    """Aggregate-export a family without rewriting any bundle manifest.
+
+    Layout is fixed by interface §9: ``family.json``, ``campaign/`` and
+    ``rounds/<round_no>/``. Every round and the campaign are copied through
+    :func:`export_bundle`, so each directory stays an independently verifiable
+    bundle with the archived manifest bytes.
+    """
+    family = load_family_index(family_index)
+    if expected_family_digest is not None and (
+        family.digest != expected_family_digest
+    ):
+        raise BundleError(
+            "DIGEST_MISMATCH",
+            "the archived family index digest does not match the trusted record",
+        )
+    index = family.document
+    round_sources: dict[int, Path] = {}
+    try:
+        for round_no, source in rounds:
+            if type(round_no) is not int:
+                raise BundleError(
+                    "INVALID_MANIFEST", "family export round_no must be an integer"
+                )
+            if round_no in round_sources:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"family export round_no {round_no} is duplicated",
+                )
+            round_sources[round_no] = Path(source)
+    except (TypeError, ValueError) as error:
+        raise BundleError(
+            "INVALID_MANIFEST", "family export rounds must be (round_no, source) pairs"
+        ) from error
+    index_rounds = {entry["round_no"]: entry for entry in index["rounds"]}
+    if set(round_sources) != set(index_rounds):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "family export round sources do not match the family index",
+        )
+    campaign_entry = index["campaign"]
+    if (campaign_entry is None) != (campaign_source is None):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "family export campaign source does not match the family index",
+        )
+
+    target = Path(destination)
+    if target.is_symlink():
+        raise BundleError("EXPORT_TARGET_NOT_EMPTY", "export target is a symlink")
+    if target.exists():
+        if not target.is_dir():
+            raise BundleError(
+                "EXPORT_TARGET_NOT_EMPTY", "export target is not a directory"
+            )
+        if any(target.iterdir()):
+            raise BundleError("EXPORT_TARGET_NOT_EMPTY", "export target is not empty")
+    try:
+        target_resolved = target.resolve()
+        family_resolved = family.path.parent.resolve()
+        if (
+            target_resolved == family_resolved
+            or family_resolved in target_resolved.parents
+        ):
+            raise BundleError(
+                "EXPORT_TARGET_NOT_EMPTY", "export target must be outside the family index"
+            )
+    except OSError as error:
+        raise BundleError("EXPORT_TARGET_NOT_EMPTY", str(error)) from error
+
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    temporary = parent / f".{target.name}.export-{uuid.uuid4().hex}"
+    temporary.mkdir(mode=dir_mode)
+    temporary.chmod(dir_mode)
+    round_digests: dict[int, str] = {}
+    campaign_digest: str | None = None
+    try:
+        (temporary / FAMILY_INDEX_FILENAME).write_bytes(family.data)
+        (temporary / FAMILY_INDEX_FILENAME).chmod(file_mode)
+        for round_no in sorted(round_sources):
+            exported = export_bundle(
+                round_sources[round_no],
+                temporary / "rounds" / str(round_no),
+                expected_manifest_digest=index_rounds[round_no]["evidence_digest"],
+                dir_mode=dir_mode,
+                file_mode=file_mode,
+            )
+            round_digests[round_no] = exported.manifest_digest
+        if campaign_source is not None and campaign_entry is not None:
+            exported = export_bundle(
+                campaign_source,
+                temporary / "campaign",
+                expected_manifest_digest=campaign_entry["bundle_digest"],
+                dir_mode=dir_mode,
+                file_mode=file_mode,
+            )
+            campaign_digest = exported.manifest_digest
+        if (temporary / FAMILY_INDEX_FILENAME).read_bytes() != family.data:
+            raise BundleError("DIGEST_MISMATCH", "export rewrote the family index")
+        if target.exists():
+            target.rmdir()
+        temporary.rename(target)
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+    return FamilyExportInfo(
+        root=target,
+        family=family,
+        round_digests=round_digests,
+        campaign_digest=campaign_digest,
     )
