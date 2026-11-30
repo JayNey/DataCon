@@ -53,6 +53,44 @@ class PlanConflict(StateError):
     """A different plan was already frozen for this job."""
 
 
+class RegistryMaterialError(StateError):
+    """The case registry re-read inside a state operation failed on its material.
+
+    It keeps the registry's own §10 ``reason_code`` and ``sub_reason`` (for
+    example ``MATERIAL_MISSING``/``SNAPSHOT_MISSING``) so a caller can end the
+    job with that class instead of rewriting it as ``POLICY_DENIED``
+    (P2 #73 R3-S1). It is a ``StateError``, so a caller that does not
+    distinguish it still refuses the operation.
+    """
+
+    def __init__(self, context: str, error: case_registry.CaseConfigurationError):
+        super().__init__(f"{context}: {error.message}")
+        self.reason_code = error.reason_code
+        self.sub_reason = error.sub_reason
+        self.message = error.message
+
+
+class RegistryTransientError(StateError):
+    """A transient I/O error re-reading case material; the operation may retry.
+
+    Raised (from ``TransientCaseError``) before anything is written, so the
+    surrounding transaction rolls back and leaves no partial state.
+    """
+
+    def __init__(self, context: str, error: case_registry.CaseConfigurationError):
+        super().__init__(f"{context}: {error.message}")
+        self.reason_code = error.reason_code
+        self.message = error.message
+
+
+def _registry_error(
+    context: str, error: case_registry.CaseConfigurationError
+) -> StateError:
+    if isinstance(error, case_registry.TransientCaseError):
+        return RegistryTransientError(context, error)
+    return RegistryMaterialError(context, error)
+
+
 @dataclass(frozen=True)
 class ReviewOutcome:
     status: str
@@ -262,10 +300,10 @@ def claim_next(
     ``v2_worker_scope`` (T12 B, P2 B6) narrows a v2 claim to what
     ``workflow.run_worker`` can finish for a v2 row: execution
     (READY/RUNNING/ARCHIVING), synchronization (unsynced READY/BLOCKED or
-    AWAITING_REVIEW) and an expired review window. v2 rows in QUEUED,
-    PREPARING or an open AWAITING_REVIEW window belong to the v2 preparation
-    entry and are left untouched instead of being claimed and released in a
-    loop.
+    AWAITING_REVIEW), an expired review window and the guided campaign
+    preparation (QUEUED/PREPARING campaign children). Other v2 rows in
+    QUEUED/PREPARING and any open AWAITING_REVIEW window are left untouched
+    instead of being claimed and released in a loop.
     """
     if not isinstance(worker_id, str) or not worker_id.strip():
         raise StateError("worker_id must be non-empty")
@@ -344,7 +382,8 @@ def claim_next(
     v2_scope_clause = ""
     if job_contract_version == 2 and v2_worker_scope:
         v2_scope_clause = """
-              AND state NOT IN ('QUEUED', 'PREPARING')
+              AND NOT (state IN ('QUEUED', 'PREPARING')
+                       AND job_kind IS DISTINCT FROM 'campaign')
               AND NOT (
                   state = 'AWAITING_REVIEW'
                   AND workflow_synced = true
@@ -613,8 +652,13 @@ def freeze_plan(
     plan_digest: str,
     summary: dict[str, Any],
     envelope: Mapping[str, Any] | None = None,
+    case_root: str | None = None,
 ) -> bool:
     """Freeze one plan unless the database clock says preparation expired.
+
+    ``case_root`` names the case registry the caller built the plan and the
+    envelope from; the ceiling and BuildSpec checks below read the same one
+    (``None`` keeps the default registry for existing callers).
 
     The review window is computed from the database clock inside this
     transaction, so a skewed worker process clock cannot lengthen or shorten
@@ -795,8 +839,10 @@ def freeze_plan(
             # never authorized.
             _assert_envelope_not_expanded(normalized_envelope, job["request"])
             _assert_envelope_within_case_registry(
-                normalized_envelope, job["request"]
+                normalized_envelope, job["request"], case_root=case_root
             )
+            if job.get("job_kind") == "campaign":
+                _assert_registered_build_spec(plan, case_root=case_root)
         elif envelope is not None:
             raise StateError("only the first plan may freeze an envelope")
         if job["state"] not in ("PREPARING", "AWAITING_REVIEW"):
@@ -1312,6 +1358,72 @@ def unadmitted_round_children(
     return [dict(row) for row in rows]
 
 
+def unarchived_blocked_families(dsn: str) -> list[dict[str, Any]]:
+    """v2 families that ended BLOCKED without their blocked bundle."""
+    with _connect(dsn) as connection:
+        return [
+            dict(row)
+            for row in connection.execute(
+                "SELECT job_id, generation, reason_code, last_error FROM jobs "
+                "WHERE job_contract_version = 2 AND job_kind = 'family' "
+                "AND state = 'BLOCKED' AND evidence_status IS NULL "
+                "ORDER BY submitted_at, job_id"
+            ).fetchall()
+        ]
+
+
+def settle_archived_blocked_family(dsn: str, job_id: UUID) -> bool:
+    """Mark an archived BLOCKED v2 family synchronized, without a lease (R5-S4).
+
+    Only a family that is ``BLOCKED`` with its blocked bundle archived,
+    still ``workflow_synced=false`` and not leased (or whose lease expired)
+    is updated; it then leaves the D38 drain set. Idempotent.
+    """
+    with _connect(dsn) as connection:
+        updated = connection.execute(
+            "UPDATE jobs SET workflow_synced = true, lease_owner = NULL, "
+            "lease_expires_at = NULL, state_version = state_version + 1, "
+            "updated_at = clock_timestamp() "
+            "WHERE job_id = %s AND job_contract_version = 2 "
+            "AND job_kind = 'family' AND state = 'BLOCKED' "
+            "AND evidence_status = 'archived' AND workflow_synced = false "
+            "AND (lease_expires_at IS NULL "
+            "OR lease_expires_at <= clock_timestamp()) "
+            "RETURNING generation",
+            (job_id,),
+        ).fetchone()
+        if updated is None:
+            return False
+        _audit(
+            connection,
+            job_id,
+            "workflow_synchronized",
+            attempt_no=None,
+            detail={"generation": updated["generation"], "by": "family_archive"},
+        )
+        return True
+
+
+def unarchived_blocked_campaign_children(dsn: str) -> list[dict[str, Any]]:
+    """BLOCKED v2 campaigns without a blocked bundle whose lease expired (R5-S3).
+
+    A campaign blocked before its first approval (prepare or freeze) whose
+    ``record_blocked`` failed keeps ``evidence_status IS NULL``; the worker
+    archives it before ``converge_families``.
+    """
+    with _connect(dsn) as connection:
+        rows = connection.execute(
+            "SELECT job_id, family_id, reason_code, last_error, generation "
+            "FROM jobs "
+            "WHERE job_contract_version = 2 AND job_kind = 'campaign' "
+            "AND state = 'BLOCKED' AND evidence_status IS NULL "
+            "AND (lease_expires_at IS NULL "
+            "OR lease_expires_at <= clock_timestamp()) "
+            "ORDER BY updated_at, job_id"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def unarchived_blocked_round_children(dsn: str) -> list[dict[str, Any]]:
     """List BLOCKED v2 rounds with a frozen plan whose blocked bundle was not archived (B4).
 
@@ -1728,6 +1840,7 @@ def block_job(
     message: str,
     state: str = "BLOCKED",
     event_type: str = "blocked",
+    audit_detail: Mapping[str, Any] | None = None,
 ) -> None:
     with _connect(dsn) as connection:
         _locked_job(connection, job_id, generation=generation)
@@ -1749,7 +1862,11 @@ def block_job(
             event_type,
             stage="blocked",
             reason_code=reason_code,
-            detail={"message": _truncate(message), "generation": generation},
+            detail={
+                **{str(key): value for key, value in (audit_detail or {}).items()},
+                "message": _truncate(message),
+                "generation": generation,
+            },
         )
 
 
@@ -1975,6 +2092,58 @@ def record_attempt(
             ),
         )
         return cursor.rowcount > 0
+
+
+def close_abandoned_attempts(
+    dsn: str,
+    job_id: UUID,
+    *,
+    generation: int,
+    stage: str,
+    step_key: str,
+) -> int:
+    """Close ``started`` rows that an earlier generation left open (R5-S2).
+
+    A re-entry under ``generation`` owns the job; an attempt an older
+    generation started and never closed (its worker lost the lease or the
+    terminal write failed) is closed as ``infra_error`` with
+    ``result.abandoned = true``, so the attempt bound counts it once and no
+    ``started`` row survives. Only unbudgeted rows are touched (a budgeted
+    step's ``started`` row belongs to ``recover_uncharged_attempts``).
+    Returns the number of rows closed; nothing is written without the lease.
+    """
+    with _connect(dsn) as connection:
+        job = connection.execute(
+            "SELECT generation, lease_expires_at FROM jobs "
+            "WHERE job_id = %s FOR UPDATE",
+            (job_id,),
+        ).fetchone()
+        if job is None:
+            return 0
+        db_now = connection.execute(
+            "SELECT clock_timestamp() AS db_now"
+        ).fetchone()["db_now"]
+        if (
+            job["generation"] != generation
+            or job["lease_expires_at"] is None
+            or job["lease_expires_at"] <= db_now
+        ):
+            return 0
+        cursor = connection.execute(
+            "UPDATE attempts SET status = 'infra_error', "
+            "result = %s, finished_at = clock_timestamp() "
+            "WHERE job_id = %s AND stage = %s AND step_key = %s "
+            "AND status = 'started' AND generation < %s "
+            "AND (result IS NULL OR NOT (result ? 'budget'))",
+            (
+                Jsonb({"error": "abandoned", "abandoned": True}),
+                job_id,
+                stage,
+                step_key,
+                generation,
+            ),
+        )
+        return cursor.rowcount
 
 
 def analysis_progress(
@@ -2717,8 +2886,33 @@ def _request_execute_seconds(request: Any) -> int:
     return execute_seconds
 
 
+def _assert_registered_build_spec(
+    plan: Mapping[str, Any], *, case_root: str | None
+) -> None:
+    """A v2 campaign first plan takes its BuildSpec verbatim from the registry.
+
+    The case registry's ``cases.<case_id>.build_spec`` is the only source
+    (delta §5 改9 增补); ``build_recipe_digest`` must be its canonical digest.
+    """
+    try:
+        case = case_registry.load_registry(case_root).case_for_v2(
+            str(plan.get("case_id"))
+        )
+    except case_registry.CaseConfigurationError as error:
+        # P2 #73 R3-S1: .case() re-reads the advisory snapshot, so a transient
+        # I/O error stays retryable and a snapshot fault keeps its §10 class.
+        raise _registry_error("the case registry is unavailable", error) from error
+    registered = case.entry.get("build_spec")
+    if not isinstance(registered, Mapping):
+        raise StateError("the case registry declares no reviewed build_spec")
+    if plan.get("build_spec") != registered:
+        raise StateError("plan build_spec is not the registered case build_spec")
+    if plan.get("build_recipe_digest") != jsonutil.digest_json(dict(registered)):
+        raise StateError("plan build_recipe_digest does not match the registered build_spec")
+
+
 def _assert_envelope_within_case_registry(
-    envelope: dict[str, Any], request: Any
+    envelope: dict[str, Any], request: Any, *, case_root: str | None = None
 ) -> None:
     """Reject an envelope that widens the registered case ceilings.
 
@@ -2731,11 +2925,9 @@ def _assert_envelope_within_case_registry(
     if not isinstance(case_id, str) or not case_id:
         raise StateError("family request does not name a registered case")
     try:
-        ceilings = case_registry.load_registry().exploration_ceilings(case_id)
+        ceilings = case_registry.load_registry(case_root).exploration_ceilings(case_id)
     except case_registry.CaseConfigurationError as error:
-        raise StateError(
-            f"case registry ceilings are unavailable: {error.message}"
-        ) from error
+        raise _registry_error("case registry ceilings are unavailable", error) from error
 
     families = ceilings.get("allowed_mutation_families")
     if isinstance(families, list):
@@ -6630,7 +6822,13 @@ def _family_terminal_state(child: Mapping[str, Any]) -> tuple[str, str]:
         fallback = "INVALID_STATE"
     else:
         family_state = "FAILED"
-        allowed = verdict.V2_FAILED_REASONS
+        # ANALYSIS_ERROR is the existing job reason of a failed preparation:
+        # security-design-delta.md (model outlet: "当前分析标记为
+        # ANALYSIS_ERROR") and the v1 prepare node's FAILED/ANALYSIS_ERROR
+        # (workflow.py). A family whose first plan could not be analysed ends
+        # with it; no bundle carries it, so the evidence reason sets and the
+        # §10 top-level codes are unchanged (interface-contract-delta §10).
+        allowed = verdict.V2_FAILED_REASONS | {"ANALYSIS_ERROR"}
         fallback = "EVIDENCE_WRITE_FAILED"
     reason = child["reason_code"]
     if not isinstance(reason, str) or reason not in allowed:
@@ -7103,13 +7301,14 @@ def archive_family(
                 if not children:
                     raise StateError("family has no children")
                 approval = _family_approval_chain_tail(connection, family_id)
+                # A family whose first plan never got a human approval has
+                # no ledger yet (P2 #73 B1). Its terminal child is decided
+                # first; only an index-writing archive needs the ledger.
                 ledger = connection.execute(
                     "SELECT " + _BUDGET_LEDGER_COLUMNS +
                     " FROM budget_ledger WHERE family_id = %s",
                     (family_id,),
                 ).fetchone()
-                if ledger is None:
-                    raise StateError("budget ledger does not exist")
                 charges = connection.execute(
                     "SELECT seconds, fuzz_seconds FROM budget_charges "
                     "WHERE family_id = %s",
@@ -7153,6 +7352,8 @@ def archive_family(
                         family_state=disposition[1],
                         reason_code=disposition[2],
                     )
+                if ledger is None:
+                    raise StateError("budget ledger does not exist")
                 db_now = connection.execute(
                     "SELECT clock_timestamp() AS db_now"
                 ).fetchone()["db_now"]
@@ -7289,11 +7490,17 @@ def _converge_family_without_index(
 ) -> bool:
     """End a family as BLOCKED/FAILED when its index can never be built.
 
-    The row is moved out of ``AGGREGATING`` with ``workflow_synced=true`` so it
-    is neither re-selected by ``converge_families`` nor left in the v2 rollback
-    drain set. Exactly one audit event records why.
+    The row is moved out of ``AGGREGATING`` so ``converge_families`` never
+    re-selects it. A ``FAILED`` family has no archive pointer to wait for and
+    is ``workflow_synced=true`` at once. A ``BLOCKED`` family still needs its
+    blocked bundle, written in another transaction: it stays
+    ``workflow_synced=false`` (inside the D38 drain set ``BLOCKED AND
+    workflow_synced=false``) until ``recover_unarchived_blocked_families`` or
+    the claim path has archived it (P2 #73 R5-S4). Exactly one audit event
+    records why.
     """
     stage = "blocked" if family_state == "BLOCKED" else "failed"
+    synced = family_state != "BLOCKED"
     with _connect(dsn) as connection:
         with connection.transaction():
             family = connection.execute(
@@ -7323,7 +7530,7 @@ def _converge_family_without_index(
                 "UPDATE jobs SET state = %s, stage = %s, reason_code = %s, "
                 "last_error = %s, evidence_status = NULL, evidence_path = NULL, "
                 "evidence_digest = NULL, verdict = NULL, verdict_reason = NULL, "
-                "workflow_synced = true, state_version = state_version + 1, "
+                "workflow_synced = %s, state_version = state_version + 1, "
                 "updated_at = clock_timestamp() "
                 "WHERE job_id = %s AND state = 'AGGREGATING' RETURNING job_id",
                 (
@@ -7331,6 +7538,7 @@ def _converge_family_without_index(
                     stage,
                     reason_code,
                     _truncate(message),
+                    synced,
                     family_id,
                 ),
             ).fetchone()

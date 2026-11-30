@@ -34,10 +34,9 @@ from test_build_spec_execution import (  # noqa: E402
     _configure_isolated_roots,
 )
 from test_fuzz import (  # noqa: E402
+    FIXTURE_SHELL_FACE,
     _Clock,
     _FakeCampaignSandbox,
-    _cmake_compile_commands_bytes,
-    FACE_FLAGS,
     guided_campaign_plan,
 )
 
@@ -1800,11 +1799,8 @@ def _install_fake_campaign_sandbox(monkeypatch, plan, *, crashes, fixed_candidat
             fixed_candidate_stdout=fixed_candidate_stdout,
             image_digest=plan["image_digest"],
             build_recipe_digest=plan["build_recipe_digest"],
-            faces={
-                version: _cmake_compile_commands_bytes(flags=list(FACE_FLAGS))
-                for version in ("vulnerable", "fixed")
-            },
-            face_name="compile_commands.json",
+            faces={version: FIXTURE_SHELL_FACE for version in ("vulnerable", "fixed")},
+            face_name="shell-face.log",
         )
         created.append(sandbox)
         return sandbox

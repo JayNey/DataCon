@@ -159,6 +159,16 @@ def _write_v2_bundle(
     envelope_bytes = jsonutil.canonical_bytes(envelope) + b"\n"
 
     plan["envelope_digest"] = envelope_digest
+    case_document: dict[str, Any] = {"case_id": plan["case_id"]}
+    if bundle_kind == "campaign":
+        # P2 #73 R5-B3: a campaign bundle binds metadata/case.json to
+        # plan.case_config_digest and its registry build_spec to the plan's.
+        case_config = {
+            "case_id": plan["case_id"],
+            "registry_entry": {"build_spec": plan["build_spec"]},
+        }
+        plan["case_config_digest"] = jsonutil.digest_json(case_config)
+        case_document = {"case_config": case_config}
     plan_digest = contracts.plan_digest(plan)
     plan_bytes = jsonutil.canonical_bytes(plan) + b"\n"
 
@@ -280,7 +290,7 @@ def _write_v2_bundle(
         ),
         "metadata/case.json": (
             "case_config",
-            jsonutil.canonical_bytes({"case_id": plan["case_id"]}) + b"\n",
+            jsonutil.canonical_bytes(case_document) + b"\n",
         ),
     }
 
