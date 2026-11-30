@@ -963,3 +963,53 @@ def test_shell_build_spec_without_a_review_face_blocks_build_provenance_missing(
     )
     assert report["reason_code"] == "BUILD_PROVENANCE_MISSING"
     _settled(isolated_database, family_id, campaign_id, worker)
+
+
+def test_deterministic_block_survives_transient_db_errors_on_its_terminal_write(
+    isolated_database, tmp_path, monkeypatch
+):
+    """P2 #73 R5-S2: a deterministic block is replayed, never re-analysed.
+
+    No registered build_spec is POLICY_DENIED. When block_job hits a transient
+    OperationalError twice, the re-entries replay the recorded terminal
+    outcome instead of analysing again, so the outcome is not rewritten into
+    FAILED/ANALYSIS_ERROR by the attempt bound and no attempt stays started.
+    ac8745f: both FAILED/ANALYSIS_ERROR, attempts [(1,'started'),(2,'started')].
+    """
+    import psycopg
+
+    root = _case_root_copy(
+        tmp_path, lambda doc: doc["cases"]["fixture-c-parser"].pop("build_spec")
+    )
+    run_root, root = _env(tmp_path, monkeypatch, root)
+    family_id, campaign_id = _submit(isolated_database, _raw_request())
+    calls = _count_analyses(monkeypatch)
+    real_block = workflow.state_store.block_job
+    failures = []
+
+    def _flaky_block(dsn, job_id, **kwargs):
+        if str(job_id) == str(campaign_id) and len(failures) < 2:
+            failures.append(1)
+            raise psycopg.OperationalError("connection reset")
+        return real_block(dsn, job_id, **kwargs)
+
+    monkeypatch.setattr(workflow.state_store, "block_job", _flaky_block)
+    worker = _worker_for(isolated_database, run_root, root, lease_seconds=1)
+    for _ in range(4):
+        worker()
+        if state.load_job(isolated_database.dsn, campaign_id)["state"] != "PREPARING":
+            break
+        time.sleep(1.1)
+    worker()
+    assert len(failures) == 2, failures
+    _assert_blocked_together(
+        isolated_database, family_id, campaign_id, "POLICY_DENIED", worker
+    )
+    assert len(calls) == 1, calls
+    attempts = isolated_database.connection.execute(
+        "SELECT attempt_no, status FROM attempts WHERE job_id = %s "
+        "AND stage = 'prepare' AND step_key = 'v2.campaign.analysis' "
+        "ORDER BY generation, attempt_no",
+        (campaign_id,),
+    ).fetchall()
+    assert all(row[1] != "started" for row in attempts), attempts

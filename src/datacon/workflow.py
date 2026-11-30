@@ -1645,9 +1645,40 @@ def _prepare_v2_campaign_steps(
         state_store.ensure_awaiting_review(dsn, job_id, generation=generation)
         return _awaiting()
 
+    # P2 #73 R5-S2: an attempt left ``started`` by an interrupted earlier
+    # generation is closed as an infrastructure error, so it is counted once
+    # and never stays open.
+    state_store.close_abandoned_attempts(
+        dsn,
+        job_id,
+        generation=generation,
+        stage="prepare",
+        step_key=V2_PREPARE_STEP,
+    )
     history = state_store.attempts_for_step_across_generations(
         dsn, job_id, stage="prepare", step_key=V2_PREPARE_STEP
     )
+    # A deterministic outcome closed before its terminal write is replayed
+    # as is: no second analysis, no attempt charged, no FAILED rewrite.
+    recorded = next(
+        (
+            row["result"]
+            for row in history
+            if row["status"] == "completed" and _is_terminal_outcome(row.get("result"))
+        ),
+        None,
+    )
+    if recorded is not None:
+        return _terminal(
+            recorded["state"],
+            recorded["reason_code"],
+            recorded["message"],
+            audit_detail=(
+                {"sub_reason": recorded["sub_reason"]}
+                if recorded.get("sub_reason")
+                else None
+            ),
+        )
     draft = next(
         (
             row["result"]
@@ -1656,7 +1687,36 @@ def _prepare_v2_campaign_steps(
         ),
         None,
     )
-    attempts_used = len(history)
+    attempts_used = sum(
+        1 for row in history if row["status"] in ("infra_error", "completed")
+    )
+
+    def _deterministic(
+        attempt_no: int, reason: str, message: str, sub_reason: str | None = None
+    ) -> dict[str, Any]:
+        """Close the attempt with its outcome, then write the terminal."""
+        state_store.record_attempt(
+            dsn,
+            job_id,
+            stage="prepare",
+            step_key=V2_PREPARE_STEP,
+            attempt_no=attempt_no,
+            generation=generation,
+            input_digest=None,
+            status="completed",
+            result=_terminal_outcome("BLOCKED", reason, message, sub_reason),
+        )
+        return _terminal(
+            "BLOCKED",
+            reason,
+            message,
+            audit_detail={"sub_reason": sub_reason} if sub_reason else None,
+        )
+
+    def _next_attempt_no() -> int:
+        # The freeze outcome gets its own attempt row: the draft's is final.
+        return max((row["attempt_no"] for row in history), default=0) + 1
+
     while draft is None:
         if state_store.prepare_deadline_passed(dsn, job_id, generation=generation):
             return _terminal(
@@ -1687,13 +1747,8 @@ def _prepare_v2_campaign_steps(
         try:
             draft = _campaign_draft(job, case_root=case_root)
         except AnalysisBlocked as error:
-            return _terminal(
-                "BLOCKED",
-                error.reason_code,
-                error.message,
-                audit_detail=(
-                    {"sub_reason": error.sub_reason} if error.sub_reason else None
-                ),
+            return _deterministic(
+                attempt_no, error.reason_code, error.message, error.sub_reason
             )
         except (
             RetryableAnalysisError,
@@ -1715,16 +1770,14 @@ def _prepare_v2_campaign_steps(
             )
             continue
         except CaseConfigurationError as error:
-            detail = (
-                {"sub_reason": error.sub_reason}
-                if getattr(error, "sub_reason", None)
-                else None
-            )
-            return _terminal(
-                "BLOCKED", error.reason_code, error.message, audit_detail=detail
+            return _deterministic(
+                attempt_no,
+                error.reason_code,
+                error.message,
+                getattr(error, "sub_reason", None),
             )
         except _CampaignPolicyDenied as error:
-            return _terminal("BLOCKED", "POLICY_DENIED", str(error))
+            return _deterministic(attempt_no, "POLICY_DENIED", str(error))
         state_store.record_attempt(
             dsn,
             job_id,
@@ -1765,17 +1818,17 @@ def _prepare_v2_campaign_steps(
     except state_store.RegistryMaterialError as error:
         # The registry's own class (e.g. MATERIAL_MISSING/SNAPSHOT_MISSING), the
         # same verdict the analysis would give, never POLICY_DENIED.
-        return _terminal(
-            "BLOCKED",
+        return _deterministic(
+            _next_attempt_no(),
             error.reason_code,
             f"the campaign plan cannot be frozen: {error}",
-            audit_detail=(
-                {"sub_reason": error.sub_reason} if error.sub_reason else None
-            ),
+            error.sub_reason,
         )
     except (state_store.PlanConflict, state_store.StateError) as error:
-        return _terminal(
-            "BLOCKED", "POLICY_DENIED", f"the campaign plan cannot be frozen: {error}"
+        return _deterministic(
+            _next_attempt_no(),
+            "POLICY_DENIED",
+            f"the campaign plan cannot be frozen: {error}",
         )
     if frozen:
         return _awaiting()
@@ -1794,6 +1847,26 @@ def _prepare_v2_campaign_steps(
     except (state_store.StateError, psycopg.Error) as error:
         logger.warning("campaign %s convergence deferred: %s", job_id, error)
     return _prepare_result(dsn, job_id, "blocked")
+
+
+_TERMINAL_OUTCOME = "terminal_outcome"
+
+
+def _terminal_outcome(
+    state: str, reason_code: str, message: str, sub_reason: str | None
+) -> dict[str, Any]:
+    """The attempt result of a deterministic prepare outcome (P2 #73 R5-S2)."""
+    return {
+        "kind": _TERMINAL_OUTCOME,
+        "state": state,
+        "reason_code": reason_code,
+        "sub_reason": sub_reason,
+        "message": message[:2000],
+    }
+
+
+def _is_terminal_outcome(result: Any) -> bool:
+    return isinstance(result, dict) and result.get("kind") == _TERMINAL_OUTCOME
 
 
 class _CampaignPolicyDenied(ValueError):

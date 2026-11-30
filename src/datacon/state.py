@@ -2042,6 +2042,58 @@ def record_attempt(
         return cursor.rowcount > 0
 
 
+def close_abandoned_attempts(
+    dsn: str,
+    job_id: UUID,
+    *,
+    generation: int,
+    stage: str,
+    step_key: str,
+) -> int:
+    """Close ``started`` rows that an earlier generation left open (R5-S2).
+
+    A re-entry under ``generation`` owns the job; an attempt an older
+    generation started and never closed (its worker lost the lease or the
+    terminal write failed) is closed as ``infra_error`` with
+    ``result.abandoned = true``, so the attempt bound counts it once and no
+    ``started`` row survives. Only unbudgeted rows are touched (a budgeted
+    step's ``started`` row belongs to ``recover_uncharged_attempts``).
+    Returns the number of rows closed; nothing is written without the lease.
+    """
+    with _connect(dsn) as connection:
+        job = connection.execute(
+            "SELECT generation, lease_expires_at FROM jobs "
+            "WHERE job_id = %s FOR UPDATE",
+            (job_id,),
+        ).fetchone()
+        if job is None:
+            return 0
+        db_now = connection.execute(
+            "SELECT clock_timestamp() AS db_now"
+        ).fetchone()["db_now"]
+        if (
+            job["generation"] != generation
+            or job["lease_expires_at"] is None
+            or job["lease_expires_at"] <= db_now
+        ):
+            return 0
+        cursor = connection.execute(
+            "UPDATE attempts SET status = 'infra_error', "
+            "result = %s, finished_at = clock_timestamp() "
+            "WHERE job_id = %s AND stage = %s AND step_key = %s "
+            "AND status = 'started' AND generation < %s "
+            "AND (result IS NULL OR NOT (result ? 'budget'))",
+            (
+                Jsonb({"error": "abandoned", "abandoned": True}),
+                job_id,
+                stage,
+                step_key,
+                generation,
+            ),
+        )
+        return cursor.rowcount
+
+
 def analysis_progress(
     dsn: str, job_id: UUID, *, generation: int
 ) -> dict[str, Any]:
