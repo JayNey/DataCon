@@ -38,9 +38,13 @@ REVIEWER_1 = "reviewer-first"
 REVIEWER_2 = "reviewer-second"
 # The campaign first plan's BuildSpec is the registered one (delta §5 改9
 # 增补, enforced by freeze_plan): read it from the default case registry.
-BUILD_SPEC = json.loads(
+_REGISTRY_CASE = json.loads(
     (Path(__file__).resolve().parents[2] / "src" / "datacon" / "data" / "cases" / "registry.json").read_text()
-)["cases"]["fixture-c-parser"]["build_spec"]
+)["cases"]["fixture-c-parser"]
+BUILD_SPEC = _REGISTRY_CASE["build_spec"]
+# T12 改9 增补: the fixed round 1 first plan takes the registered
+# fixed_build_spec (parser only), enforced by freeze_plan the same way.
+FIXED_BUILD_SPEC = _REGISTRY_CASE["fixed_build_spec"]
 
 
 def _now() -> datetime:
@@ -2253,7 +2257,9 @@ def _v2_plan(
     round_no,
     envelope_digest,
     parent_approval_digest=None,
+    build_spec=None,
 ) -> dict:
+    build_spec = BUILD_SPEC if build_spec is None else build_spec
     plan = _v1_plan()
     plan.update(
         {
@@ -2265,11 +2271,11 @@ def _v2_plan(
             "envelope_digest": envelope_digest,
             "harness_digest": ENVELOPE_HARNESS,
             "build_ref": None,
-            "build_spec": deepcopy(BUILD_SPEC),
-            "compile_flags": list(BUILD_SPEC["declared_compile_flags"]),
+            "build_spec": deepcopy(build_spec),
+            "compile_flags": list(build_spec["declared_compile_flags"]),
             "experiment_digest": None,
             "build_provenance_rules_version": "build-provenance-v1",
-            "build_recipe_digest": PLAN_BUILD_RECIPE_DIGEST,
+            "build_recipe_digest": jsonutil.digest_json(dict(build_spec)),
             "inputs": (
                 None
                 if round_no is None
@@ -2518,7 +2524,12 @@ def test_freeze_fixed_round_one_without_parent_approval_enters_review(
     )
     body = _fixed_envelope_body(max_total_seconds=900)
     envelope_digest = jsonutil.digest_json(body)
-    plan = _v2_plan(family_id, round_no=1, envelope_digest=envelope_digest)
+    plan = _v2_plan(
+        family_id,
+        round_no=1,
+        envelope_digest=envelope_digest,
+        build_spec=FIXED_BUILD_SPEC,
+    )
     digest = contracts.plan_digest(plan)
 
     assert state.freeze_plan(

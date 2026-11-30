@@ -159,16 +159,17 @@ def _write_v2_bundle(
     envelope_bytes = jsonutil.canonical_bytes(envelope) + b"\n"
 
     plan["envelope_digest"] = envelope_digest
-    case_document: dict[str, Any] = {"case_id": plan["case_id"]}
-    if bundle_kind == "campaign":
-        # P2 #73 R5-B3: a campaign bundle binds metadata/case.json to
-        # plan.case_config_digest and its registry build_spec to the plan's.
-        case_config = {
-            "case_id": plan["case_id"],
-            "registry_entry": {"build_spec": plan["build_spec"]},
-        }
-        plan["case_config_digest"] = jsonutil.digest_json(case_config)
-        case_document = {"case_config": case_config}
+    # P2 #73 R5-B3: a campaign bundle binds metadata/case.json to
+    # plan.case_config_digest and its registry build_spec to the plan's; a
+    # fixed execution bundle (T12 改9 增补) binds the registry's
+    # fixed_build_spec the same way.
+    field = "build_spec" if bundle_kind == "campaign" else "fixed_build_spec"
+    case_config = {
+        "case_id": plan["case_id"],
+        "registry_entry": {field: plan["build_spec"]},
+    }
+    plan["case_config_digest"] = jsonutil.digest_json(case_config)
+    case_document: dict[str, Any] = {"case_config": case_config}
     plan_digest = contracts.plan_digest(plan)
     plan_bytes = jsonutil.canonical_bytes(plan) + b"\n"
 

@@ -3961,17 +3961,22 @@ def _verify_v2_reuse_plan(
 
 
 def _verify_v2_registered_build_spec(
-    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+    listed: Mapping[str, Mapping[str, Any]],
+    data: Mapping[str, bytes],
+    *,
+    field: str = "build_spec",
 ) -> None:
     """The plan's BuildSpec is the one the archived case registry entry names.
 
-    Delta §5 (改9 增补): a guided v2 plan (campaign, reuse validation) takes
-    ``build_spec`` verbatim from ``cases.<case_id>.build_spec``, and the
-    registry entry is part of ``case_config``, so the BuildSpec is bound by
-    both ``case_config_digest`` and ``build_recipe_digest``. Fail-closed
-    (§12 #5, P2 #73 R5-B3): a missing ``metadata/case.json``, registry entry
-    or BuildSpec is ``INVALID_MANIFEST``; a ``case_config`` that is not the
-    one ``plan.case_config_digest`` froze is ``DIGEST_MISMATCH``.
+    Delta §5 (改9 增补): every v2 plan takes ``build_spec`` verbatim from the
+    case registry: a guided plan (campaign, reuse validation) from
+    ``cases.<case_id>.build_spec``, a fixed execution plan from
+    ``cases.<case_id>.fixed_build_spec``. The registry entry is part of
+    ``case_config``, so the BuildSpec is bound by both ``case_config_digest``
+    and ``build_recipe_digest``. Fail-closed (§12 #5, P2 #73 R5-B3): a missing
+    ``metadata/case.json``, registry entry or BuildSpec is
+    ``INVALID_MANIFEST``; a ``case_config`` that is not the one
+    ``plan.case_config_digest`` froze is ``DIGEST_MISMATCH``.
     """
     if "plan.json" not in listed:
         raise BundleError("INVALID_MANIFEST", "plan.json is required")
@@ -3981,16 +3986,16 @@ def _verify_v2_registered_build_spec(
         raise BundleError(
             "INVALID_MANIFEST", "metadata/case.json carries no case_config.registry_entry"
         )
-    if "build_spec" not in entry:
+    if field not in entry:
         raise BundleError(
             "INVALID_MANIFEST",
-            "the archived registry entry declares no reviewed build_spec",
+            f"the archived registry entry declares no reviewed {field}",
         )
     plan = _parse_json_file(data, "plan.json")
-    if plan.get("build_spec") != entry["build_spec"]:
+    if plan.get("build_spec") != entry[field]:
         raise BundleError(
             "INVALID_MANIFEST",
-            "plan build_spec does not match the archived registry entry build_spec",
+            f"plan build_spec does not match the archived registry entry {field}",
         )
     _require_case_config_digest(case_config, plan)
 
@@ -4937,9 +4942,12 @@ def _verify_bundle_v2(
     if bundle_kind == "campaign" or (
         bundle_kind == "execution" and manifest.get("reuse_origin") is not None
     ):
-        # Guided plans (the campaign and its reuse rounds) are the v2 plans
-        # built from the registry today; a fixed v2 entry is not wired yet.
+        # Guided plans: the campaign and its reuse rounds.
         _verify_v2_registered_build_spec(listed, data)
+    elif bundle_kind == "execution":
+        # A non-reuse execution is the fixed round (T12 改9 增补): its plan
+        # takes the registry's fixed_build_spec. Partial bundles included.
+        _verify_v2_registered_build_spec(listed, data, field="fixed_build_spec")
     if bundle_kind == "execution":
         if manifest.get("reuse_origin") is not None:
             _verify_v2_reuse_plan(manifest, data)

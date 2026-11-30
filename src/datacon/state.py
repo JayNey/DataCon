@@ -300,8 +300,9 @@ def claim_next(
     ``v2_worker_scope`` (T12 B, P2 B6) narrows a v2 claim to what
     ``workflow.run_worker`` can finish for a v2 row: execution
     (READY/RUNNING/ARCHIVING), synchronization (unsynced READY/BLOCKED or
-    AWAITING_REVIEW), an expired review window and the guided campaign
-    preparation (QUEUED/PREPARING campaign children). Other v2 rows in
+    AWAITING_REVIEW), an expired review window and the first-plan
+    preparation (QUEUED/PREPARING guided campaign children and, T12 改9
+    增补, the fixed family's round 1). Other v2 rows in
     QUEUED/PREPARING and any open AWAITING_REVIEW window are left untouched
     instead of being claimed and released in a loop.
     """
@@ -383,7 +384,18 @@ def claim_next(
     if job_contract_version == 2 and v2_worker_scope:
         v2_scope_clause = """
               AND NOT (state IN ('QUEUED', 'PREPARING')
-                       AND job_kind IS DISTINCT FROM 'campaign')
+                       AND job_kind IS DISTINCT FROM 'campaign'
+                       AND NOT (
+                           job_kind = 'round' AND round_no = 1
+                           AND EXISTS (
+                               SELECT 1 FROM jobs first_parent
+                               WHERE first_parent.job_id = jobs.parent_job_id
+                                 AND COALESCE(
+                                     first_parent.request->'exploration'->>'mode',
+                                     'fixed'
+                                 ) = 'fixed'
+                           )
+                       ))
               AND NOT (
                   state = 'AWAITING_REVIEW'
                   AND workflow_synced = true
@@ -841,8 +853,13 @@ def freeze_plan(
             _assert_envelope_within_case_registry(
                 normalized_envelope, job["request"], case_root=case_root
             )
-            if job.get("job_kind") == "campaign":
-                _assert_registered_build_spec(plan, case_root=case_root)
+            # Both first plans (guided campaign, fixed round 1) take their
+            # BuildSpec verbatim from the registry (delta §5 改9 增补).
+            _assert_registered_build_spec(
+                plan,
+                case_root=case_root,
+                mode="guided" if job.get("job_kind") == "campaign" else "fixed",
+            )
         elif envelope is not None:
             raise StateError("only the first plan may freeze an envelope")
         if job["state"] not in ("PREPARING", "AWAITING_REVIEW"):
@@ -1405,17 +1422,26 @@ def settle_archived_blocked_family(dsn: str, job_id: UUID) -> bool:
 
 
 def unarchived_blocked_campaign_children(dsn: str) -> list[dict[str, Any]]:
-    """BLOCKED v2 campaigns without a blocked bundle whose lease expired (R5-S3).
+    """BLOCKED v2 first children without a blocked bundle whose lease expired.
 
-    A campaign blocked before its first approval (prepare or freeze) whose
+    A first child blocked before its first approval (prepare or freeze) whose
     ``record_blocked`` failed keeps ``evidence_status IS NULL``; the worker
-    archives it before ``converge_families``.
+    archives it before ``converge_families`` (P2 #73 R5-S3). The first child
+    is the guided campaign or (T12 改9 增补) the fixed family's round 1; a
+    fixed round 1 blocked before ``freeze_plan`` has no plan, so the
+    plan-bound round sweep (``unarchived_blocked_round_children``) never
+    lists it and it is listed here instead.
     """
     with _connect(dsn) as connection:
         rows = connection.execute(
             "SELECT job_id, family_id, reason_code, last_error, generation "
             "FROM jobs "
-            "WHERE job_contract_version = 2 AND job_kind = 'campaign' "
+            "WHERE job_contract_version = 2 "
+            "AND (job_kind = 'campaign' OR ("
+            "job_kind = 'round' AND round_no = 1 "
+            "AND NOT EXISTS (SELECT 1 FROM plans p WHERE p.job_id = jobs.job_id) "
+            "AND EXISTS (SELECT 1 FROM jobs f WHERE f.job_id = jobs.parent_job_id "
+            "AND COALESCE(f.request->'exploration'->>'mode', 'fixed') = 'fixed'))) "
             "AND state = 'BLOCKED' AND evidence_status IS NULL "
             "AND (lease_expires_at IS NULL "
             "OR lease_expires_at <= clock_timestamp()) "
@@ -2887,28 +2913,32 @@ def _request_execute_seconds(request: Any) -> int:
 
 
 def _assert_registered_build_spec(
-    plan: Mapping[str, Any], *, case_root: str | None
+    plan: Mapping[str, Any], *, case_root: str | None, mode: str = "guided"
 ) -> None:
-    """A v2 campaign first plan takes its BuildSpec verbatim from the registry.
+    """A v2 first plan takes its BuildSpec verbatim from the registry.
 
-    The case registry's ``cases.<case_id>.build_spec`` is the only source
+    The case registry's ``cases.<case_id>.build_spec`` (guided campaign) or
+    ``cases.<case_id>.fixed_build_spec`` (fixed round 1) is the only source
     (delta §5 改9 增补); ``build_recipe_digest`` must be its canonical digest.
     """
+    field = case_registry.V2_BUILD_SPEC_FIELDS[mode]
     try:
         case = case_registry.load_registry(case_root).case_for_v2(
-            str(plan.get("case_id"))
+            str(plan.get("case_id")), build_spec_field=field
         )
     except case_registry.CaseConfigurationError as error:
         # P2 #73 R3-S1: .case() re-reads the advisory snapshot, so a transient
         # I/O error stays retryable and a snapshot fault keeps its §10 class.
         raise _registry_error("the case registry is unavailable", error) from error
-    registered = case.entry.get("build_spec")
+    registered = case.entry.get(field)
     if not isinstance(registered, Mapping):
-        raise StateError("the case registry declares no reviewed build_spec")
+        raise StateError(f"the case registry declares no reviewed {field}")
     if plan.get("build_spec") != registered:
-        raise StateError("plan build_spec is not the registered case build_spec")
+        raise StateError(f"plan build_spec is not the registered case {field}")
     if plan.get("build_recipe_digest") != jsonutil.digest_json(dict(registered)):
-        raise StateError("plan build_recipe_digest does not match the registered build_spec")
+        raise StateError(
+            f"plan build_recipe_digest does not match the registered {field}"
+        )
 
 
 def _assert_envelope_within_case_registry(

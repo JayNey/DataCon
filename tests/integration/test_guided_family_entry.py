@@ -599,13 +599,20 @@ def test_guided_review_expiry_blocks_campaign_and_family(
 
 
 def test_fixed_and_v1_submits_create_no_campaign(isolated_database):
-    """S4 regression: only a guided v2 submit queues a campaign child."""
+    """S4 regression: only a guided v2 submit queues a campaign child.
+
+    T12 改9 增补: a fixed submit queues its round 1 instead (no campaign).
+    """
     fixed = _raw_request()
     fixed["exploration"] = {"mode": "fixed"}
     family_id = store.submit(isolated_database.dsn, fixed)["job_id"]
-    assert isolated_database.connection.execute(
-        "SELECT count(*) FROM jobs WHERE parent_job_id = %s", (family_id,)
-    ).fetchone()[0] == 0
+    assert [
+        tuple(row)
+        for row in isolated_database.connection.execute(
+            "SELECT job_kind, round_no, state FROM jobs WHERE parent_job_id = %s",
+            (family_id,),
+        ).fetchall()
+    ] == [("round", 1, "QUEUED")]
     v1 = {key: value for key, value in _raw_request().items() if key != "exploration"}
     v1["schema_version"] = 1
     v1_job = store.submit(isolated_database.dsn, v1)

@@ -71,6 +71,35 @@ from datacon.tools.sandbox import (
 )
 
 FIXTURE_CASES = Path(__file__).resolve().parents[1] / "fixtures" / "cases"
+
+# T12 改9 增补: a fixed (non-reuse) v2 execution bundle binds its plan's
+# build_spec to the archived registry entry's ``fixed_build_spec``. The
+# BuildSpec variants these tests exercise are each registered in a real copy
+# of the fixture case root, so metadata/case.json is the real case_config of a
+# registry that declares exactly that BuildSpec.
+_REGISTERED_FIXED_ROOTS: dict[str, Path] = {}
+_REGISTERED_ROOT_FOR_JOB: dict[str, Path] = {}
+_real_load_registry = execution.load_registry
+
+
+def registered_fixed_case_root(spec: dict[str, Any]) -> Path:
+    """A fixture case root whose registry declares ``spec`` as fixed_build_spec."""
+    import atexit
+    import tempfile
+
+    key = jsonutil.digest_json(spec)
+    root = _REGISTERED_FIXED_ROOTS.get(key)
+    if root is None:
+        parent = Path(tempfile.mkdtemp(prefix="datacon-fixed-case-"))
+        atexit.register(shutil.rmtree, parent, True)
+        root = parent / "cases"
+        shutil.copytree(FIXTURE_CASES, root)
+        registry_path = root / "registry.json"
+        document = json.loads(registry_path.read_text())
+        document["cases"]["fixture-c-parser"]["fixed_build_spec"] = deepcopy(spec)
+        registry_path.write_text(json.dumps(document, indent=2) + "\n")
+        _REGISTERED_FIXED_ROOTS[key] = root
+    return root
 POLICY = IsolationPolicy(
     network="none",
     user="65534:65534",
@@ -249,7 +278,13 @@ def _setup_fixture_plan_and_job(
     round_no: int | None = 1,
     job_kind: str = "round",
 ) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
-    registry = load_registry(str(FIXTURE_CASES))
+    spec = None
+    case_root_path = FIXTURE_CASES
+    if version == 2:
+        spec = deepcopy(build_spec) if build_spec is not None else _cmake_spec()
+        if job_kind == "round" and isinstance(spec, dict):
+            case_root_path = registered_fixed_case_root(spec)
+    registry = load_registry(str(case_root_path))
     case = registry.case("fixture-c-parser")
     manifest = case.manifest
     manifest_case = case.manifest_case
@@ -357,8 +392,9 @@ def _setup_fixture_plan_and_job(
         max_total_seconds=manifest["limits"]["execute_seconds"],
     )
     envelope_digest = contracts.envelope_digest(fixed_envelope)
+    if case_root_path != FIXTURE_CASES:
+        _REGISTERED_ROOT_FOR_JOB[str(job_id)] = case_root_path
     if version == 2:
-        spec = deepcopy(build_spec) if build_spec is not None else _cmake_spec()
         flags = (
             list(compile_flags)
             if compile_flags is not None
@@ -438,6 +474,22 @@ class _InMemoryState:
         self.family_envelope: dict[str, Any] | None = None
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The fixture case root as this job's registry declares it: the same
+        # materials, with the plan's BuildSpec registered (or the plain
+        # fixture root for v1 and campaign jobs). Re-installed per state.
+        registered_root = _REGISTERED_ROOT_FOR_JOB.get(str(self.job["job_id"]))
+        real_load_registry = _real_load_registry
+
+        def _load_registry(root=None):
+            if (
+                registered_root is not None
+                and root is not None
+                and Path(str(root)) == FIXTURE_CASES
+            ):
+                root = str(registered_root)
+            return real_load_registry(root)
+
+        monkeypatch.setattr(execution, "load_registry", _load_registry)
         monkeypatch.setattr(execution.state, "load_job", self.load_job)
         monkeypatch.setattr(execution.state, "get_plan", self.get_plan)
         monkeypatch.setattr(execution.state, "get_review", self.get_review)

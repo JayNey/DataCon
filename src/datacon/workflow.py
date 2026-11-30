@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
 import logging
 import os
@@ -31,6 +32,7 @@ from datacon.agents.analysis import (
     analyze_case,
 )
 from datacon.cases import CaseConfigurationError, TransientCaseError, load_registry
+from datacon.cases import V2_BUILD_SPEC_FIELDS as case_registry_fields
 from datacon.experiment_spec import ExperimentSpecError, parse_experiment_spec
 from datacon.orchestration import (
     AdmissionDecision as AdmissionDecision,
@@ -1444,8 +1446,93 @@ def campaign_plan_for(
     return plan
 
 
+def fixed_envelope_for(
+    request: Mapping[str, Any], ceilings: Mapping[str, Any], *, harness_digest: str
+) -> dict[str, Any]:
+    """Build the fixed family's degenerate envelope (§2, T12 改9 增补).
+
+    ``allowed_ops=[]``, ``max_input_bytes=0``, no fuzz fields; the harness is
+    the reviewed harness file alone and the signature set is the registry's.
+    The total budget is the request's, tightened to the registered ceiling
+    (the envelope may narrow the request, never widen it).
+    """
+    exploration = request.get("exploration") or {}
+    total = exploration.get("max_total_seconds")
+    if type(total) is not int:
+        total = (request.get("limits") or {}).get("execute_seconds")
+    if type(total) is not int or total < 1:
+        raise ValueError("the fixed request declares no positive total budget")
+    ceiling = ceilings.get("max_total_seconds")
+    if type(ceiling) is int:
+        total = min(total, ceiling)
+    return contracts.fixed_envelope(
+        harness_digest=harness_digest,
+        accepted_signature_set=[dict(item) for item in ceilings["accepted_signature_set"]],
+        max_total_seconds=total,
+    )
+
+
+def fixed_round_plan_for(
+    analysis_plan: Mapping[str, Any],
+    *,
+    family_id: str,
+    envelope: Mapping[str, Any],
+    build_spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Turn the offline analysis plan into the fixed family's round 1 plan.
+
+    The first plan of a fixed family (§3): ``round_no=1``, no parent
+    approval, no ``build_ref``/``experiment_digest``, the analysis inputs and
+    the registry's ``fixed_build_spec`` verbatim.
+    """
+    plan = deepcopy(dict(analysis_plan))
+    plan.update(
+        {
+            "schema_version": contracts.SCHEMA_VERSION_V2,
+            "family_id": family_id,
+            "parent_job_id": family_id,
+            "round_no": 1,
+            "parent_approval_digest": None,
+            "envelope_digest": contracts.envelope_digest(envelope),
+            "harness_digest": envelope["harness_digest"],
+            "build_ref": None,
+            "build_spec": deepcopy(dict(build_spec)),
+            "compile_flags": list(build_spec["declared_compile_flags"]),
+            "experiment_digest": None,
+            "build_provenance_rules_version": build_provenance.RULES_VERSION,
+            "build_recipe_digest": jsonutil.digest_json(dict(build_spec)),
+        }
+    )
+    contracts.plan_digest(plan)
+    return plan
+
+
 V2_PREPARE_STEP = "v2.campaign.analysis"
+V2_FIXED_PREPARE_STEP = "v2.round.analysis"
 V2_PREPARE_MAX_ATTEMPTS = 2
+
+
+@dataclass(frozen=True)
+class _FirstPlanKind:
+    """What differs between the two v2 first-plan prepare entries.
+
+    A guided family's first plan is its campaign, a fixed family's is round 1
+    (§9.1). Both share one prepare loop (deadline, attempt cap, terminal
+    outcome replay, freeze, convergence); only the label, the attempt step
+    key and the draft builder differ.
+    """
+
+    label: str
+    step_key: str
+    draft: Any
+
+
+def _first_plan_kind(job: Mapping[str, Any]) -> _FirstPlanKind:
+    if job.get("job_kind") == "campaign":
+        return _FirstPlanKind("campaign", V2_PREPARE_STEP, _campaign_draft)
+    if job.get("job_kind") == "round" and job.get("round_no") == 1:
+        return _FirstPlanKind("fixed round 1", V2_FIXED_PREPARE_STEP, _fixed_round_draft)
+    raise state_store.StateError("the v2 job has no first plan to prepare")
 
 
 def _converge_after_prepare_block(dsn: str, *, run_root: str | None) -> None:
@@ -1519,14 +1606,17 @@ def recover_unarchived_blocked_families(
     return archived
 
 
-def _prepare_v2_campaign(
+def _prepare_v2_first_plan(
     dsn: str,
     claimed: Mapping[str, Any],
     *,
     case_root: str | None,
     run_root: str | None,
 ) -> dict[str, Any]:
-    """Freeze the guided campaign plan and its envelope; never raises.
+    """Freeze a v2 family's first plan and its envelope; never raises.
+
+    The first plan is the guided campaign or the fixed round 1 (§9.1); both
+    take this one path (T12 改9 增补).
 
     Aligned with the v1 prepare node: the prepare deadline is checked before
     each analysis attempt, analysis attempts are recorded and capped at
@@ -1538,7 +1628,7 @@ def _prepare_v2_campaign(
     job_id = claimed["job_id"]
     generation = claimed["generation"]
     try:
-        return _prepare_v2_campaign_steps(
+        return _prepare_v2_first_plan_steps(
             dsn, job_id, generation, case_root=case_root, run_root=run_root
         )
     except state_store.StaleGeneration:
@@ -1547,7 +1637,7 @@ def _prepare_v2_campaign(
         # A transient database error outside the analysis is not a verdict on
         # the campaign: leave it PREPARING; the lease expires and a later
         # claim re-enters under the same deadline and attempt cap.
-        logger.warning("v2 campaign prepare for %s will retry: %r", job_id, error)
+        logger.warning("v2 first-plan prepare for %s will retry: %r", job_id, error)
         # The retries stay bounded by the prepare deadline: once it passed,
         # the campaign ends BLOCKED/DEADLINE_EXCEEDED (and the family with it).
         try:
@@ -1568,14 +1658,19 @@ def _prepare_v2_campaign(
             )
         return _prepare_result(dsn, job_id, "retry")
     except Exception as error:  # noqa: BLE001 - fail closed, never escape run_worker
-        logger.warning("v2 campaign prepare for %s failed: %r", job_id, error)
+        logger.warning("v2 first-plan prepare for %s failed: %r", job_id, error)
+        try:
+            current = state_store.load_job(dsn, job_id) or {}
+        except (state_store.StateError, psycopg.Error):
+            current = {}
+        label = "campaign" if current.get("job_kind") == "campaign" else "fixed round 1"
         return _prepare_terminal(
             dsn,
             job_id,
             generation,
             state="FAILED",
             reason_code="ANALYSIS_ERROR",
-            message=f"campaign preparation failed with {type(error).__name__}",
+            message=f"{label} preparation failed with {type(error).__name__}",
             run_root=run_root,
         )
 
@@ -1604,7 +1699,7 @@ def _prepare_terminal(
     run_root: str | None,
     audit_detail: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """End the campaign before its first approval and converge its family."""
+    """End the first child before its first approval and converge its family."""
     try:
         state_store.block_job(
             dsn,
@@ -1619,7 +1714,7 @@ def _prepare_terminal(
     except state_store.StaleGeneration:
         return _prepare_result(dsn, job_id, "stale")
     except (state_store.StateError, psycopg.Error) as error:
-        logger.warning("campaign %s terminal write failed: %s", job_id, error)
+        logger.warning("first child %s terminal write failed: %s", job_id, error)
         return _prepare_result(dsn, job_id, "retry")
     try:
         if state == "BLOCKED":
@@ -1637,11 +1732,11 @@ def _prepare_terminal(
     except (state_store.StateError, psycopg.Error) as error:
         # The worker sweeps (blocked-bundle recovery, family convergence)
         # finish this idempotently on the next poll.
-        logger.warning("campaign %s convergence deferred: %s", job_id, error)
+        logger.warning("first child %s convergence deferred: %s", job_id, error)
     return _prepare_result(dsn, job_id, state.lower())
 
 
-def _prepare_v2_campaign_steps(
+def _prepare_v2_first_plan_steps(
     dsn: str,
     job_id: UUID,
     generation: int,
@@ -1652,6 +1747,8 @@ def _prepare_v2_campaign_steps(
     job = state_store.load_job(dsn, job_id)
     if job is None:
         return _prepare_result(dsn, job_id, "stale")
+    kind = _first_plan_kind(job)
+    step_key = kind.step_key
 
     def _terminal(state: str, reason: str, message: str, **kwargs: Any) -> dict[str, Any]:
         return _prepare_terminal(
@@ -1686,10 +1783,10 @@ def _prepare_v2_campaign_steps(
         job_id,
         generation=generation,
         stage="prepare",
-        step_key=V2_PREPARE_STEP,
+        step_key=step_key,
     )
     history = state_store.attempts_for_step_across_generations(
-        dsn, job_id, stage="prepare", step_key=V2_PREPARE_STEP
+        dsn, job_id, stage="prepare", step_key=step_key
     )
     # A deterministic outcome closed before its terminal write is replayed
     # as is: no second analysis, no attempt charged, no FAILED rewrite.
@@ -1732,7 +1829,7 @@ def _prepare_v2_campaign_steps(
             dsn,
             job_id,
             stage="prepare",
-            step_key=V2_PREPARE_STEP,
+            step_key=step_key,
             attempt_no=attempt_no,
             generation=generation,
             input_digest=None,
@@ -1755,13 +1852,13 @@ def _prepare_v2_campaign_steps(
             return _terminal(
                 "BLOCKED",
                 "DEADLINE_EXCEEDED",
-                "preparation deadline passed before the campaign plan was frozen",
+                f"preparation deadline passed before the {kind.label} plan was frozen",
             )
         if attempts_used >= V2_PREPARE_MAX_ATTEMPTS:
             return _terminal(
                 "FAILED",
                 "ANALYSIS_ERROR",
-                "campaign analysis consumed both attempts without a plan",
+                f"{kind.label} analysis consumed both attempts without a plan",
             )
         attempts_used += 1
         attempt_no = max((row["attempt_no"] for row in history), default=0) + 1
@@ -1770,7 +1867,7 @@ def _prepare_v2_campaign_steps(
             dsn,
             job_id,
             stage="prepare",
-            step_key=V2_PREPARE_STEP,
+            step_key=step_key,
             attempt_no=attempt_no,
             generation=generation,
             input_digest=None,
@@ -1778,7 +1875,7 @@ def _prepare_v2_campaign_steps(
         ):
             return _prepare_result(dsn, job_id, "stale")
         try:
-            draft = _campaign_draft(job, case_root=case_root)
+            draft = kind.draft(job, case_root=case_root)
         except AnalysisBlocked as error:
             return _deterministic(
                 attempt_no, error.reason_code, error.message, error.sub_reason
@@ -1794,7 +1891,7 @@ def _prepare_v2_campaign_steps(
                 dsn,
                 job_id,
                 stage="prepare",
-                step_key=V2_PREPARE_STEP,
+                step_key=step_key,
                 attempt_no=attempt_no,
                 generation=generation,
                 input_digest=None,
@@ -1815,7 +1912,7 @@ def _prepare_v2_campaign_steps(
             dsn,
             job_id,
             stage="prepare",
-            step_key=V2_PREPARE_STEP,
+            step_key=step_key,
             attempt_no=attempt_no,
             generation=generation,
             input_digest=None,
@@ -1840,7 +1937,7 @@ def _prepare_v2_campaign_steps(
         # transaction rolled back) is a retry like a transient database error:
         # the campaign stays PREPARING, the lease expires, and the re-entry
         # reuses the completed draft. The prepare deadline bounds the retries.
-        logger.warning("v2 campaign freeze for %s will retry: %s", job_id, error)
+        logger.warning("v2 first-plan freeze for %s will retry: %s", job_id, error)
         if state_store.prepare_deadline_passed(dsn, job_id, generation=generation):
             return _terminal(
                 "BLOCKED",
@@ -1854,14 +1951,14 @@ def _prepare_v2_campaign_steps(
         return _deterministic(
             _next_attempt_no(),
             error.reason_code,
-            f"the campaign plan cannot be frozen: {error}",
+            f"the {kind.label} plan cannot be frozen: {error}",
             error.sub_reason,
         )
     except (state_store.PlanConflict, state_store.StateError) as error:
         return _deterministic(
             _next_attempt_no(),
             "POLICY_DENIED",
-            f"the campaign plan cannot be frozen: {error}",
+            f"the {kind.label} plan cannot be frozen: {error}",
         )
     if frozen:
         return _awaiting()
@@ -1878,7 +1975,7 @@ def _prepare_v2_campaign_steps(
         state_store.finalize_workflow(dsn, job_id, generation)
         _converge_after_prepare_block(dsn, run_root=run_root)
     except (state_store.StateError, psycopg.Error) as error:
-        logger.warning("campaign %s convergence deferred: %s", job_id, error)
+        logger.warning("first child %s convergence deferred: %s", job_id, error)
     return _prepare_result(dsn, job_id, "blocked")
 
 
@@ -1903,7 +2000,40 @@ def _is_terminal_outcome(result: Any) -> bool:
 
 
 class _CampaignPolicyDenied(ValueError):
-    """The guided campaign cannot be planned within the registered policy."""
+    """The first plan cannot be drafted within the registered policy."""
+
+
+def _fixed_round_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict[str, Any]:
+    """Analyse offline and build the fixed round 1 plan + degenerate envelope."""
+    analyzed = analyze_case(job["request"], case_root=case_root)
+    registry = load_registry(case_root)
+    field = case_registry_fields["fixed"]
+    case = registry.case_for_v2(analyzed.plan["case_id"], build_spec_field=field)
+    ceilings = registry.exploration_ceilings(case.case_id)
+    build_spec = case.entry.get(field)
+    try:
+        if not isinstance(build_spec, Mapping):
+            raise ValueError(f"the case registry declares no reviewed {field}")
+        envelope = fixed_envelope_for(
+            job["request"], ceilings, harness_digest=analyzed.plan["harness_digest"]
+        )
+        plan = fixed_round_plan_for(
+            analyzed.plan,
+            family_id=str(job["family_id"]),
+            envelope=envelope,
+            build_spec=build_spec,
+        )
+        plan_digest = contracts.plan_digest(plan)
+    except (KeyError, TypeError, ValueError) as error:
+        raise _CampaignPolicyDenied(
+            f"the fixed round 1 cannot be planned: {error}"
+        ) from error
+    return {
+        "plan": plan,
+        "plan_digest": plan_digest,
+        "envelope": envelope,
+        "summary": dict(analyzed.summary),
+    }
 
 
 def _campaign_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict[str, Any]:
@@ -2083,7 +2213,7 @@ def run_worker(
                 continue
             if claimed_v2:
                 if claimed["state"] == "PREPARING":
-                    result = _prepare_v2_campaign(
+                    result = _prepare_v2_first_plan(
                         dsn, claimed, case_root=case_root, run_root=run_root
                     )
                 elif claimed["state"] in ("RUNNING", "ARCHIVING"):

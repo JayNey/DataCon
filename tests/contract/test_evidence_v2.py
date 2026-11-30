@@ -83,17 +83,25 @@ PHASES = ("normal", "candidate_1", "candidate_2")
 # BuildSpec (a cmake one, whose face is the fixtures' compile_commands.json)
 # instead of an empty case.json.
 REGISTERED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
+# T12 改9 增补: a fixed execution bundle binds the registry's fixed_build_spec.
+REGISTERED_FIXED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
 
 
-def registry_case_config(build_spec, *, case_id="fixture-c-parser") -> dict:
-    """The archived case_config of a case registered with ``build_spec``."""
+def registry_case_config(
+    build_spec, *, case_id="fixture-c-parser", field="build_spec"
+) -> dict:
+    """The archived case_config of a case registered with ``build_spec``.
+
+    ``field`` is ``build_spec`` (guided) or, T12 改9 增补, ``fixed_build_spec``
+    (a fixed execution plan).
+    """
     return {
         "case_id": case_id,
-        "registry_entry": {"build_spec": json.loads(json.dumps(build_spec))},
+        "registry_entry": {field: json.loads(json.dumps(build_spec))},
     }
 
 
-def bind_registry_case_config(plan: dict, build_spec=None) -> bytes:
+def bind_registry_case_config(plan: dict, build_spec=None, *, field="build_spec") -> bytes:
     """Bind ``plan`` to a registry case_config; return the case.json bytes.
 
     ``plan.build_spec`` (or ``build_spec``) is the registered one, and
@@ -102,7 +110,7 @@ def bind_registry_case_config(plan: dict, build_spec=None) -> bytes:
     """
     if build_spec is not None:
         plan["build_spec"] = json.loads(json.dumps(build_spec))
-    case_config = registry_case_config(plan["build_spec"])
+    case_config = registry_case_config(plan["build_spec"], field=field)
     plan["case_config_digest"] = jsonutil.digest_json(case_config)
     return jsonutil.canonical_bytes({"case_config": case_config}) + b"\n"
 
@@ -187,6 +195,15 @@ def _base_files(*, execution, campaign):
                     files[base + "stderr.log"] = ("asan_log", b"asan\n")
                 files[base + "metadata.json"] = ("replay_metadata", b"{}\n")
         files["review.json"] = ("review", b'{"decision":"approve"}\n')
+        if not campaign:
+            # T12 改9 增补: a non-reuse execution is the fixed round, whose
+            # plan takes the registry's fixed_build_spec (parser only).
+            plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+            case_json = bind_registry_case_config(
+                plan, REGISTERED_FIXED_BUILD_SPEC, field="fixed_build_spec"
+            )
+            files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
+            files["metadata/case.json"] = ("case_config", case_json)
     if campaign:
         plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
         case_json = bind_registry_case_config(plan, REGISTERED_BUILD_SPEC)
@@ -1205,17 +1222,19 @@ def test_v2_non_reuse_plan_and_report_must_not_claim_build_ref(tmp_path):
     """Fixed/non-reuse execution must keep both provenance pointers null."""
     manifest = _manifest("execution")
     files = _base_files(execution=True, campaign=False)
-    files["plan.json"] = (
-        "plan",
-        json.dumps(
-            {
-                "schema_version": 2,
-                "build_provenance_rules_version": "build-provenance-v1",
-                "build_ref": _build_ref(),
-            }
-        ).encode()
-        + b"\n",
+    plan = {
+        "schema_version": 2,
+        "build_provenance_rules_version": "build-provenance-v1",
+        "build_ref": _build_ref(),
+    }
+    # T12 改9 增补: keep the registry binding valid so the non-reuse check runs.
+    files["metadata/case.json"] = (
+        "case_config",
+        bind_registry_case_config(
+            plan, REGISTERED_FIXED_BUILD_SPEC, field="fixed_build_spec"
+        ),
     )
+    files["plan.json"] = ("plan", json.dumps(plan).encode() + b"\n")
     plan_root = _write_v2_bundle(
         tmp_path, manifest, files, name="non-reuse-plan-build-ref"
     )
@@ -1285,6 +1304,19 @@ def test_v2_build_provenance_faces_are_fixed(tmp_path):
             ).encode("utf-8")
             + b"\n",
         )
+        # T12 改9 增补: the bound fixed_build_spec's kind names the face.
+        spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
+        spec["kind"] = {
+            "compile_commands.json": "cmake",
+            "cc-shim.log": "make",
+            "shell-face.log": "shell",
+        }[face_name]
+        plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+        allowed["metadata/case.json"] = (
+            "case_config",
+            bind_registry_case_config(plan, spec, field="fixed_build_spec"),
+        )
+        allowed["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
         for version in ("vulnerable", "fixed"):
             allowed.pop(f"build/{version}/build_provenance/compile_commands.json")
             allowed[f"build/{version}/build_provenance/{face_name}"] = (
