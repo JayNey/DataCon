@@ -16,7 +16,15 @@ from uuid import uuid4
 import pytest
 from test_plan import PLAN as BASE_PLAN_V1
 
+from test_evidence_v2 import (
+    INTEL_LICENSE_DOCUMENT,
+    INTEL_SNAPSHOT_DOCUMENT,
+    INTEL_SUMMARY,
+    PLAN_INTEL,
+)
+
 from datacon import build_provenance as provenance, contracts, evidence, jsonutil
+from datacon.tools.model_outlet import build_model_audit, model_audit_summary
 
 PROVENANCE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "provenance"
 REPO_ROOT = "/work/repo"
@@ -134,6 +142,8 @@ def _write_v2_bundle(
     plan = _make_plan_v2()
     plan["family_id"] = family_id
     plan["parent_job_id"] = family_id
+    # T14/T15: the frozen intel summary names the archived fixture snapshot.
+    plan["intel"] = deepcopy(PLAN_INTEL)
     if bundle_kind == "campaign":
         plan["round_no"] = None
         plan["inputs"] = None
@@ -267,6 +277,17 @@ def _write_v2_bundle(
     }
     if bundle_kind == "execution":
         report_doc["replays"] = replays_list
+    # T14/T15 (delta §8): the offline model audit and the case's intel
+    # documents, with their report summaries, as the writer archives them.
+    audit_record = build_model_audit(
+        job_id=job_id,
+        stage="hypothesis_aggregator",
+        provider="offline",
+        allowed_fields=(),
+        outcome="offline",
+    )
+    report_doc["model_audit"] = model_audit_summary(audit_record)
+    report_doc["intel"] = dict(INTEL_SUMMARY)
 
     files_spec: dict[str, tuple[str, bytes]] = {
         "report.json": ("report_json", jsonutil.canonical_bytes(report_doc) + b"\n"),
@@ -293,6 +314,12 @@ def _write_v2_bundle(
             "case_config",
             jsonutil.canonical_bytes(case_document) + b"\n",
         ),
+        "model/audit.json": (
+            "model_audit",
+            jsonutil.canonical_bytes(audit_record) + b"\n",
+        ),
+        "intel/snapshot.json": ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT),
+        "intel/license.json": ("license_record", INTEL_LICENSE_DOCUMENT),
     }
 
     for version, fixture_name in (
