@@ -3602,7 +3602,7 @@ def test_v2_fixed_nested_output_path_verifies(tmp_path):
 # required roles of every v2 execution/campaign bundle, partial
 # FAILED/INCONCLUSIVE ones included (the writer archives them for every
 # non-blocked bundle), and each document appears exactly with its report
-# summary.
+# summary. A blocked bundle carries none of them.
 AUDIT_INTEL_ROLES = ("model_audit", "intel_snapshot", "license_record")
 AUDIT_INTEL_PATHS = {
     "model_audit": "model/audit.json",
@@ -3739,21 +3739,48 @@ def test_v2_partial_bundle_requires_model_audit_and_intel_roles(
         assert role in str(caught.value), caught.value
 
 
-@pytest.mark.parametrize("summary", ["model_audit", "intel"])
-def test_v2_blocked_bundle_report_summary_needs_its_document(tmp_path, summary):
-    """T14/T15: a blocked bundle carries no audit/intel unless produced.
+@pytest.mark.parametrize(
+    "carried",
+    [
+        pytest.param({"report": "model_audit"}, id="summary-model_audit"),
+        pytest.param({"report": "intel"}, id="summary-intel"),
+        pytest.param({"files": ("model_audit",)}, id="file-model_audit"),
+        pytest.param({"files": ("intel_snapshot",)}, id="file-half-intel"),
+        pytest.param({"files": AUDIT_INTEL_ROLES}, id="files-all"),
+        pytest.param(
+            {"files": AUDIT_INTEL_ROLES, "report": "model_audit"},
+            id="files-and-summary",
+        ),
+    ],
+)
+def test_v2_blocked_bundle_carries_no_audit_or_intel(tmp_path, carried):
+    """T14/T15 (review SF-3): a blocked bundle carries no audit and no intel.
 
-    The writer archives neither for a blocked bundle, which keeps verifying;
-    a blocked report that claims ``model_audit``/``intel`` without the
-    archived document is ``INVALID_MANIFEST``.
+    Like ``admission.json``, the three documents and the two report keys
+    belong only to bundles that ran (delta §8: ``blocked`` 不携带). The
+    writer's blocked bundle verifies, and so does one whose report spells
+    both keys as null; any of the documents, or a non-null
+    ``model_audit``/``intel`` in the report, is ``INVALID_MANIFEST``.
     """
     manifest = _manifest("blocked")
     root = _write_v2_bundle(tmp_path, manifest, _blocked_files(manifest), name="blocked")
     assert verify_bundle(root).manifest["verdict"] == "BLOCKED"
-    value = AUDIT_SUMMARY if summary == "model_audit" else INTEL_SUMMARY
-    files = _blocked_files(manifest, report_overrides={summary: value})
-    root = _write_v2_bundle(tmp_path, manifest, files, name=f"blocked-{summary}")
-    with pytest.raises(BundleError) as caught:
+    null_keys = _blocked_files(
+        manifest, report_overrides={"model_audit": None, "intel": None}
+    )
+    root = _write_v2_bundle(tmp_path, manifest, null_keys, name="blocked-null")
+    assert verify_bundle(root).manifest["verdict"] == "BLOCKED"
+
+    overrides = {}
+    if "report" in carried:
+        key = carried["report"]
+        overrides[key] = AUDIT_SUMMARY if key == "model_audit" else INTEL_SUMMARY
+    extra = {
+        AUDIT_INTEL_PATHS[role]: (role, AUDIT_INTEL_FILES[AUDIT_INTEL_PATHS[role]][1])
+        for role in carried.get("files", ())
+    }
+    files = _blocked_files(manifest, report_overrides=overrides, extra_files=extra)
+    root = _write_v2_bundle(tmp_path, manifest, files, name="blocked-carries")
+    with pytest.raises(BundleError, match="blocked bundle") as caught:
         verify_bundle(root)
     assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
-    assert summary in str(caught.value), caught.value

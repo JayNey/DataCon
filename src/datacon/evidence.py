@@ -137,7 +137,8 @@ V2_ROLE_NAMES = _V2_ROLE_NAMES
 # (delta §8: the writer archives the offline audit and the case's intel
 # documents for every non-blocked bundle, partial FAILED/INCONCLUSIVE ones
 # included). Each document and its report summary appear together
-# (``_verify_v2_produced_audit_intel``).
+# (``_verify_v2_produced_audit_intel``), and a blocked bundle carries none of
+# them (``_verify_v2_blocked_without_audit_intel``).
 # crash_seed is conditionally required only when a campaign records at least
 # one candidate seed; a zero-crash campaign legitimately has none
 # (enforced in ``_verify_v2_campaign_crash_seeds`` rather than the unconditional
@@ -4996,6 +4997,31 @@ def _verify_v2_produced_audit_intel(
         )
 
 
+def _verify_v2_blocked_without_audit_intel(
+    report: Mapping[str, Any], roles: set[str]
+) -> None:
+    """A blocked bundle carries no model audit and no intel (delta §8).
+
+    Like ``admission.json``, the T14/T15 documents only belong to bundles
+    that ran: a blocked bundle may carry neither ``model/audit.json``,
+    ``intel/snapshot.json`` nor ``intel/license.json``, and its report has
+    no non-null ``model_audit`` or ``intel``. Any breach is
+    ``INVALID_MANIFEST``.
+    """
+    carried = sorted(_V2_AUDIT_INTEL_ROLES & roles)
+    if carried:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "a blocked bundle must not carry " + ", ".join(carried),
+        )
+    for key in _V2_AUDIT_INTEL_REPORT_KEYS:
+        if report.get(key) is not None:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"a blocked bundle report must not carry {key}",
+            )
+
+
 def _v2_required_roles_and_paths(
     bundle_kind: str, partial_execution: bool
 ) -> tuple[frozenset[str], Mapping[str, str]]:
@@ -5266,7 +5292,7 @@ def _verify_bundle_v2(
     _verify_v2_build_records(listed, data)
     if bundle_kind == "blocked":
         # Only now parsed: execution/campaign reuse the report read above.
-        _verify_v2_produced_audit_intel(
+        _verify_v2_blocked_without_audit_intel(
             _parse_json_file(data, "report.json"), roles
         )
     if bundle_kind in ("execution", "campaign"):
