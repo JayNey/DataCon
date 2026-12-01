@@ -20,6 +20,7 @@ from test_evidence_v2 import (
     INTEL_LICENSE_DOCUMENT,
     INTEL_SNAPSHOT_DOCUMENT,
     INTEL_SUMMARY,
+    PLAN_INTEL,
 )
 
 from datacon import build_provenance as provenance, contracts, evidence, jsonutil
@@ -141,6 +142,8 @@ def _write_v2_bundle(
     plan = _make_plan_v2()
     plan["family_id"] = family_id
     plan["parent_job_id"] = family_id
+    # T14/T15: the frozen intel summary names the archived fixture snapshot.
+    plan["intel"] = deepcopy(PLAN_INTEL)
     if bundle_kind == "campaign":
         plan["round_no"] = None
         plan["inputs"] = None

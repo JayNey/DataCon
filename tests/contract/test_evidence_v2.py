@@ -7,6 +7,8 @@ T13/T14/T15 the complete execution/campaign fixtures also carry the
 build_provenance, model_audit, intel_snapshot and license_record roles.
 """
 
+import base64
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -115,7 +117,7 @@ _INTEL = build_intel_documents(
     source_url="https://nvd.invalid/vuln/detail/CVE-2099-0001",
     snapshot_digest="sha256:" + hashlib.sha256(_ADVISORY_BODY).hexdigest(),
     license="CC0-1.0",
-    permitted_uses=("analysis",),
+    permitted_uses=("reproduction",),
 )
 INTEL_SUMMARY = {
     "snapshot_digest": _INTEL.snapshot["snapshot_digest"],
@@ -129,6 +131,61 @@ AUDIT_INTEL_FILES = {
     "intel/snapshot.json": ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT),
     "intel/license.json": ("license_record", INTEL_LICENSE_DOCUMENT),
 }
+# The frozen plan's intel summary and case the fixture intel documents bind to
+# (``verify_intel_documents``: content_digest names the snapshot, sources
+# include its source_url; an offline snapshot has no collection to pin
+# collected_at against).
+FIXTURE_CASE_ID = "fixture-c-parser"
+PLAN_INTEL = {
+    "snapshot": "advisory.json",
+    "collected_at": "2026-01-02T00:00:00Z",
+    "content_digest": _INTEL.snapshot["snapshot_digest"],
+    "sources": [_INTEL.snapshot["source_url"]],
+}
+
+
+def _fixture_plan(**fields) -> dict:
+    """A synthetic v2 plan bound to the fixture intel documents."""
+    plan = {
+        "plan": True,
+        "build_provenance_rules_version": "build-provenance-v1",
+        "case_id": FIXTURE_CASE_ID,
+        "intel": deepcopy(PLAN_INTEL),
+    }
+    plan.update(fields)
+    return plan
+
+
+def audit_document_for(job_id: str) -> bytes:
+    """The fixture offline audit as the writer issues it for ``job_id``."""
+    record = build_model_audit(
+        job_id=job_id,
+        stage="hypothesis_aggregator",
+        provider="offline",
+        allowed_fields=(),
+        outcome="offline",
+    )
+    return jsonutil.canonical_bytes(record) + b"\n"
+
+
+def bind_fixture_audit(manifest, files) -> dict:
+    """Re-issue the fixture audit for the bundle's own job (delta §8).
+
+    The verifier binds ``model/audit.json`` to the manifest ``job_id``; the
+    synthetic manifests draw a fresh job per test, so the untouched fixture
+    audit is re-issued for that job, exactly as the writer would. A test that
+    archives any other audit bytes keeps them as written.
+    """
+    entry = files.get("model/audit.json")
+    if (
+        entry is not None
+        and entry[1] == AUDIT_DOCUMENT
+        and manifest.get("bundle_kind") in ("execution", "campaign")
+        and isinstance(manifest.get("job_id"), str)
+    ):
+        files = dict(files)
+        files["model/audit.json"] = (entry[0], audit_document_for(manifest["job_id"]))
+    return files
 
 
 def registry_case_config(
@@ -162,6 +219,7 @@ def bind_registry_case_config(plan: dict, build_spec=None, *, field="build_spec"
 def _write_v2_bundle(tmp_path: Path, manifest, files, *, name="v2-bundle"):
     root = tmp_path / f"{name}-{uuid4().hex}"
     root.mkdir()
+    files = bind_fixture_audit(manifest, files)
     entries = []
     for relative, (role, data) in sorted(files.items()):
         path = root / relative
@@ -210,10 +268,7 @@ def _base_files(*, execution, campaign):
             + b"\n",
         ),
         "report.md": ("report_markdown", b"# report\n"),
-        "plan.json": (
-            "plan",
-            b'{"plan":true,"build_provenance_rules_version":"build-provenance-v1"}\n',
-        ),
+        "plan.json": ("plan", jsonutil.canonical_bytes(_fixture_plan()) + b"\n"),
         "envelope.json": ("envelope", b'{"envelope":true}\n'),
         "budget/snapshot.json": ("budget_snapshot", b'{"budget":true}\n'),
         "metadata/execution.json": ("execution_metadata", b"{}\n"),
@@ -245,14 +300,14 @@ def _base_files(*, execution, campaign):
         if not campaign:
             # T12 改9 增补: a non-reuse execution is the fixed round, whose
             # plan takes the registry's fixed_build_spec (parser only).
-            plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+            plan = _fixture_plan()
             case_json = bind_registry_case_config(
                 plan, REGISTERED_FIXED_BUILD_SPEC, field="fixed_build_spec"
             )
             files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
             files["metadata/case.json"] = ("case_config", case_json)
     if campaign:
-        plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+        plan = _fixture_plan()
         case_json = bind_registry_case_config(plan, REGISTERED_BUILD_SPEC)
         files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
         files["metadata/case.json"] = ("case_config", case_json)
@@ -1364,7 +1419,7 @@ def test_v2_build_provenance_faces_are_fixed(tmp_path):
             "cc-shim.log": "make",
             "shell-face.log": "shell",
         }[face_name]
-        plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+        plan = _fixture_plan()
         allowed["metadata/case.json"] = (
             "case_config",
             bind_registry_case_config(plan, spec, field="fixed_build_spec"),
@@ -3125,7 +3180,7 @@ def _fixed_bundle_with_fuzzer(variant):
     if variant == "plan_build_spec":
         spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
         spec["outputs"] = ["build/parser", "build/fuzzer"]
-        plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+        plan = _fixture_plan()
         files["metadata/case.json"] = (
             "case_config",
             bind_registry_case_config(plan, spec, field="fixed_build_spec"),
@@ -3576,7 +3631,7 @@ def test_v2_fixed_nested_output_path_verifies(tmp_path):
     files = _base_files(execution=True, campaign=False)
     spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
     spec["outputs"] = ["build/parser"]
-    plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+    plan = _fixture_plan()
     files["metadata/case.json"] = (
         "case_config",
         bind_registry_case_config(plan, spec, field="fixed_build_spec"),
@@ -3601,8 +3656,9 @@ def test_v2_fixed_nested_output_path_verifies(tmp_path):
 # T14/T15 (delta §8): model_audit, intel_snapshot and license_record are
 # required roles of every v2 execution/campaign bundle, partial
 # FAILED/INCONCLUSIVE ones included (the writer archives them for every
-# non-blocked bundle), and each document appears exactly with its report
-# summary. A blocked bundle carries none of them.
+# non-blocked bundle), and their content is bound to the bundle: the audit to the job and
+# report.model_audit, the intel documents to each other, the plan's case_id,
+# report.intel and plan.intel. A blocked bundle carries none of them.
 AUDIT_INTEL_ROLES = ("model_audit", "intel_snapshot", "license_record")
 AUDIT_INTEL_PATHS = {
     "model_audit": "model/audit.json",
@@ -3737,6 +3793,191 @@ def test_v2_partial_bundle_requires_model_audit_and_intel_roles(
     assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
     for role in expected:
         assert role in str(caught.value), caught.value
+
+
+def _foreign_license_document() -> bytes:
+    """A license record for the fixture snapshot that grants analysis only."""
+    documents = build_intel_documents(
+        None,
+        _ADVISORY_BODY,
+        case_id=FIXTURE_CASE_ID,
+        source_id="fixture-c-parser/advisory",
+        source_url="https://nvd.invalid/vuln/detail/CVE-2099-0001",
+        snapshot_digest="sha256:" + hashlib.sha256(_ADVISORY_BODY).hexdigest(),
+        license="CC0-1.0",
+        permitted_uses=("analysis",),
+    )
+    return jsonutil.canonical_bytes(documents.license_record) + b"\n"
+
+
+def _forged_audit_document() -> bytes:
+    record = json.loads(AUDIT_DOCUMENT)
+    record.update({"job_id": "evil", "provider": "", "outcome": "ok"})
+    return json.dumps(record).encode() + b"\n"
+
+
+def _audit_with(**changes) -> bytes:
+    record = json.loads(AUDIT_DOCUMENT)
+    record.update(changes)
+    return json.dumps(record).encode() + b"\n"
+
+
+def _snapshot_with_foreign_body() -> bytes:
+    """The fixture snapshot whose body no longer hashes to snapshot_digest."""
+    snapshot = json.loads(INTEL_SNAPSHOT_DOCUMENT)
+    snapshot["body_base64"] = base64.b64encode(b"other advisory\n").decode()
+    return jsonutil.canonical_bytes(snapshot) + b"\n"
+
+
+def _tamper_plan(files, **changes):
+    role, data = files["plan.json"]
+    plan = json.loads(data)
+    plan.update(changes)
+    files["plan.json"] = (role, jsonutil.canonical_bytes(plan) + b"\n")
+    return files
+
+
+_AUDIT_INTEL_TAMPERS = {
+    # report summaries: the documents are archived but not summarized, or the
+    # summary is not the documents' own.
+    "report_without_model_audit": (
+        lambda files: _report_with(files, model_audit=...), "model_audit"
+    ),
+    "report_without_intel": (lambda files: _report_with(files, intel=...), "intel"),
+    "report_without_both": (
+        lambda files: _report_with(files, model_audit=..., intel=...),
+        "model_audit",
+    ),
+    "report_model_audit_null": (
+        lambda files: _report_with(files, model_audit=None), "model_audit"
+    ),
+    "report_intel_null": (lambda files: _report_with(files, intel=None), "intel"),
+    "report_model_audit_junk": (
+        lambda files: _report_with(files, model_audit={"x": 1}), "model_audit"
+    ),
+    "report_model_audit_other_outcome": (
+        lambda files: _report_with(
+            files, model_audit={**AUDIT_SUMMARY, "outcome": "ok"}
+        ),
+        "model_audit",
+    ),
+    "report_intel_junk": (
+        lambda files: _report_with(files, intel="nonsense"), "intel"
+    ),
+    "report_intel_other_snapshot": (
+        lambda files: _report_with(
+            files, intel={**INTEL_SUMMARY, "snapshot_digest": OTHER_DIGEST}
+        ),
+        "intel",
+    ),
+    # the documents themselves.
+    "audit_forged": (
+        lambda files: files.update(
+            {"model/audit.json": ("model_audit", _forged_audit_document())}
+        ),
+        "model/audit.json",
+    ),
+    "audit_empty_provider": (
+        lambda files: files.update(
+            {"model/audit.json": ("model_audit", _audit_with(provider=""))}
+        ),
+        "AUDIT_INVALID",
+    ),
+    "audit_other_job": (
+        lambda files: files.update(
+            {"model/audit.json": ("model_audit", audit_document_for(str(uuid4())))}
+        ),
+        "another job",
+    ),
+    "license_not_json": (
+        lambda files: files.update(
+            {"intel/license.json": ("license_record", b"not json\n")}
+        ),
+        "intel/license.json",
+    ),
+    "snapshot_not_object": (
+        lambda files: files.update(
+            {"intel/snapshot.json": ("intel_snapshot", b"[]\n")}
+        ),
+        "intel/snapshot.json",
+    ),
+    "snapshot_body_digest_mismatch": (
+        lambda files: files.update(
+            {"intel/snapshot.json": ("intel_snapshot", _snapshot_with_foreign_body())}
+        ),
+        "MATERIAL_MISSING/DIGEST_MISMATCH",
+    ),
+    "license_refuses_use": (
+        lambda files: files.update(
+            {"intel/license.json": ("license_record", _foreign_license_document())}
+        ),
+        "LICENSE_REJECTED",
+    ),
+    # the plan anchors.
+    "plan_other_case": (
+        lambda files: _tamper_plan(files, case_id="other-case"),
+        "SOURCE_CASE_MISMATCH",
+    ),
+    "plan_intel_other_snapshot": (
+        lambda files: _tamper_plan(
+            files, intel={**PLAN_INTEL, "content_digest": OTHER_DIGEST}
+        ),
+        "content_digest",
+    ),
+    "plan_without_intel": (
+        lambda files: _tamper_plan(files, intel=None), "plan.intel"
+    ),
+    "plan_intel_without_source": (
+        lambda files: _tamper_plan(
+            files, intel={**PLAN_INTEL, "sources": ["https://other.invalid/a"]}
+        ),
+        "sources",
+    ),
+}
+
+_BOUND_SHAPES = {
+    "execution": (
+        lambda: _base_files(execution=True, campaign=False),
+        lambda: _manifest("execution"),
+    ),
+    "campaign": (
+        lambda: _base_files(execution=False, campaign=True),
+        lambda: _manifest("campaign", verdict=None, reason=None),
+    ),
+    "failed_partial": (
+        _partial_execution_files,
+        lambda: _manifest(
+            "execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING"
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("tamper", sorted(_AUDIT_INTEL_TAMPERS))
+@pytest.mark.parametrize("shape", sorted(_BOUND_SHAPES))
+def test_v2_audit_and_intel_content_is_bound_to_the_bundle(tmp_path, shape, tamper):
+    """T14/T15 (review SF-1): presence is not enough, the content binds.
+
+    The verifier runs ``verify_model_audit_document`` (audit valid, produced
+    by this bundle's job, ``report.model_audit`` its six-field summary) and
+    ``verify_intel_documents`` (both documents valid and agreeing, filed for
+    the plan's ``case_id``, ``report.intel`` and ``plan.intel`` bound, the
+    archived grant permitting the system use). Each tamper keeps the
+    manifest digests consistent and is ``INVALID_MANIFEST`` naming the fault.
+    """
+    make_files, make_manifest = _BOUND_SHAPES[shape]
+    manifest = make_manifest()
+    root = _write_v2_bundle(tmp_path, manifest, make_files(), name=f"{shape}-bound")
+    verify_bundle(root)
+
+    change, match = _AUDIT_INTEL_TAMPERS[tamper]
+    files = make_files()
+    change(files)
+    root = _write_v2_bundle(tmp_path, manifest, files, name=f"{shape}-{tamper}")
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
 
 
 @pytest.mark.parametrize(

@@ -19,6 +19,7 @@ import pytest
 from test_evidence_v2 import (
     AUDIT_SUMMARY,
     INTEL_SUMMARY,
+    PLAN_INTEL,
     _base_files,
     _manifest,
     _report_build_provenance,
@@ -85,6 +86,8 @@ def _with_build_spec_outputs(plan: dict, outputs: list[str]) -> dict:
     updated = deepcopy(plan)
     updated["build_spec"]["outputs"] = list(outputs)
     updated["build_recipe_digest"] = jsonutil.digest_json(updated["build_spec"])
+    # T14/T15: the frozen intel summary names the archived fixture snapshot.
+    updated["intel"] = deepcopy(PLAN_INTEL)
     # P2 #73 R5-B3: the registered BuildSpec is bound through case_config.
     bind_registry_case_config(updated)
     return updated
