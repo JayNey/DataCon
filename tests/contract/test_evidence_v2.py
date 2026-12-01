@@ -1296,6 +1296,8 @@ def test_v2_non_reuse_plan_and_report_must_not_claim_build_ref(tmp_path):
                 "schema_version": 2,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "build_ref": _build_ref(),
             }
         ).encode()
@@ -1318,6 +1320,8 @@ def test_campaign_report_must_not_carry_verdict_fields(tmp_path, field):
         "bundle_kind": "campaign",
         "build_provenance_rules_version": "build-provenance-v1",
         "build_provenance": _report_build_provenance(),
+        "model_audit": AUDIT_SUMMARY,
+        "intel": INTEL_SUMMARY,
         field: "REPRODUCED",
     }
     files["report.json"] = (
@@ -1346,6 +1350,8 @@ def test_v2_build_provenance_faces_are_fixed(tmp_path):
                     "report": True,
                     "build_provenance_rules_version": "build-provenance-v1",
                     "build_provenance": _report_build_provenance(face=face_name),
+                    "model_audit": AUDIT_SUMMARY,
+                    "intel": INTEL_SUMMARY,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -1851,6 +1857,8 @@ def test_verify_v2_partial_inconclusive_without_rule_is_accepted(tmp_path):
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -2079,6 +2087,8 @@ def test_campaign_bundle_with_candidate_seeds_requires_crash_seed_role(tmp_path)
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "candidate_seeds": [DIGEST],
             }
         ).encode("utf-8")
@@ -2165,6 +2175,8 @@ def test_campaign_crash_seed_enforcement_covers_int_crashes_alt_paths_and_corrup
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "crashes": 2,
             }
             if target == "report.json"
@@ -2230,6 +2242,8 @@ def test_campaign_crash_seed_enforcement_covers_int_crashes_alt_paths_and_corrup
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "candidate_seeds": [DIGEST],
             }
         ).encode("utf-8")
@@ -2417,6 +2431,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             }
         ).encode("utf-8")
         + b"\n",
@@ -2442,6 +2458,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2455,6 +2473,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2468,6 +2488,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2481,6 +2503,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2494,6 +2518,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2507,6 +2533,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "timed out",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
     ):
@@ -2539,6 +2567,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "evidence_complete": False,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             }
         ).encode("utf-8")
         + b"\n",
@@ -2661,6 +2691,8 @@ def test_b2_report_build_provenance_closed_schema_types_and_consistency(tmp_path
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=True),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             }
         ).encode("utf-8")
         + b"\n",
@@ -2758,6 +2790,8 @@ def test_s1_rejects_non_mapping_build_spec_and_dirty_rules_version(tmp_path):
                 {
                     "build_provenance_rules_version": dirty_version,
                     "build_provenance": _report_build_provenance(),
+                    "model_audit": AUDIT_SUMMARY,
+                    "intel": INTEL_SUMMARY,
                 }
             ).encode("utf-8")
             + b"\n",
@@ -2833,6 +2867,8 @@ def test_s2_campaign_crash_seed_supports_seed_digest_nested_fuzz_and_count_lower
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "fuzz": {"crashes": 2},
             }
         ).encode("utf-8")
@@ -3436,6 +3472,8 @@ def test_v2_fixed_carrier_builds_are_whitelisted_in_a_partial_bundle(
     partial_report = {
         "rule": None,
         "build_provenance": _report_build_provenance(comparable=False),
+        "model_audit": AUDIT_SUMMARY,
+        "intel": INTEL_SUMMARY,
     }
     for builds in ([], [_writer_build_record("vulnerable")]):
         clean = _with_carrier_builds(
@@ -3561,11 +3599,10 @@ def test_v2_fixed_nested_output_path_verifies(tmp_path):
 
 
 # T14/T15 (delta §8): model_audit, intel_snapshot and license_record are
-# required roles of a complete v2 execution/campaign bundle. A partial
-# (FAILED/INCONCLUSIVE) or blocked bundle carries each exactly when it was
-# produced: a report.model_audit summary needs model/audit.json, a report.intel
-# summary needs intel/snapshot.json and intel/license.json, and the two intel
-# documents appear together.
+# required roles of every v2 execution/campaign bundle, partial
+# FAILED/INCONCLUSIVE ones included (the writer archives them for every
+# non-blocked bundle), and each document appears exactly with its report
+# summary.
 AUDIT_INTEL_ROLES = ("model_audit", "intel_snapshot", "license_record")
 AUDIT_INTEL_PATHS = {
     "model_audit": "model/audit.json",
@@ -3640,51 +3677,66 @@ def test_v2_complete_bundle_requires_model_audit_and_intel_roles(
         assert role in str(caught.value), caught.value
 
 
-@pytest.mark.parametrize(
-    ("variant", "match"),
-    [
-        ("drop_model_audit", "model_audit"),
-        ("drop_intel_snapshot", "intel"),
-        ("drop_license_record", "intel"),
-        ("snapshot_without_license", "intel"),
-    ],
-)
-@pytest.mark.parametrize("shape", ["partial", "pre_build"])
-def test_v2_partial_bundle_carries_produced_audit_and_intel(
-    tmp_path, shape, variant, match
-):
-    """T14/T15: a FAILED partial bundle carries what it produced, no more.
-
-    A ``report.model_audit`` summary needs ``model/audit.json``; a
-    ``report.intel`` summary needs ``intel/snapshot.json`` and
-    ``intel/license.json``; the two intel documents appear together. A
-    partial or pre-build FAILED bundle in the writer's shape (all three
-    produced) verifies, and so does one that produced none of them (no
-    summary, no file); a summary without its document or half of the intel
-    pair is ``INVALID_MANIFEST``.
-    """
-    manifest = (
-        _manifest("execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING")
-        if shape == "partial"
-        else _manifest("execution", verdict="FAILED", reason="BUILD_FAILED")
+def _partial_inconclusive_files():
+    """INCONCLUSIVE before the six-replay rule, in the writer's partial shape."""
+    files = _partial_execution_files()
+    return _report_with(
+        files,
+        verdict="INCONCLUSIVE",
+        state="INCONCLUSIVE",
+        reason_code="RUN_INCOMPLETE",
+        missing=["replay did not complete"],
     )
-    make = _partial_execution_files if shape == "partial" else _pre_build_failed_files
-    for files in (make(), _without_audit_intel(make())):
-        root = _write_v2_bundle(tmp_path, manifest, files, name=f"{shape}-clean")
-        assert verify_bundle(root).manifest["verdict"] == "FAILED"
+
+
+_PARTIAL_SHAPES = {
+    "failed_partial": (
+        _partial_execution_files, "FAILED", "BUILD_PROVENANCE_MISSING"
+    ),
+    "failed_pre_build": (_pre_build_failed_files, "FAILED", "BUILD_FAILED"),
+    "inconclusive_partial": (
+        _partial_inconclusive_files, "INCONCLUSIVE", "RUN_INCOMPLETE"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["drop_model_audit", "drop_intel_snapshot", "drop_license_record", "strip_all"],
+)
+@pytest.mark.parametrize("shape", sorted(_PARTIAL_SHAPES))
+def test_v2_partial_bundle_requires_model_audit_and_intel_roles(
+    tmp_path, shape, variant
+):
+    """T14/T15 (review SF-2): partial bundles carry all three roles too.
+
+    The writer archives ``model/audit.json`` and the two intel documents for
+    every non-blocked bundle (``_evidence_artifacts`` and ``_build_report``
+    run for a pre-build ``_finish_failed`` as well), so a partial
+    FAILED, pre-build FAILED or pre-rule INCONCLUSIVE bundle in the writer's
+    shape verifies, and dropping any one role - or stripping all three files
+    together with their report summaries - is ``INVALID_MANIFEST`` naming
+    the missing role(s).
+    """
+    make, verdict, reason = _PARTIAL_SHAPES[shape]
+    manifest = _manifest("execution", verdict=verdict, reason=reason)
+    root = _write_v2_bundle(tmp_path, manifest, make(), name=f"{shape}-clean")
+    assert verify_bundle(root).manifest["verdict"] == verdict
 
     files = make()
-    if variant.startswith("drop_"):
-        _drop_audit_intel_role(files, variant[len("drop_") :])
+    if variant == "strip_all":
+        _without_audit_intel(files)
+        expected = AUDIT_INTEL_ROLES
     else:
-        _report_with(_without_audit_intel(files), model_audit=AUDIT_SUMMARY)
-        files["model/audit.json"] = ("model_audit", AUDIT_DOCUMENT)
-        files["intel/snapshot.json"] = ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT)
+        role = variant[len("drop_") :]
+        _drop_audit_intel_role(files, role)
+        expected = (role,)
     root = _write_v2_bundle(tmp_path, manifest, files, name=f"{shape}-{variant}")
-    with pytest.raises(BundleError) as caught:
+    with pytest.raises(BundleError, match="missing required roles") as caught:
         verify_bundle(root)
     assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
-    assert match in str(caught.value), caught.value
+    for role in expected:
+        assert role in str(caught.value), caught.value
 
 
 @pytest.mark.parametrize("summary", ["model_audit", "intel"])

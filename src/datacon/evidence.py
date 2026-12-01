@@ -135,8 +135,8 @@ V2_ROLE_NAMES = _V2_ROLE_NAMES
 # mandatory role for full v2 execution and campaign bundles; T14/T15 activate
 # ``model_audit``, ``intel_snapshot`` and ``license_record`` the same way
 # (delta §8: the writer archives the offline audit and the case's intel
-# documents for every execution/campaign bundle). A partial or blocked bundle
-# carries each one exactly when it was produced
+# documents for every non-blocked bundle, partial FAILED/INCONCLUSIVE ones
+# included). Each document and its report summary appear together
 # (``_verify_v2_produced_audit_intel``).
 # crash_seed is conditionally required only when a campaign records at least
 # one candidate seed; a zero-crash campaign legitimately has none
@@ -234,6 +234,13 @@ _V2_PARTIAL_EXECUTION_REQUIRED_ROLES = frozenset(
         "budget_snapshot",
         "execution_metadata",
         "case_config",
+        # T14/T15: the writer archives the offline audit and the case's intel
+        # documents for every non-blocked bundle (``_evidence_artifacts`` and
+        # ``_build_report``, pre-build ``_finish_failed`` included), so a
+        # partial bundle carries them too.
+        "model_audit",
+        "intel_snapshot",
+        "license_record",
     }
 )
 _V2_PARTIAL_EXECUTION_REQUIRED_PATHS = {
@@ -244,7 +251,16 @@ _V2_PARTIAL_EXECUTION_REQUIRED_PATHS = {
     "budget/snapshot.json": "budget_snapshot",
     "metadata/execution.json": "execution_metadata",
     "metadata/case.json": "case_config",
+    "model/audit.json": "model_audit",
+    "intel/snapshot.json": "intel_snapshot",
+    "intel/license.json": "license_record",
 }
+# Roles and report keys of the T14/T15 audit/intel evidence. A blocked
+# bundle carries none of them (delta §8).
+_V2_AUDIT_INTEL_ROLES = frozenset(
+    {"model_audit", "intel_snapshot", "license_record"}
+)
+_V2_AUDIT_INTEL_REPORT_KEYS = ("model_audit", "intel")
 # Pre-rule INCONCLUSIVE reasons that can legitimately occur before a complete
 # 6-replay verdict decision. Rule-backed 6-replay reasons (CONTROL_FAILED,
 # FIXED_STILL_VULNERABLE, INTERMITTENT, OTHER_CRASH, VERDICT_UNCLASSIFIED)
@@ -4942,24 +4958,28 @@ def _is_partial_execution(
 def _verify_v2_produced_audit_intel(
     report: Mapping[str, Any], roles: set[str]
 ) -> None:
-    """A v2 bundle archives the audit/intel documents its report summarizes.
+    """Each archived audit/intel document and its report summary go together.
 
-    T14/T15 (delta §8): a complete execution/campaign bundle requires
-    ``model_audit``, ``intel_snapshot`` and ``license_record`` through the
-    role table. A partial (FAILED/INCONCLUSIVE) or blocked bundle carries
-    each one exactly when it was produced, so the report's own summary is
-    the anchor: a non-null ``report.model_audit`` needs ``model/audit.json``,
-    a non-null ``report.intel`` needs both ``intel/snapshot.json`` and
-    ``intel/license.json``, and the two intel documents only appear
-    together. A bundle that produced none of them (no summary, no file),
-    such as a pre-build FAILED or a blocked bundle, still verifies. Any
-    breach is ``INVALID_MANIFEST``.
+    T14/T15 (delta §8), for execution/campaign bundles (partial ones
+    included): ``model_audit`` is archived exactly when ``report.model_audit``
+    is a non-null summary object, ``intel_snapshot`` and ``license_record``
+    are archived together and exactly when ``report.intel`` is one. The role
+    tables already require all three documents, so in practice both summaries
+    must be JSON objects - missing, null or any other value is
+    ``INVALID_MANIFEST``. Their content is bound afterwards by
+    ``_verify_v2_audit_intel_binding``.
     """
-    if report.get("model_audit") is not None and "model_audit" not in roles:
+    for key in _V2_AUDIT_INTEL_REPORT_KEYS:
+        value = report.get(key)
+        if value is not None and not isinstance(value, dict):
+            raise BundleError(
+                "INVALID_MANIFEST", f"report.{key} must be a JSON object"
+            )
+    has_audit = "model_audit" in roles
+    if has_audit != (report.get("model_audit") is not None):
         raise BundleError(
             "INVALID_MANIFEST",
-            "report.model_audit is set but the bundle archives no model_audit "
-            "(model/audit.json)",
+            "model/audit.json and report.model_audit must appear together",
         )
     intel_roles = {"intel_snapshot", "license_record"} & roles
     if intel_roles and len(intel_roles) != 2:
@@ -4968,11 +4988,11 @@ def _verify_v2_produced_audit_intel(
             "intel_snapshot and license_record must be archived together, "
             f"but the bundle carries only {sorted(intel_roles)[0]}",
         )
-    if report.get("intel") is not None and not intel_roles:
+    if bool(intel_roles) != (report.get("intel") is not None):
         raise BundleError(
             "INVALID_MANIFEST",
-            "report.intel is set but the bundle archives no intel_snapshot/"
-            "license_record (intel/snapshot.json, intel/license.json)",
+            "intel/snapshot.json, intel/license.json and report.intel must "
+            "appear together",
         )
 
 
@@ -5244,7 +5264,11 @@ def _verify_bundle_v2(
     if data is None:
         data = _read_listed_files(root_path, listed)
     _verify_v2_build_records(listed, data)
-    _verify_v2_produced_audit_intel(_parse_json_file(data, "report.json"), roles)
+    if bundle_kind == "blocked":
+        # Only now parsed: execution/campaign reuse the report read above.
+        _verify_v2_produced_audit_intel(
+            _parse_json_file(data, "report.json"), roles
+        )
     if bundle_kind in ("execution", "campaign"):
         _verify_v2_provenance_rules_version(
             manifest,
@@ -5281,6 +5305,10 @@ def _verify_bundle_v2(
             manifest_reason=manifest_reason,
             data=data,
         )
+    else:
+        # Last, so the build/reuse/replay faults above keep their reason codes;
+        # ``report`` is the one parsed for the verdict binding above.
+        _verify_v2_produced_audit_intel(report, roles)
 
     return BundleVerification(
         root=root_path,

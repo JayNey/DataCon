@@ -17,6 +17,8 @@ from uuid import uuid4
 
 import pytest
 from test_evidence_v2 import (
+    AUDIT_SUMMARY,
+    INTEL_SUMMARY,
     _base_files,
     _manifest,
     _report_build_provenance,
@@ -185,6 +187,8 @@ def _write_validation(
         "build_provenance": _report_build_provenance(),
         "build_ref": resolved_report_build_ref,
         "reuse_origin": resolved_report_origin,
+        "model_audit": AUDIT_SUMMARY,
+        "intel": INTEL_SUMMARY,
     }
     files["report.json"] = (
         "report_json",
