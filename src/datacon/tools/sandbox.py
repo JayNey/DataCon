@@ -2417,12 +2417,20 @@ class DockerSandbox:
                             self._kill(name)
                         break
                     try:
-                        running = (
-                            self._inspect(name).get("State", {}).get("Running")
-                        )
+                        container_state = self._inspect(name).get("State", {})
                     except SandboxError:
-                        running = False
-                    if running is False:
+                        container_state = {"Running": False}
+                    # ``docker start -a`` can return to us before the daemon
+                    # has the process running: a ``created`` container has
+                    # not run yet, so ``Running=False`` there is not "stopped".
+                    # Treating it as stopped copied nothing and released the
+                    # runner before it produced its files. A container that
+                    # never leaves ``created`` ends the attach (handled above)
+                    # or runs into the deadline.
+                    if (
+                        container_state.get("Running") is False
+                        and container_state.get("Status") != "created"
+                    ):
                         break
                     time.sleep(0.1)
                 else:

@@ -276,4 +276,4 @@ datacon verify-bundle ./family-export/rounds/1              # guided 还要复�
 - 把 `intel/license.json` 换成非 JSON 并重算清单摘要，报 `INVALID_MANIFEST`。
 - 给回放 `stderr.log` 追加 1 字节，报 `DIGEST_MISMATCH`。
 
-guided 共跑了 6 次，其中 5 次 `COMPLETED`/`REPRODUCED`。第 1 次（`d32e3b3b…`）的 fuzz 容器报告了 1 个 crash（`DATACON_FUZZ_RESULT code=86 crashes=1`），但取回的 `/work/crash-0` 与报告的大小或 sha256 不符（`capture_error`），campaign 以 `FAILED`/`RUN_INCOMPLETE` 失败关闭，family 随之终止，没有产出伪造的包。同一份日志里也出现了 `chmod -R u+w /work failed`。根因没有定位，疑似与本机 amd64 仿真下 docker 组已知的偶发失败（`test_fuzz_isolation` 等）同源；真实 campaign 坐标在 CI（原生 amd64）上一直通过。失败路径本身符合失败关闭的要求，不影响验收结论，取回不一致的根因另行跟踪。
+guided 共跑了 6 次，其中 5 次 `COMPLETED`/`REPRODUCED`。第 1 次（`d32e3b3b…`）的 fuzz 容器报告了 1 个 crash（`DATACON_FUZZ_RESULT code=86 crashes=1`），但取回的 `/work/crash-0` 与报告的大小或 sha256 不符（`capture_error`），campaign 以 `FAILED`/`RUN_INCOMPLETE` 失败关闭，family 随之终止，没有产出伪造的包。根因（2026-12-02 定位）：`docker start -a` 返回时容器有时仍处于 `created`，sandbox 的产物等待循环把 `Running=False` 当成“已停止”，在 runner 产出文件之前就复制并放行。3 路并发下 24 次真实 campaign 失败 7 次；修复后同条件 24 次全过。修复与回归测试见 `test_artifact_wait_keeps_polling_while_the_container_is_still_created`。日志里的 `chmod -R u+w /work failed` 每次构建都会出现，与此无关（属于 #81 的 runner 噪声）。
