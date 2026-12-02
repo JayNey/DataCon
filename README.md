@@ -115,6 +115,8 @@ uv run datacon verify-bundle ./evidence-export
 
 拒绝、摘要不符和过期的可复制命令见[审核与恢复](#审核与恢复)。
 
+v0.2 的 family 流程（`schema_version: 2` 请求，fixed 与 guided 两种模式）用 `examples/request-v2-fixed.json`、`examples/request-v2-guided.json` 提交，审核与导出都按 family 进行（`datacon review FAMILY_ID …`、`datacon export --family FAMILY_ID --out DIR`）。完整命令与 2026-12-01 的端到端验收记录见 [v0.2 README §8](docs/spec/v0.2/README.md#8-验收与门禁)。
+
 ## CLI 与退出码
 
 | 命令 | 行为 |

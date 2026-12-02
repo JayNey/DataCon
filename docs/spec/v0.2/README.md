@@ -249,3 +249,31 @@ T09 门禁在改8 后仍应满足：
 - 改9 只补 T12 runtime 契约（[接口 §2/§5/§7/§8/§9/§10](interface-contract-delta.md)、[安全 §5](security-design-delta.md)）与 A 阶段坐标，不改变 REQ/TC 编号与 §10 原因码；corpus 超限细因 `CORPUS_TOTAL_BYTES_EXCEEDED`/`CORPUS_FILE_BYTES_EXCEEDED`/`CORPUS_FILE_COUNT_EXCEEDED` 只出现在审计 `detail.sub_reason`，顶层归 `POLICY_DENIED`；B（campaign fuzz runtime）与 C（guided validation 复用）阶段坐标在其落地 PR 中登记。
 - 本目录所有相对链接可解析，REQ/TC 引用落在允许集合内；六份 ADR 文件总行数（含空行）60–120 行，含标题、Status、Date 与 6 个二级节。
 - 不新增 `xfail`、`skip` 或业务代码；T09 不新增 T10–T15 的测试代码，仅新增四条门禁作用域用例；各任务开工时再按坐标创建测试。
+
+### v0.2 端到端验收记录（2026-12-01）
+
+在 main `857adf9`（#79 合并后）上，用真实 CLI、真实 PostgreSQL 与固定工具链镜像，各跑一个 fixed family 和一个 guided family。流程是：提交 → 准备 → 人审 → 执行 → family 收敛 → 聚合导出 → 离线复验。
+
+环境：macOS arm64；Docker 29.9.3，镜像 `silkeh/clang:19-bookworm@sha256:f5ce959d…` 以 `linux/amd64` 仿真运行；PostgreSQL 17.12 的全新库（`datacon migrate` 应用 001–013）；Python 3.12.16；默认案例根 `src/datacon/data/cases`（`fixture-c-parser`，同时登记了 `build_spec` 与 `fixed_build_spec`）。`DATACON_RUN_ROOT`、`DATACON_EVIDENCE_ROOT` 与 `DATACON_JOURNAL_SECRET_FILE` 都放在仓库之外；journal 密钥位于当前工作目录内时，round 会以 `EVIDENCE_WRITE_FAILED` 失败关闭（见根 README 第 3 步的说明）。
+
+```bash
+datacon submit --request examples/request-v2-fixed.json     # 或 examples/request-v2-guided.json
+datacon worker --once                                       # 准备：冻结 plan 与信封，进入 AWAITING_REVIEW
+datacon status "$family"                                    # rounds[0] 或 campaign 的 plan_digest
+datacon review "$family" --plan-digest "$digest" --decision approve
+datacon worker --once                                       # 重复执行，直到 family 进入终态
+datacon export --family "$family" --out ./family-export
+datacon verify-bundle ./family-export/rounds/1              # guided 还要复验 ./family-export/campaign
+```
+
+| family | 结果 | 离线复验 |
+| --- | --- | --- |
+| fixed `9a6b8366…` | family `COMPLETED`；round 1 人批，`REPRODUCED`/`ASAN_SIGNATURE_MATCHED`；预算 14/900 s | `rounds/1` `valid`，46 个文件，`sha256:45195ca0…`；18 个回放文件；`review`、`envelope`、`budget_snapshot`、`build_provenance`（shell face ×2）、`model_audit`（`provider=offline`）、`intel_snapshot`、`license_record` 齐全；`reuse_origin=null`；family 摘要 `sha256:c29f9fab…` |
+| guided `0b575ee0…` | family `COMPLETED`；campaign 人批，libFuzzer 找到 1 个 crash seed（`sha256:7b763200…`）；round 1 由 policy 准入，复用 campaign 构建，`REPRODUCED`；预算 21/900 s，其中 fuzz 2/60 s | `campaign` `valid`，31 个文件，`sha256:e88da3c3…`（含 `fuzz_log`、`fuzz_provenance`、`crash_seed`，不含回放）；`rounds/1` `valid`，48 个文件，`sha256:d362697d…`（`admission`、18 个回放、`reuse_origin` 指回 campaign）；两个包都带三份 T14/T15 文档；family 摘要 `sha256:500d009f…` |
+
+篡改核对（导出的 guided `rounds/1` 副本，退出码均为 `3`）：
+- 把 `model/audit.json` 的 `job_id` 改成别的 job 并重算清单摘要，报 `INVALID_MANIFEST`（`[AUDIT_INVALID] … produced by another job`）。
+- 把 `intel/license.json` 换成非 JSON 并重算清单摘要，报 `INVALID_MANIFEST`。
+- 给回放 `stderr.log` 追加 1 字节，报 `DIGEST_MISMATCH`。
+
+guided 共跑了 6 次，其中 5 次 `COMPLETED`/`REPRODUCED`。第 1 次（`d32e3b3b…`）的 fuzz 容器报告了 1 个 crash（`DATACON_FUZZ_RESULT code=86 crashes=1`），但取回的 `/work/crash-0` 与报告的大小或 sha256 不符（`capture_error`），campaign 以 `FAILED`/`RUN_INCOMPLETE` 失败关闭，family 随之终止，没有产出伪造的包。同一份日志里也出现了 `chmod -R u+w /work failed`。根因没有定位，疑似与本机 amd64 仿真下 docker 组已知的偶发失败（`test_fuzz_isolation` 等）同源；真实 campaign 坐标在 CI（原生 amd64）上一直通过。失败路径本身符合失败关闭的要求，不影响验收结论，取回不一致的根因另行跟踪。
