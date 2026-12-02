@@ -31,7 +31,7 @@ from test_build_spec_execution import (
 CAMPAIGN_OUTPUTS = ["parser", "fuzzer"]
 # The fixture build's reviewed shell face (both versions, normalized); the
 # registered build_spec's shell_face_digest is its digest.
-FIXTURE_SHELL_FACE = b"datacon-build-runner: warning: chmod -R u+w /work failed\n"
+FIXTURE_SHELL_FACE = b"$ sh ./build.sh\n"
 FACE_FLAGS = ["-fsanitize=address", "-g", "-O1", "-I../include", "-D_GNU_SOURCE"]
 
 

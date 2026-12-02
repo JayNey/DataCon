@@ -2121,6 +2121,7 @@ def test_build_with_spec_missing_primary_output_never_falls_back_to_work_parser_
             {
                 "/work/parser": b"UNRELATED-STALE-BINARY",
                 "/work/build/compile_commands.json": face_bytes,
+                sandbox_mod.DEFAULT_SHELL_FACE_PATH: b"$ sh ./build.sh\n",
             },
             set(),
             {"Running": False, "Status": "exited", "ExitCode": 0},
@@ -2160,7 +2161,9 @@ def test_build_with_spec_missing_primary_output_never_falls_back_to_work_parser_
     assert shell_res.artifact is None
     assert shell_res.log_truncated is False
     assert shell_res.metadata["provenance_face_truncated"] is False
-    assert shell_res.provenance_face == shell_res.log
+    # #81: the shell face is the runner-written face file, not the step log.
+    assert shell_res.provenance_face == b"$ sh ./build.sh\n"
+    assert shell_res.provenance_face != shell_res.log
 
 
 @pytest.mark.parametrize("mode", ["truncated_stream", "oversize_bytes", "shell_stream_truncated"])
@@ -2188,11 +2191,16 @@ def test_build_with_spec_provenance_face_truncation_and_oversize_fail_closed(
         def fake_start_shell(
             name, *, deadline_seconds, artifact=False, extra_copy_paths=()
         ):
+            # #81: the shell face is its own file; a truncated face file
+            # (not a truncated step stream) is what fails the face closed.
             return (
                 b"truncated log...",
                 _build_result_marker(artifact_bytes, code=0),
-                {out_path: artifact_bytes},
-                {"stdout"},
+                {
+                    out_path: artifact_bytes,
+                    sandbox_mod.DEFAULT_SHELL_FACE_PATH: b"$ sh ./build.sh\n",
+                },
+                {"stdout", sandbox_mod.DEFAULT_SHELL_FACE_PATH},
                 {"Running": False, "Status": "exited", "ExitCode": 0},
                 False,
                 0,
@@ -6783,3 +6791,93 @@ def test_blocked_bundle_does_not_carry_intel_documents(
     report = json.loads(verified.file_data["report.json"])
     assert report["bundle_kind"] == "blocked"
     assert "intel" not in report
+
+
+# ---------------------------------------------------------------------------
+# #81: the shell face is the recipe's own output, not the container step's
+# ---------------------------------------------------------------------------
+
+
+def test_shell_face_records_only_the_recipe_output_with_its_command(tmp_path):
+    """#81: the face is ``$ <build argv>`` plus what that command printed.
+
+    Before the fix the shell face was the whole container step (runner
+    warnings, wrapper lines), so the registered fixture face was literally
+    ``datacon-build-runner: warning: chmod -R u+w /work failed``. Now the
+    runner writes the face itself, at a fixed ``/work`` path: one header
+    line per executed BuildSpec command (the registered argv, without the
+    executor's version argument, so both versions share one face) followed
+    by that command's merged stdout/stderr. The step's build log still
+    carries the recipe output.
+    """
+    from dataclasses import replace
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "build.sh").write_text(
+        "#!/bin/sh\n"
+        'echo "compiling $1"\n'
+        'echo "note: from stderr" >&2\n'
+        'printf "ELF-PARSER" > out/parser\n',
+        encoding="utf-8",
+    )
+    (work / "out").mkdir()
+    spec = _shell_spec(
+        face_digest="sha256:" + "a" * 64,
+        review={
+            "reviewer_id": "reviewer-01",
+            "reviewed_at": "2099-01-01T00:00:00Z",
+            "face_kind": "build_log",
+        },
+    )
+    plan = prepare_build_spec_execution(spec)
+    assert plan.provenance_face_container_path is not None
+    assert plan.provenance_face_container_path.startswith("/work/")
+    face_path = work / "shell-face.log"
+    plan_for_host = replace(
+        plan,
+        primary_output_container_path=str(work / "out" / "parser"),
+        output_container_paths=(("out/parser", str(work / "out" / "parser")),),
+        provenance_face_container_path=str(face_path),
+    )
+    faces = {}
+    for version in ("vulnerable", "fixed"):
+        cmd = build_runner_command(
+            plan_for_host,
+            stage_fixture=False,
+            emit_result_marker=True,
+            wait_for_release=False,
+            build_version=version,
+        )
+        proc = subprocess.run(
+            cmd, cwd=str(work), capture_output=True, text=True, timeout=15, check=False
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        # The build log keeps the recipe output.
+        assert f"compiling {version}" in proc.stdout + proc.stderr
+        faces[version] = face_path.read_text(encoding="utf-8")
+    assert faces["vulnerable"] == (
+        "$ sh ./build.sh\ncompiling vulnerable\nnote: from stderr\n"
+    )
+    assert "DATACON_BUILD_RESULT" not in faces["vulnerable"]
+    assert "datacon-build-runner" not in faces["vulnerable"]
+
+
+def test_shell_face_is_read_from_its_file_not_from_the_step_log(tmp_path):
+    """#81: the sandbox takes the shell face from the runner's face file."""
+    spec = _shell_spec(
+        face_digest="sha256:" + "a" * 64,
+        review={
+            "reviewer_id": "reviewer-01",
+            "reviewed_at": "2099-01-01T00:00:00Z",
+            "face_kind": "build_log",
+        },
+    )
+    plan = prepare_build_spec_execution(spec)
+    script = render_build_runner_script(
+        stage_fixture=True, emit_result_marker=True, wait_for_release=True,
+        shell_face_log=plan.provenance_face_container_path,
+    )
+    # The staging chmod never targets the root-owned /work tmpfs itself.
+    assert "chmod -R u+w /work 2>" not in script
+    assert "! -type l" in script
