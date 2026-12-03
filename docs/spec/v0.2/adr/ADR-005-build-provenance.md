@@ -15,7 +15,7 @@ v0.1 要求两版使用相同的工具链、镜像、harness、依赖、编译�
 
 ## Decision
 
-1. **统一 BuildSpec**。构建输入使用 `BuildSpec`，`kind` 限定为 `cmake`、`make` 或 `shell`。字段只有 `kind`、`configure`（仅 cmake）、`build`、`install`（可选）、`env`、`outputs`、`declared_compile_flags`，以及 shell 专属的 `shell_recipe_digest`、`shell_face_digest`、`shell_face_review`。删除 `make_env`：Make 的 `CC` shim 通过 `env.CC` 注入，`env` 是唯一的构建环境来源。plan 另显式列出归一化后的 `compile_flags`；两者必须一致，且都进入 `plan_digest`。
+1. **统一 BuildSpec**。构建输入使用 `BuildSpec`，`kind` 限定为 `cmake`、`make` 或 `shell`。字段只有 `kind`、`configure`（仅 cmake）、`build`、`install`（可选）、`env`、`outputs`、`declared_compile_flags`、可选的 `source_tree`（从钉定 bundle 的该版本 commit 导出整棵源码树参与构建，#80，见接口契约增量第 5 节），以及 shell 专属的 `shell_recipe_digest`、`shell_face_digest`、`shell_face_review`。删除 `make_env`：Make 的 `CC` shim 通过 `env.CC` 注入，`env` 是唯一的构建环境来源。plan 另显式列出归一化后的 `compile_flags`；两者必须一致，且都进入 `plan_digest`。
 2. **固定模板注入**。构建命令由工具执行器用固定模板和参数数组拼装，不接受自由 shell。`shell` 配方属于 legacy：可以继续运行已审核的固定脚本，但必须单独审核其核对面，默认不构成可比性证据。
 3. **shell 核对面与配方摘要分离**。`shell_recipe_digest` 只表示配方文本摘要，不是核对面；`shell_face_digest` 是案例注册表预审基线核对面（已做路径/时间戳归一化）的 SHA-256，由 `shell_face_review` 记录审核人、审核时间与面类型。冻结阶段校验两者非空，构建阶段对实际核对面走同一归一化后比对摘要（shell 核对面只含 runner 记录的 `$ <命令>` 行与配方命令自身的输出，不含 runner 噪声，见接口契约增量第 5 节，#81）；三种构建系统的核对面原文以 `build_provenance` 角色按固定文件名（`compile_commands.json`、`cc-shim.log`、`shell-face.log`，见[接口契约增量](../interface-contract-delta.md)第 8 节）归档，不能只留配方摘要。
 4. **生效参数核对面**。CMake 读取构建目录的 `compile_commands.json`；Make 使用 `env.CC` 指向的 `CC` shim，由 shim 记录每次调用的编译器与参数；shell legacy 必须提供经审核的日志核对面。没有核对面时，在冻结计划阶段返回 `BUILD_PROVENANCE_MISSING`，不允许“先构建再看”。
