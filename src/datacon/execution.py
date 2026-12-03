@@ -51,6 +51,12 @@ from datacon.tools.model_outlet import (
     validate_model_audit_document,
     verify_model_audit_document,
 )
+from datacon.tools.source import (
+    ExportedTree,
+    GitRepository,
+    SourceToolError,
+    TransientSourceToolError,
+)
 from datacon.tools.sandbox import (
     MAX_ARTIFACT_BYTES,
     MAX_LOG_BYTES,
@@ -2648,13 +2654,27 @@ def _make_staging_tree_readable(directory: Path) -> None:
         ) from error
 
 
+# #80: an exported repository tree is staged under this reserved directory
+# of the reviewed copy, so the build sees it at ``/fixture/source-tree`` (and,
+# after the runner's staging copy, at ``/work/source-tree``).
+SOURCE_TREE_DIRECTORY = "source-tree"
+
+
 def _stage_materials(
     context: ExecutionContext,
     materials_dir: Path,
     material_digests: Mapping[str, str],
     label: str,
+    *,
+    source_tree: ExportedTree | None = None,
 ) -> tuple[Path, dict[str, str]]:
-    """Copy the verified material tree outside the run root and re-hash it."""
+    """Copy the verified material tree outside the run root and re-hash it.
+
+    With ``source_tree`` the exported repository tree is written under
+    ``SOURCE_TREE_DIRECTORY`` and re-hashed with the materials immediately
+    before mounting; ``staged_materials`` keeps naming only case materials
+    (the tree is named by the build record's ``source_tree`` summary).
+    """
     _verify_materialized_tree(materials_dir, material_digests)
     is_v2 = _is_v2_context(context)
     if is_v2:
@@ -2668,9 +2688,34 @@ def _stage_materials(
         }
     else:
         stage_digests = dict(material_digests)
+    tree_digests: dict[str, str] = {}
+    if source_tree is not None:
+        prefix = SOURCE_TREE_DIRECTORY + "/"
+        clash = sorted(
+            relative
+            for relative in stage_digests
+            if relative == SOURCE_TREE_DIRECTORY or relative.startswith(prefix)
+        )
+        if clash:
+            raise ExecutionBlocked(
+                "MATERIAL_MISSING",
+                f"case material {clash[0]} uses the reserved {prefix} directory",
+            )
+        tree_digests = {
+            prefix + path: _digest(data)
+            for path, (data, _executable) in source_tree.files.items()
+        }
     directory = _new_staging_directory(context, label)
     try:
         staged: dict[str, str] = {}
+        if source_tree is not None:
+            for path, (data, executable) in sorted(source_tree.files.items()):
+                _write_staged_file(
+                    directory,
+                    SOURCE_TREE_DIRECTORY + "/" + path,
+                    data,
+                    0o555 if executable else 0o444,
+                )
         for relative in sorted(stage_digests):
             source = materials_dir / Path(relative)
             data = _read_run_file_bounded(
@@ -2700,7 +2745,7 @@ def _stage_materials(
             recipe.chmod(0o555)
         _make_staging_tree_readable(directory)
         # Hash the staged copy, not the source, immediately before mounting.
-        _verify_materialized_tree(directory, stage_digests)
+        _verify_materialized_tree(directory, {**stage_digests, **tree_digests})
         return directory, staged
     except (ExecutionBlocked, ExecutionFailed):
         _discard_staging(directory)
@@ -3566,6 +3611,7 @@ def _persist_build(
     token: str,
     *,
     staged_materials: Mapping[str, str] | None = None,
+    source_tree: ExportedTree | None = None,
 ) -> dict[str, Any]:
     run_root = _work_root(context)
     generation_root = _generation_root(context)
@@ -3718,6 +3764,9 @@ def _persist_build(
         # Bind the build result to the exact bytes copied out of the run root
         # and mounted for this attempt, not just to the case's current files.
         payload["staged_materials"] = dict(staged_materials)
+    if source_tree is not None:
+        # #80: name the exact repository tree this build was staged from.
+        payload["source_tree"] = source_tree_summary(source_tree)
     _write_journal(
         run_root,
         f"build:{result.version}",
@@ -7612,6 +7661,86 @@ def _expected_build_materials(context: ExecutionContext) -> dict[str, str]:
     return expected
 
 
+def source_tree_summary(tree: ExportedTree) -> dict[str, Any]:
+    """The build record's closed ``source_tree`` summary (#80)."""
+    return {
+        "commit": tree.commit,
+        "tree": tree.tree_oid,
+        "digest": tree.digest,
+        "file_count": len(tree.files),
+    }
+
+
+def _export_source_tree(context: ExecutionContext, version: str) -> ExportedTree:
+    """Export the pinned commit tree of ``version`` from the case bundle (#80).
+
+    The bundle bytes must match the plan's ``repository.bundle_digest`` and
+    the version ref must resolve to the plan's pinned revision; the tree is
+    read from a private bare clone of exactly those bytes. Deterministic
+    faults (digest, missing ref, symlink, submodule, size) block the round
+    as ``MATERIAL_MISSING``; a transient Git failure fails it as
+    ``RUN_INCOMPLETE``.
+    """
+    repository = context.case.repository
+    plan_repository = context.plan.get("repository")
+    revisions = context.plan.get("revisions")
+    if not (
+        isinstance(repository, Mapping)
+        and isinstance(plan_repository, Mapping)
+        and isinstance(revisions, Mapping)
+    ):
+        raise ExecutionBlocked(
+            "MATERIAL_MISSING", "the case has no pinned repository to build from"
+        )
+    bundle_relative = repository.get("bundle")
+    refs = repository.get("refs")
+    expected = revisions.get(version)
+    if not (
+        isinstance(bundle_relative, str)
+        and isinstance(refs, Mapping)
+        and isinstance(refs.get(version), str)
+        and isinstance(expected, str)
+    ):
+        raise ExecutionBlocked(
+            "MATERIAL_MISSING", "the case repository pins no ref for " + version
+        )
+    try:
+        bundle, _ = context.case.read_material(
+            bundle_relative, plan_repository.get("bundle_digest")
+        )
+    except CaseConfigurationError as error:
+        raise ExecutionBlocked("MATERIAL_MISSING", error.message) from error
+    directory = _new_staging_directory(context, f"source-tree-{version}")
+    failure: BaseException | None = None
+    try:
+        bundle_path = directory / "repository.bundle"
+        bundle_path.write_bytes(bundle)
+        try:
+            git = GitRepository.from_bundle(
+                bundle_path, directory / "repository.git", refs=(refs[version],)
+            )
+            commit = git.resolve_commit(refs[version], expected=expected)
+            return git.export_tree(commit)
+        except TransientSourceToolError as error:
+            raise ExecutionFailed(
+                "RUN_INCOMPLETE", f"the source tree could not be read: {error.message}"
+            ) from error
+        except SourceToolError as error:
+            raise ExecutionBlocked(
+                "MATERIAL_MISSING", f"the source tree cannot be built from: {error.message}"
+            ) from error
+    except OSError as error:
+        failure = error
+        raise ExecutionFailed(
+            "EVIDENCE_WRITE_FAILED", f"cannot export the source tree: {error}"
+        ) from error
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        _cleanup_staging(directory, failure)
+
+
 def _do_build(
     dsn: str,
     context: ExecutionContext,
@@ -7638,14 +7767,20 @@ def _do_build(
     try:
         # The container only ever mounts this copy. A writer limited to the
         # run root cannot replace the bytes after this point.
+        build_spec = (
+            _build_spec_from_context(context) if _is_v2_context(context) else None
+        )
+        source_tree = (
+            _export_source_tree(context, version)
+            if build_spec is not None and build_spec.get("source_tree") is True
+            else None
+        )
         staging, staged_materials = _stage_materials(
             context,
             materials_dir,
             material_digests,
             f"build-{version}-attempt-{attempt_no}",
-        )
-        build_spec = (
-            _build_spec_from_context(context) if _is_v2_context(context) else None
+            source_tree=source_tree,
         )
         if build_spec is not None:
             try:
@@ -7679,6 +7814,7 @@ def _do_build(
             attempt_no,
             token,
             staged_materials=staged_materials,
+            **({"source_tree": source_tree} if source_tree is not None else {}),
         )
     except BaseException as error:
         failure = error

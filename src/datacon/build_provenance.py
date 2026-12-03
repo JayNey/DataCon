@@ -1839,7 +1839,11 @@ def validate_build_spec_for_freeze(
             f"build_spec.kind must be one of {sorted(_VALID_KINDS)}, got {kind!r}"
         )
 
-    allowed_keys = set(_COMMON_REQUIRED_SPEC_FIELDS) | {"install"} | set(_SHELL_ONLY_SPEC_FIELDS)
+    allowed_keys = (
+        set(_COMMON_REQUIRED_SPEC_FIELDS)
+        | {"install", "source_tree"}
+        | set(_SHELL_ONLY_SPEC_FIELDS)
+    )
     required_keys = set(_COMMON_REQUIRED_SPEC_FIELDS)
     if kind == "cmake":
         allowed_keys.add("configure")
@@ -1858,6 +1862,10 @@ def validate_build_spec_for_freeze(
         return _freeze_fail(
             f"build_spec ({kind}) is missing required field(s): {', '.join(missing_keys)}"
         )
+
+    # #80: optional, any kind - build from the pinned repository tree.
+    if "source_tree" in build_spec and type(build_spec["source_tree"]) is not bool:
+        return _freeze_fail("build_spec.source_tree must be true or false")
 
     # Validate common fields.
     build_err = _validate_str_list(
