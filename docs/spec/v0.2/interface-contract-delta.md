@@ -297,7 +297,7 @@ BuildSpec 只有一套字段：`kind`、`configure`（仅 cmake）、`build`、`
 
 **campaign 双产物（改9）**。campaign child 每版只构建一次，`outputs` 同时列出回放用 parser（ASan）与 fuzzer（libFuzzer + 固定 shim）两个产物，二者都以 `build_artifact` 角色归档；按“固定路径”的 `BuildSpec.outputs` 映射落在 `build/{version}/` 下（默认 `build/{version}/parser` 与 `build/{version}/fuzzer`）。guided validation 复用 campaign 两版的这两个产物，不重新构建；fixed execution/validation 照常构建两版回放产物，不产 fuzzer。
 
-`install` 为可选数组，缺省等价于 `[]`。`shell_recipe_digest` 只表示配方摘要，不是核对面；`shell_face_digest` 为案例注册表预审基线核对面（已做路径与时间戳归一化）的 SHA-256，`shell_face_review` 记录审核人、审核时间与核对面类型。冻结阶段校验 `shell_face_digest` 与 `shell_face_review` 非空；构建阶段对实际构建日志执行同一路径/时间戳归一化后计算摘要并与 `shell_face_digest` 比对，不符即返回 `BUILD_PROVENANCE_MISSING`。
+`install` 为可选数组，缺省等价于 `[]`。`shell_recipe_digest` 只表示配方摘要，不是核对面；`shell_face_digest` 为案例注册表预审基线核对面（已做路径与时间戳归一化）的 SHA-256，`shell_face_review` 记录审核人、审核时间与核对面类型。冻结阶段校验 `shell_face_digest` 与 `shell_face_review` 非空；构建阶段对实际核对面执行同一路径/时间戳归一化后计算摘要并与 `shell_face_digest` 比对，不符即返回 `BUILD_PROVENANCE_MISSING`。**shell 核对面的内容（#81）**：由构建 runner 写入固定路径 `/work/.datacon-shell-face.log`，对每个实际执行的 BuildSpec 命令（`build`，以及非空的 `install`）先写一行 `$ <命令>`（注册的 argv 按 POSIX shell 引号规则拼接，不含执行器追加的版本参数，因此两版共用一个核对面），再写该命令合并后的 stdout/stderr。runner 与 wrapper 自身的输出（暂存警告、`DATACON_BUILD_RESULT` 等）不进入核对面，只留在构建日志里；构建日志仍包含配方输出。核对面因此只取决于配方本身，不随执行机器变化。
 
 ```json
 {

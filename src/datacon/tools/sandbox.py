@@ -40,6 +40,10 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_PREVIEW_BYTES = 512
 STREAM_ROLES = ("stdout", "stderr")
 DEFAULT_CC_SHIM_LOG_PATH = "/work/.datacon-cc-shim.log"
+# #81: the runner itself writes the shell face here - a header line per
+# executed BuildSpec command plus that command's merged output - so runner
+# and wrapper lines never enter the face.
+DEFAULT_SHELL_FACE_PATH = "/work/.datacon-shell-face.log"
 DEFAULT_CC_SHIM_COMPILER = "clang"
 DEFAULT_CXX_SHIM_COMPILER = "clang++"
 _UNSAFE_WORK_PATH_CHARS = " \t\r\n'\"`$;\x00"
@@ -1520,8 +1524,14 @@ def render_build_runner_script(
     emit_result_marker: bool = True,
     wait_for_release: bool = True,
     cc_shim_merge_log: str | None = None,
+    shell_face_log: str | None = None,
 ) -> str:
     """Return the fixed POSIX ``/bin/sh`` runner template for ``BuildSpec`` argv arrays.
+
+    With ``shell_face_log`` (a flag; the path itself arrives as a positional
+    argument, like every other operand) the runner records the shell face:
+    ``$ <command>`` and the command's merged stdout/stderr for the build and
+    install steps, and nothing the runner itself prints (#81).
 
     Zero user arguments are ever interpolated into this script: ``primary_output``,
     pre-build cleanup targets, and the length-prefixed ``configure`` / ``build`` /
@@ -1533,6 +1543,17 @@ def render_build_runner_script(
         "set -f",
         "_datacon_out=$1",
         "shift",
+    ]
+    if shell_face_log is not None:
+        lines.extend(
+            [
+                "_datacon_face=$1",
+                "_datacon_face_bld=$2",
+                "_datacon_face_inst=$3",
+                "shift 3",
+            ]
+        )
+    lines += [
         "",
         "_datacon_has_symlink_in_work() {",
         "  _p=$1",
@@ -1607,6 +1628,22 @@ def render_build_runner_script(
         '  (case "$1" in -*) exit 126 ;; esac; exec "$@")',
         "}",
     ]
+    if shell_face_log is not None:
+        lines.extend(
+            [
+                "",
+                "_datacon_face_step() {",
+                "  _hdr=$1",
+                "  shift",
+                '  if _datacon_has_symlink_in_work "$_datacon_face"; then',
+                '    echo "datacon-build-runner: shell face path is a symlink" >&2',
+                "    return 1",
+                "  fi",
+                "  printf '$ %s\\n' \"$_hdr\" >> \"$_datacon_face\" || return 1",
+                '  _datacon_run_first_n "$@" >> "$_datacon_face" 2>&1',
+                "}",
+            ]
+        )
     if stage_fixture:
         lines.extend(
             [
@@ -1617,8 +1654,10 @@ def render_build_runner_script(
                 '    echo "datacon-build-runner: staging copy from /fixture failed" >&2',
                 "    exit 1",
                 "  fi",
-                "  if ! chmod -R u+w /work 2>/dev/null; then",
-                '    echo "datacon-build-runner: warning: chmod -R u+w /work failed" >&2',
+                # /work itself is the root-owned tmpfs mount point; only the
+                # staged entries need the write bit (and never through a link).
+                "  if ! find /work -mindepth 1 ! -type l -exec chmod u+w -- {} + 2>/dev/null; then",
+                '    echo "datacon-build-runner: warning: making staged /work entries writable failed" >&2',
                 "  fi",
                 "fi",
             ]
@@ -1644,7 +1683,13 @@ def render_build_runner_script(
             "_n_bld=$1",
             "shift",
             'if [ "$_datacon_code" -eq 0 ] && [ "$_n_bld" -gt 0 ]; then',
-            '  _datacon_run_first_n "$_n_bld" "$@"',
+            *(
+                [
+                    '  _datacon_face_step "$_datacon_face_bld" "$_n_bld" "$@"',
+                ]
+                if shell_face_log is not None
+                else ['  _datacon_run_first_n "$_n_bld" "$@"']
+            ),
             "  _datacon_code=$?",
             "fi",
             'if [ "$_n_bld" -gt 0 ]; then',
@@ -1653,7 +1698,13 @@ def render_build_runner_script(
             "_n_inst=$1",
             "shift",
             'if [ "$_datacon_code" -eq 0 ] && [ "$_n_inst" -gt 0 ]; then',
-            '  _datacon_run_first_n "$_n_inst" "$@"',
+            *(
+                [
+                    '  _datacon_face_step "$_datacon_face_inst" "$_n_inst" "$@"',
+                ]
+                if shell_face_log is not None
+                else ['  _datacon_run_first_n "$_n_inst" "$@"']
+            ),
             "  _datacon_code=$?",
             "fi",
             'if [ "$_n_inst" -gt 0 ]; then',
@@ -1661,6 +1712,15 @@ def render_build_runner_script(
             "fi",
         ]
     )
+    if shell_face_log is not None:
+        lines.extend(
+            [
+                "# The step log still carries what the recipe printed.",
+                'if ! _datacon_has_symlink_in_work "$_datacon_face" && [ -f "$_datacon_face" ]; then',
+                '  cat -- "$_datacon_face"',
+                "fi",
+            ]
+        )
     if cc_shim_merge_log is not None:
         lines.extend(
             [
@@ -1731,6 +1791,16 @@ def build_runner_command(
     merge_log = (
         plan.provenance_face_container_path if plan.kind == "make" else None
     )
+    shell_face = (
+        plan.provenance_face_container_path if plan.kind == "shell" else None
+    )
+    # The face header names the registered argv; the executor's version
+    # argument is left out so both versions share one reviewed face.
+    face_args = (
+        [shell_face, shlex.join(plan.build), shlex.join(plan.install)]
+        if shell_face is not None
+        else []
+    )
     build_argv = list(plan.build)
     if plan.kind == "shell" and build_version is not None:
         # v1 always ran ``/bin/sh /fixture/build.sh {version}``. Keep the same
@@ -1745,9 +1815,11 @@ def build_runner_command(
             emit_result_marker=emit_result_marker,
             wait_for_release=wait_for_release,
             cc_shim_merge_log=merge_log,
+            shell_face_log=shell_face,
         ),
         "datacon-build-runner",
         plan.primary_output_container_path,
+        *face_args,
         str(len(clean_paths)),
         *clean_paths,
         str(len(plan.configure)),
@@ -1855,7 +1927,7 @@ def prepare_build_spec_execution(
             raise SandboxError(
                 cmd_err, reason_code=build_provenance.BUILD_PROVENANCE_MISSING
             )
-        provenance_face_container_path = None
+        provenance_face_container_path = DEFAULT_SHELL_FACE_PATH
 
     base_plan = BuildSpecExecutionPlan(
         kind=kind,
@@ -3242,28 +3314,23 @@ printf 'uid=%s\nseccomp=%s\nseccomp_filters=%s\nno_new_privs=%s\ncap_eff=%s\ncgr
             provenance_face_name = plan.provenance_face_name
             provenance_face: bytes | None = None
             provenance_face_truncated = False
-            if plan.kind == "shell":
-                provenance_face_truncated = log_truncated or bool(
-                    truncated_streams & set(STREAM_ROLES)
-                )
-                if capture_error is None and not provenance_face_truncated:
-                    provenance_face = log
-            else:
-                face_path = plan.provenance_face_container_path
-                assert face_path is not None
-                if face_path in truncated_streams:
+            # #81: every kind reads its face from the runner-written file;
+            # the shell face no longer is the whole step log.
+            face_path = plan.provenance_face_container_path
+            assert face_path is not None
+            if face_path in truncated_streams:
+                provenance_face_truncated = True
+                truncated = True
+            if capture_error is None and not provenance_face_truncated:
+                raw_face = files.get(face_path)
+                if (
+                    raw_face is not None
+                    and len(raw_face) > MAX_PROVENANCE_FACE_BYTES
+                ):
                     provenance_face_truncated = True
                     truncated = True
-                if capture_error is None and not provenance_face_truncated:
-                    raw_face = files.get(face_path)
-                    if (
-                        raw_face is not None
-                        and len(raw_face) > MAX_PROVENANCE_FACE_BYTES
-                    ):
-                        provenance_face_truncated = True
-                        truncated = True
-                    else:
-                        provenance_face = raw_face
+                else:
+                    provenance_face = raw_face
 
             quota_hits = _quota_events(files)
             outputs_meta: dict[str, Any] = {}

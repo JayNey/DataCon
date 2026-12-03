@@ -50,7 +50,7 @@ from test_fuzz import (  # noqa: E402
 
 pytestmark = pytest.mark.postgres
 
-FIXTURE_SHELL_FACE = b"datacon-build-runner: warning: chmod -R u+w /work failed\n"
+FIXTURE_SHELL_FACE = b"$ sh ./build.sh\n"
 STEP = "v2.round.analysis"
 
 

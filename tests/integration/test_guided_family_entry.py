@@ -35,7 +35,7 @@ from test_fuzz import (  # noqa: E402
 pytestmark = pytest.mark.postgres
 
 # The fixture build's reviewed shell face (both versions, normalized).
-FIXTURE_SHELL_FACE = b"datacon-build-runner: warning: chmod -R u+w /work failed\n"
+FIXTURE_SHELL_FACE = b"$ sh ./build.sh\n"
 
 
 def _guided_request() -> dict:
