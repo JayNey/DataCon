@@ -30,7 +30,7 @@ datacon = "datacon.cli:main"
 dev = [
     "pytest>=8,<10",
     "pyyaml>=6.0.4,<7",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "mypy==2.4.1",
 ]
 
