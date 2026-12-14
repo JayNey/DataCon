@@ -55,6 +55,7 @@ _SIGNATURE_OPERATIONS = ("READ", "WRITE")
 _MAX_TEXT = 200
 _MAX_IDENTIFIER = 64
 _MAX_LIST_ITEMS = 64
+MAX_EVIDENCE_REFS = _MAX_LIST_ITEMS
 # A lower-case identifier: an input family or a mutation operation.
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9_]*")
 # Unicode control characters (general category Cc): C0, DEL and C1.
@@ -101,6 +102,17 @@ def _ref(value: Any) -> str:
                 f" grammar: {error}"
             ) from error
     return text
+
+
+def validate_evidence_ref(value: Any) -> str:
+    """Validate one evidence reference through the frozen ExperimentSpec/contracts grammar.
+
+    Shared by ``parse_experiment_spec`` and ``b04_eval`` so B04-H evidence
+    reference validity uses the single frozen grammar (including
+    ``contracts.parse_log_evidence_ref`` for ``log/build`` and ``log/fuzz``).
+    Raises ``ExperimentSpecError`` on any malformed reference.
+    """
+    return _ref(value)
 
 
 @dataclass(frozen=True)
