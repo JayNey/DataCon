@@ -9,8 +9,12 @@ injected through the same port.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -18,12 +22,21 @@ import tempfile
 from typing import Any, Callable, Iterable, Mapping, Sequence, cast
 
 from datacon import jsonutil
-from datacon.agent_contracts import AnalysisModel, AgentOutput, ModelContext, ModelSuggestion
+from datacon.agent_contracts import (
+    CONFIDENCE_LEVELS,
+    AnalysisModel,
+    AgentOutput,
+    ModelContext,
+    ModelSuggestion,
+)
 from datacon.agents.analysis import AnalysisBlocked, analyze_case
 from datacon.contracts import DEFAULT_LIMITS
 from datacon.experiment_spec import (
+    MAX_EVIDENCE_REFS,
+    ExperimentSpecError,
     signature_matches,
     validate_case_id,
+    validate_evidence_ref,
     validate_input_family,
     validate_signature,
     validate_target_path,
@@ -564,6 +577,200 @@ def load_annotation_set(path: Path) -> dict[str, Any]:
 # range or within three lines of it (test-plan delta 4.2).
 _HYPOTHESIS_LINE_TOLERANCE = 3
 
+B04_H_MODES = frozenset({"fixed", "guided"})
+B04_H_BUCKET_UNKNOWN = "unknown"
+B04_H_BUCKET_INVALID = "invalid"
+B04_H_DEFAULT_MIN_SAMPLE_SIZE = 10
+B04_H_MAX_REGRESSION_PP = Decimal("0.05")
+CONTRACT_REJECTION_REASON_CODES = frozenset(
+    {
+        "CONTRACT_INVALID",
+        "CONTRACT_VIOLATION",
+        "EXPERIMENT_SPEC_INVALID",
+        "MODEL_OUTPUT_INVALID",
+        "SCHEMA_INVALID",
+        "EVIDENCE_INVALID",
+        "EVIDENCE_UNRESOLVABLE",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _ScoredHypothesis:
+    hypothesis: Mapping[str, Any]
+    rejected: bool
+    contract_rejected: bool
+    reason_code: str | None
+    evidence_refs_valid: bool
+    unannotated_material: bool
+    family: str
+    mode: str
+    confidence: str
+
+
+def _require_min_sample_size(
+    value: Any, *, label: str = "min_sample_size"
+) -> int:
+    if type(value) is not int or value < 1:
+        raise B04GateError(
+            f"{label} must be a positive integer",
+            reason_code="INVALID_THRESHOLD",
+        )
+    return value
+
+
+def _has_valid_evidence_refs(
+    hypothesis: Mapping[str, Any],
+    *,
+    resolver: Callable[[str], bool] | None = None,
+) -> bool:
+    """Validate ``evidence_refs`` through the shared ExperimentSpec/contracts grammar."""
+    refs = hypothesis.get("evidence_refs")
+    if (
+        not isinstance(refs, (list, tuple))
+        or not refs
+        or len(refs) > MAX_EVIDENCE_REFS
+    ):
+        return False
+    for reference in refs:
+        try:
+            checked = validate_evidence_ref(reference)
+        except (ExperimentSpecError, ValueError):
+            return False
+        if resolver is not None and not bool(resolver(checked)):
+            return False
+    return True
+
+
+def _classify_hypothesis_rejection(
+    hypothesis: Mapping[str, Any],
+) -> tuple[bool, bool, str | None]:
+    """Return ``(is_rejected, is_contract_rejection, reason_code)``.
+
+    Contract validation rejections (explicit ``contract`` record, explicit
+    ``rejection_kind='contract'`` / ``stage='contract'``, or a contract
+    rejection reason code) are kept distinct from policy/admission rejections
+    (such as ``ENVELOPE_VIOLATION`` or ``ADMISSION_DENIED``). Both kinds of
+    rejected hypotheses stay in the ``end_to_end_precision`` denominator and
+    never count as hits or admitted items.
+    """
+    contract_record = hypothesis.get("contract")
+    if contract_record is not None:
+        if not isinstance(contract_record, Mapping):
+            raise B04GateError(
+                "hypothesis.contract must be a mapping",
+                reason_code="HYPOTHESIS_INVALID",
+            )
+        contract_status = contract_record.get("status")
+        if contract_status not in (None, "accepted", "rejected"):
+            raise B04GateError(
+                f"unknown hypothesis.contract.status: {contract_status!r}",
+                reason_code="HYPOTHESIS_INVALID",
+            )
+    else:
+        contract_status = None
+
+    admission_record = hypothesis.get("admission")
+    if admission_record is not None:
+        if not isinstance(admission_record, Mapping):
+            raise B04GateError(
+                "hypothesis.admission must be a mapping",
+                reason_code="HYPOTHESIS_INVALID",
+            )
+        admission_status = admission_record.get("status")
+        if admission_status not in (None, "accepted", "rejected"):
+            raise B04GateError(
+                f"unknown hypothesis.admission.status: {admission_status!r}",
+                reason_code="HYPOTHESIS_INVALID",
+            )
+    else:
+        admission_status = None
+
+    if contract_status == "rejected":
+        assert isinstance(contract_record, Mapping)
+        reason = contract_record.get("reason_code")
+        token = (
+            str(reason)
+            if isinstance(reason, str) and reason
+            else "CONTRACT_INVALID"
+        )
+        return True, True, token
+
+    if admission_status == "rejected":
+        assert isinstance(admission_record, Mapping)
+        reason = admission_record.get("reason_code")
+        token = str(reason) if isinstance(reason, str) and reason else "UNKNOWN"
+        rejection_kind = admission_record.get("rejection_kind")
+        stage = admission_record.get("stage")
+        if rejection_kind is not None:
+            if rejection_kind == "contract":
+                is_contract = True
+            elif rejection_kind in ("policy", "admission"):
+                is_contract = False
+            else:
+                raise B04GateError(
+                    f"unknown admission.rejection_kind: {rejection_kind!r}",
+                    reason_code="HYPOTHESIS_INVALID",
+                )
+            if stage is not None:
+                if stage == "contract":
+                    stage_is_contract = True
+                elif stage in ("policy", "admission"):
+                    stage_is_contract = False
+                else:
+                    raise B04GateError(
+                        f"unknown admission.stage: {stage!r}",
+                        reason_code="HYPOTHESIS_INVALID",
+                    )
+                if stage_is_contract != is_contract:
+                    raise B04GateError(
+                        "admission.rejection_kind and admission.stage disagree",
+                        reason_code="HYPOTHESIS_INVALID",
+                    )
+        elif stage is not None:
+            if stage == "contract":
+                is_contract = True
+            elif stage in ("policy", "admission"):
+                is_contract = False
+            else:
+                raise B04GateError(
+                    f"unknown admission.stage: {stage!r}",
+                    reason_code="HYPOTHESIS_INVALID",
+                )
+        else:
+            is_contract = token in CONTRACT_REJECTION_REASON_CODES
+        return True, is_contract, token
+
+    return False, False, None
+
+
+def _family_bucket(hypothesis: Mapping[str, Any]) -> str:
+    raw = hypothesis.get("input_family")
+    if raw is None:
+        return B04_H_BUCKET_UNKNOWN
+    try:
+        return validate_input_family(raw, "hypothesis.input_family")
+    except ExperimentSpecError:
+        return B04_H_BUCKET_INVALID
+
+
+def _mode_bucket(hypothesis: Mapping[str, Any]) -> str:
+    raw = hypothesis.get("mode")
+    if raw is None:
+        return B04_H_BUCKET_UNKNOWN
+    if isinstance(raw, str) and raw in B04_H_MODES:
+        return raw
+    return B04_H_BUCKET_INVALID
+
+
+def _confidence_bucket(hypothesis: Mapping[str, Any]) -> str:
+    raw = hypothesis.get("confidence")
+    if raw is None:
+        return B04_H_BUCKET_UNKNOWN
+    if isinstance(raw, str) and raw in CONFIDENCE_LEVELS:
+        return raw
+    return B04_H_BUCKET_INVALID
+
 
 def _hypothesis_hits_annotation(
     hypothesis: Mapping[str, Any], sample: Mapping[str, Any]
@@ -602,47 +809,16 @@ def _hypothesis_hits_annotation(
     return signature_matches(expected_signature, accepted_signature)
 
 
-def evaluate_hypothesis_quality(
-    annotation_set_path: Path,
-    *,
-    hypotheses: Sequence[Mapping[str, Any]],
+def _summarize_slice(
+    scored: Sequence[_ScoredHypothesis],
+    samples: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Report B04-H hypothesis quality against a frozen annotation set.
-
-    An additive quality report beside the B04-A gate, never its
-    replacement: the vocabulary here (end-to-end and accepted precision,
-    recall, rejection rate) never feeds a ``REPRODUCED`` decision. The
-    admission-rejected entries stay in the end-to-end denominator so
-    rejecting cannot inflate the score, and never count as hits; recall
-    counts each annotation at most once no matter how many hypotheses hit
-    it. The sample sizes report the hypothesis total, the annotation count
-    and the number of distinct annotated cases (distinct ``case_id``
-    values, so several annotations of one case count once). The frozen
-    ``annotation_version`` passes through unchanged so historical reports
-    stay reproducible.
-    """
-    annotation_set = load_annotation_set(Path(annotation_set_path))
-    # Every sample is a validated object with a non-empty ``case_id``.
-    samples = cast(list[dict[str, Any]], annotation_set["samples"])
-
-    admitted: list[Mapping[str, Any]] = []
-    rejection_reasons: dict[str, int] = {}
-    for hypothesis in hypotheses:
-        admission = hypothesis.get("admission")
-        status = (
-            admission.get("status") if isinstance(admission, Mapping) else None
-        )
-        if status == "rejected":
-            reason = (
-                admission.get("reason_code")
-                if isinstance(admission, Mapping)
-                else None
-            )
-            token = str(reason) if isinstance(reason, str) and reason else "UNKNOWN"
-            rejection_reasons[token] = rejection_reasons.get(token, 0) + 1
-            continue
-        admitted.append(hypothesis)
-
+    """Compute the full B04-H metric vocabulary for one hypothesis slice."""
+    total = len(scored)
+    admitted = [item.hypothesis for item in scored if not item.rejected]
+    contract_rejected = sum(1 for item in scored if item.contract_rejected)
+    valid_refs = sum(1 for item in scored if item.evidence_refs_valid)
+    unannotated = sum(1 for item in scored if item.unannotated_material)
     hits = sum(
         1
         for hypothesis in admitted
@@ -653,19 +829,503 @@ def evaluate_hypothesis_quality(
         for sample in samples
         if any(_hypothesis_hits_annotation(hypothesis, sample) for hypothesis in admitted)
     )
-    total = len(hypotheses)
-    case_count = len({sample["case_id"] for sample in samples})
-
     return {
         "end_to_end_precision": hits / total if total else 0.0,
         "accepted_precision": hits / len(admitted) if admitted else 0.0,
-        "recall": (
-            hit_annotations / len(samples) if samples else 0.0
-        ),
+        "recall": hit_annotations / len(samples) if samples else 0.0,
         "rejection_rate": (total - len(admitted)) / total if total else 0.0,
         "hypothesis_total": total,
         "annotation_count": len(samples),
+        "evidence_ref_valid_rate": valid_refs / total if total else 0.0,
+        "contract_rejection_rate": contract_rejected / total if total else 0.0,
+        "unannotated_material_hypotheses": unannotated,
+    }
+
+
+def _exact_fraction(
+    value: Any, *, label: str, unit_interval: bool = True
+) -> Fraction:
+    """Convert a metric value to an exact ``Fraction`` for deterministic comparison.
+
+    Avoids IEEE-754 drift at percentage-point boundaries (for example
+    ``0.85 - 0.80 == 0.050000000000000044`` or ``5/6 - 47/60``).
+    """
+    if type(value) is bool:
+        raise B04GateError(
+            f"{label} must be a finite number",
+            reason_code="BASELINE_INVALID",
+        )
+    if isinstance(value, Fraction):
+        fraction = value
+    elif type(value) is int:
+        fraction = Fraction(value)
+    elif isinstance(value, Decimal):
+        if not value.is_finite():
+            raise B04GateError(
+                f"{label} must be a finite number",
+                reason_code="BASELINE_INVALID",
+            )
+        fraction = Fraction(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise B04GateError(
+                f"{label} must be a finite number",
+                reason_code="BASELINE_INVALID",
+            )
+        fraction = Fraction(value).limit_denominator(10**9)
+    else:
+        raise B04GateError(
+            f"{label} must be a finite number",
+            reason_code="BASELINE_INVALID",
+        )
+    if unit_interval and not (Fraction(0) <= fraction <= Fraction(1)):
+        raise B04GateError(
+            f"{label} must be between 0 and 1",
+            reason_code="BASELINE_INVALID",
+        )
+    return fraction
+
+
+def _baseline_body_digest(baseline: Mapping[str, Any]) -> str:
+    body = {key: value for key, value in baseline.items() if key != "baseline_digest"}
+    try:
+        return jsonutil.digest_json(body)
+    except (TypeError, ValueError) as error:
+        raise B04GateError(
+            f"B04-H baseline cannot be digested: {error}",
+            reason_code="BASELINE_INVALID",
+        ) from error
+
+
+def compare_b04_h_against_baseline(
+    candidate_report: Mapping[str, Any],
+    baseline: Mapping[str, Any],
+    *,
+    min_sample_size: int | None = None,
+    max_regression: Decimal | float | Fraction = B04_H_MAX_REGRESSION_PP,
+    enforce_gate: bool = True,
+) -> dict[str, Any]:
+    """Compare a B04-H candidate report against a frozen baseline (test-plan delta 4.2).
+
+    - Below ``min_sample_size``: report-only (``gate_applied: False``,
+      ``gate_reason: "BELOW_MIN_SAMPLE_SIZE"``), never raises.
+    - At or above ``min_sample_size``: blocks with ``B04GateError``
+      (``reason_code="B04_H_QUALITY_REGRESSION"``) when ``end_to_end_precision``
+      or ``recall`` drops by strictly more than ``max_regression`` (default 5pp,
+      exact rational comparison). ``accepted_precision`` never gates alone.
+    - Cross-version comparisons or tampered ``baseline_digest`` fail closed.
+    """
+    if not isinstance(candidate_report, Mapping):
+        raise B04GateError(
+            "candidate_report must be a mapping",
+            reason_code="BASELINE_INVALID",
+        )
+    if not isinstance(baseline, Mapping):
+        raise B04GateError(
+            "baseline must be a mapping",
+            reason_code="BASELINE_INVALID",
+        )
+
+    if "baseline_digest" in baseline:
+        declared_digest = baseline.get("baseline_digest")
+        if (
+            not isinstance(declared_digest, str)
+            or declared_digest != _baseline_body_digest(baseline)
+        ):
+            raise B04GateError(
+                "B04-H baseline digest does not match baseline contents",
+                reason_code="BASELINE_INVALID",
+            )
+
+    candidate_version = candidate_report.get("annotation_version")
+    baseline_version = baseline.get("annotation_version")
+    if not isinstance(candidate_version, str) or not candidate_version:
+        raise B04GateError(
+            "candidate_report requires annotation_version",
+            reason_code="BASELINE_INVALID",
+        )
+    if not isinstance(baseline_version, str) or not baseline_version:
+        raise B04GateError(
+            "baseline requires annotation_version",
+            reason_code="BASELINE_INVALID",
+        )
+    if candidate_version != baseline_version:
+        raise B04GateError(
+            f"B04-H annotation_version mismatch: candidate {candidate_version!r} "
+            f"vs baseline {baseline_version!r}",
+            reason_code="ANNOTATION_VERSION_MISMATCH",
+        )
+
+    threshold = _require_min_sample_size(
+        min_sample_size
+        if min_sample_size is not None
+        else baseline.get("min_sample_size", B04_H_DEFAULT_MIN_SAMPLE_SIZE)
+    )
+    limit = _exact_fraction(max_regression, label="max_regression", unit_interval=True)
+
+    baseline_precision = _exact_fraction(
+        baseline.get("end_to_end_precision"),
+        label="baseline.end_to_end_precision",
+    )
+    baseline_recall = _exact_fraction(
+        baseline.get("recall"),
+        label="baseline.recall",
+    )
+    candidate_precision = _exact_fraction(
+        candidate_report.get("end_to_end_precision"),
+        label="candidate.end_to_end_precision",
+    )
+    candidate_recall = _exact_fraction(
+        candidate_report.get("recall"),
+        label="candidate.recall",
+    )
+
+    observed_raw = (
+        candidate_report["min_round_hypothesis_total"]
+        if "min_round_hypothesis_total" in candidate_report
+        else candidate_report.get("hypothesis_total")
+    )
+    if type(observed_raw) is not int or observed_raw < 0:
+        raise B04GateError(
+            "candidate_report requires a non-negative integer hypothesis sample size",
+            reason_code="BASELINE_INVALID",
+        )
+
+    baseline_observed = baseline.get(
+        "min_round_hypothesis_total", baseline.get("hypothesis_total")
+    )
+    baseline_insufficient = baseline.get("sample_size_sufficient") is False or (
+        type(baseline_observed) is int and baseline_observed < threshold
+    )
+    precision_drop = baseline_precision - candidate_precision
+    recall_drop = baseline_recall - candidate_recall
+
+    if observed_raw < threshold or baseline_insufficient:
+        return {
+            "gate_applied": False,
+            "gate_reason": "BELOW_MIN_SAMPLE_SIZE",
+            "passed": True,
+            "annotation_version": candidate_version,
+            "min_sample_size": threshold,
+            "observed_sample_size": observed_raw,
+            "max_regression": float(limit),
+            "failed_metrics": [],
+            "metrics": {
+                "end_to_end_precision": {
+                    "baseline": float(baseline_precision),
+                    "candidate": float(candidate_precision),
+                    "drop": float(precision_drop),
+                    "regressed": False,
+                },
+                "recall": {
+                    "baseline": float(baseline_recall),
+                    "candidate": float(candidate_recall),
+                    "drop": float(recall_drop),
+                    "regressed": False,
+                },
+            },
+        }
+
+    failed_metrics: list[str] = []
+    if precision_drop > limit:
+        failed_metrics.append("end_to_end_precision")
+    if recall_drop > limit:
+        failed_metrics.append("recall")
+
+    comparison = {
+        "gate_applied": True,
+        "gate_reason": (
+            "B04_H_QUALITY_REGRESSION" if failed_metrics else "PASSED"
+        ),
+        "passed": not failed_metrics,
+        "annotation_version": candidate_version,
+        "min_sample_size": threshold,
+        "observed_sample_size": observed_raw,
+        "max_regression": float(limit),
+        "failed_metrics": failed_metrics,
+        "metrics": {
+            "end_to_end_precision": {
+                "baseline": float(baseline_precision),
+                "candidate": float(candidate_precision),
+                "drop": float(precision_drop),
+                "regressed": "end_to_end_precision" in failed_metrics,
+            },
+            "recall": {
+                "baseline": float(baseline_recall),
+                "candidate": float(candidate_recall),
+                "drop": float(recall_drop),
+                "regressed": "recall" in failed_metrics,
+            },
+        },
+    }
+    if failed_metrics and enforce_gate:
+        raise B04GateError(
+            "B04-H quality regressed beyond "
+            f"{float(limit):.2%} on {', '.join(failed_metrics)}",
+            reason_code="B04_H_QUALITY_REGRESSION",
+            metrics=comparison,
+        )
+    return comparison
+
+
+def evaluate_hypothesis_quality(
+    annotation_set_path: Path,
+    *,
+    hypotheses: Sequence[Mapping[str, Any]],
+    evidence_ref_resolver: Callable[[str], bool] | None = None,
+    min_sample_size: int = B04_H_DEFAULT_MIN_SAMPLE_SIZE,
+    baseline: Mapping[str, Any] | None = None,
+    enforce_gate: bool = True,
+) -> dict[str, Any]:
+    """Report B04-H hypothesis quality against a frozen annotation set.
+
+    An additive quality report beside the B04-A gate, never its
+    replacement: the vocabulary here (end-to-end and accepted precision,
+    recall, rejection rate) never feeds a ``REPRODUCED`` decision. The
+    contract-rejected and admission-rejected entries stay in the end-to-end
+    denominator so rejecting cannot inflate the score, and never count as
+    hits; recall counts each annotation at most once no matter how many
+    hypotheses hit it. The sample sizes report the hypothesis total, the
+    annotation count and the number of distinct annotated cases (distinct
+    ``case_id`` values, so several annotations of one case count once). The
+    frozen ``annotation_version`` passes through unchanged so historical
+    reports stay reproducible.
+    """
+    threshold = _require_min_sample_size(min_sample_size)
+    annotation_set = load_annotation_set(Path(annotation_set_path))
+    # Every sample is a validated object with a non-empty ``case_id``.
+    samples = cast(list[dict[str, Any]], annotation_set["samples"])
+    annotated_materials = {
+        (sample["case_id"], sample["target_path"]) for sample in samples
+    }
+
+    scored: list[_ScoredHypothesis] = []
+    rejection_reasons: dict[str, int] = {}
+    for index, hypothesis in enumerate(hypotheses):
+        if not isinstance(hypothesis, Mapping):
+            raise B04GateError(
+                f"hypothesis [{index}] must be a mapping",
+                reason_code="HYPOTHESIS_INVALID",
+            )
+        rejected, contract_rejected, reason_code = _classify_hypothesis_rejection(
+            hypothesis
+        )
+        if rejected and reason_code is not None:
+            rejection_reasons[reason_code] = rejection_reasons.get(reason_code, 0) + 1
+        unannotated_material = (
+            hypothesis.get("case_id"),
+            hypothesis.get("target_path"),
+        ) not in annotated_materials
+        scored.append(
+            _ScoredHypothesis(
+                hypothesis=hypothesis,
+                rejected=rejected,
+                contract_rejected=contract_rejected,
+                reason_code=reason_code,
+                evidence_refs_valid=_has_valid_evidence_refs(
+                    hypothesis, resolver=evidence_ref_resolver
+                ),
+                unannotated_material=unannotated_material,
+                family=_family_bucket(hypothesis),
+                mode=_mode_bucket(hypothesis),
+                confidence=_confidence_bucket(hypothesis),
+            )
+        )
+
+    global_metrics = _summarize_slice(scored, samples)
+    case_count = len({sample["case_id"] for sample in samples})
+
+    family_keys = sorted(
+        {sample["input_family"] for sample in samples}
+        | {item.family for item in scored}
+    )
+    by_family = {
+        key: _summarize_slice(
+            [item for item in scored if item.family == key],
+            [sample for sample in samples if sample["input_family"] == key],
+        )
+        for key in family_keys
+    }
+    by_mode = {
+        key: _summarize_slice(
+            [item for item in scored if item.mode == key],
+            samples,
+        )
+        for key in sorted({item.mode for item in scored})
+    }
+    by_confidence = {
+        key: _summarize_slice(
+            [item for item in scored if item.confidence == key],
+            samples,
+        )
+        for key in sorted({item.confidence for item in scored})
+    }
+
+    report: dict[str, Any] = {
+        "end_to_end_precision": global_metrics["end_to_end_precision"],
+        "accepted_precision": global_metrics["accepted_precision"],
+        "recall": global_metrics["recall"],
+        "rejection_rate": global_metrics["rejection_rate"],
+        "hypothesis_total": global_metrics["hypothesis_total"],
+        "annotation_count": global_metrics["annotation_count"],
         "case_count": case_count,
         "rejection_reasons": rejection_reasons,
         "annotation_version": annotation_set["annotation_version"],
+        "evidence_ref_valid_rate": global_metrics["evidence_ref_valid_rate"],
+        "contract_rejection_rate": global_metrics["contract_rejection_rate"],
+        "unannotated_material_hypotheses": global_metrics[
+            "unannotated_material_hypotheses"
+        ],
+        "by_family": by_family,
+        "by_mode": by_mode,
+        "by_confidence": by_confidence,
+        "min_sample_size": threshold,
+        "gate_applied": False,
+        "gate_reason": (
+            "BELOW_MIN_SAMPLE_SIZE"
+            if global_metrics["hypothesis_total"] < threshold
+            else "NO_BASELINE"
+        ),
+        "gate_comparison": None,
     }
+    if baseline is not None:
+        comparison = compare_b04_h_against_baseline(
+            report,
+            baseline,
+            min_sample_size=threshold,
+            enforce_gate=enforce_gate,
+        )
+        report["gate_applied"] = comparison["gate_applied"]
+        report["gate_reason"] = comparison["gate_reason"]
+        report["gate_comparison"] = comparison
+    return report
+
+
+def _aggregate_b04_h_rounds(
+    annotation_set_path: Path,
+    *,
+    round_hypotheses: Sequence[Sequence[Mapping[str, Any]]],
+    rounds: int,
+    evidence_ref_resolver: Callable[[str], bool] | None,
+    min_sample_size: int,
+) -> dict[str, Any]:
+    if type(rounds) is not int or rounds < 1:
+        raise B04GateError("rounds must be at least 1", reason_code="INVALID_ROUNDS")
+    if len(round_hypotheses) != rounds:
+        raise B04GateError(
+            f"expected {rounds} rounds of hypotheses, got {len(round_hypotheses)}",
+            reason_code="INVALID_ROUNDS",
+        )
+    threshold = _require_min_sample_size(min_sample_size)
+    round_reports = [
+        evaluate_hypothesis_quality(
+            annotation_set_path,
+            hypotheses=items,
+            evidence_ref_resolver=evidence_ref_resolver,
+            min_sample_size=threshold,
+            enforce_gate=False,
+        )
+        for items in round_hypotheses
+    ]
+
+    def _mean(key: str) -> float:
+        total = sum(
+            (_exact_fraction(r[key], label=f"round.{key}") for r in round_reports),
+            Fraction(0),
+        )
+        return float(total / rounds)
+
+    rejection_reasons: dict[str, int] = {}
+    for report in round_reports:
+        for reason, count in report["rejection_reasons"].items():
+            rejection_reasons[reason] = rejection_reasons.get(reason, 0) + count
+
+    min_round_total = min(r["hypothesis_total"] for r in round_reports)
+    return {
+        "schema_version": 1,
+        "benchmark_id": "B04-H",
+        "rounds": rounds,
+        "annotation_version": round_reports[0]["annotation_version"],
+        "end_to_end_precision": _mean("end_to_end_precision"),
+        "accepted_precision": _mean("accepted_precision"),
+        "recall": _mean("recall"),
+        "rejection_rate": _mean("rejection_rate"),
+        "evidence_ref_valid_rate": _mean("evidence_ref_valid_rate"),
+        "contract_rejection_rate": _mean("contract_rejection_rate"),
+        "hypothesis_total": sum(r["hypothesis_total"] for r in round_reports),
+        "min_round_hypothesis_total": min_round_total,
+        "annotation_count": round_reports[0]["annotation_count"],
+        "case_count": round_reports[0]["case_count"],
+        "unannotated_material_hypotheses": sum(
+            r["unannotated_material_hypotheses"] for r in round_reports
+        ),
+        "rejection_reasons": rejection_reasons,
+        "min_sample_size": threshold,
+        "sample_size_sufficient": min_round_total >= threshold,
+        "round_reports": round_reports,
+    }
+
+
+def build_b04_h_baseline(
+    annotation_set_path: Path,
+    *,
+    round_hypotheses: Sequence[Sequence[Mapping[str, Any]]],
+    rounds: int = 3,
+    evidence_ref_resolver: Callable[[str], bool] | None = None,
+    min_sample_size: int = B04_H_DEFAULT_MIN_SAMPLE_SIZE,
+) -> dict[str, Any]:
+    """Summarize and freeze a multi-round (default 3) B04-H baseline."""
+    summary = _aggregate_b04_h_rounds(
+        annotation_set_path,
+        round_hypotheses=round_hypotheses,
+        rounds=rounds,
+        evidence_ref_resolver=evidence_ref_resolver,
+        min_sample_size=min_sample_size,
+    )
+    summary["max_regression"] = float(B04_H_MAX_REGRESSION_PP)
+    summary["baseline_digest"] = _baseline_body_digest(summary)
+    return summary
+
+
+def run_b04_h_evaluation(
+    annotation_set_path: Path,
+    *,
+    round_hypotheses: Sequence[Sequence[Mapping[str, Any]]],
+    rounds: int = 3,
+    evidence_ref_resolver: Callable[[str], bool] | None = None,
+    min_sample_size: int = B04_H_DEFAULT_MIN_SAMPLE_SIZE,
+    baseline: Mapping[str, Any] | None = None,
+    enforce_gate: bool = True,
+) -> dict[str, Any]:
+    """Run a multi-round (default 3) B04-H evaluation and optionally gate against a baseline.
+
+    B04-H runs completely independently of ``run_b04_evaluation`` (B04-A) and
+    never alters B04-A hard gates or deterministic replay verdicts.
+    """
+    summary = _aggregate_b04_h_rounds(
+        annotation_set_path,
+        round_hypotheses=round_hypotheses,
+        rounds=rounds,
+        evidence_ref_resolver=evidence_ref_resolver,
+        min_sample_size=min_sample_size,
+    )
+    if baseline is None:
+        summary["gate_applied"] = False
+        summary["gate_reason"] = (
+            "BELOW_MIN_SAMPLE_SIZE"
+            if not summary["sample_size_sufficient"]
+            else "NO_BASELINE"
+        )
+        summary["gate_comparison"] = None
+        return summary
+
+    comparison = compare_b04_h_against_baseline(
+        summary,
+        baseline,
+        min_sample_size=summary["min_sample_size"],
+        enforce_gate=enforce_gate,
+    )
+    summary["gate_applied"] = comparison["gate_applied"]
+    summary["gate_reason"] = comparison["gate_reason"]
+    summary["gate_comparison"] = comparison
+    return summary
