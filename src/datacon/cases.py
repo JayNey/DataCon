@@ -39,6 +39,10 @@ MAX_MATERIAL_BYTES = 64 * 1024 * 1024
 # validator's own stack.
 MAX_MANIFEST_NESTING = 128
 
+#: The registry field each v2 mode's first plan takes its BuildSpec from
+#: verbatim (delta §5 改9 增补): the guided campaign builds parser + fuzzer,
+#: the fixed round 1 the replay parser only.
+V2_BUILD_SPEC_FIELDS = {"guided": "build_spec", "fixed": "fixed_build_spec"}
 
 class CaseConfigurationError(ValueError):
     """The local case registry or one of its materials is unusable."""
@@ -349,10 +353,11 @@ class CaseRegistry:
         # P2 #73 R5-B1: only the structure of an optional build_spec is checked
         # here; its freeze rules are v2-only (``case_for_v2``), so v1 never
         # sees them.
-        if "build_spec" in entry and not isinstance(entry["build_spec"], dict):
-            raise CaseConfigurationError(
-                "MATERIAL_MISSING", f"case {case_id} build_spec must be an object"
-            )
+        for field in V2_BUILD_SPEC_FIELDS.values():
+            if field in entry and not isinstance(entry[field], dict):
+                raise CaseConfigurationError(
+                    "MATERIAL_MISSING", f"case {case_id} {field} must be an object"
+                )
         return CaseDefinition(
             case_id=case_id,
             cve_id=entry["cve_id"],
@@ -365,27 +370,51 @@ class CaseRegistry:
             advisory=entry["advisory"],
         )
 
-    def case_for_v2(self, case_id: str) -> CaseDefinition:
+    def case_for_v2(
+        self, case_id: str, *, build_spec_field: str = "build_spec"
+    ) -> CaseDefinition:
         """``case`` plus the checks only a v2 first plan needs (T12 改9 增补).
 
-        Run by the v2 paths alone (``workflow._campaign_draft`` and the
-        ``freeze_plan`` re-check), so one case's registration error never
+        ``build_spec_field`` names the BuildSpec the caller will freeze:
+        ``build_spec`` for the guided campaign (parser + fuzzer) and
+        ``fixed_build_spec`` for the fixed round 1 (parser only, delta §5 改9
+        增补; its ``outputs`` must not name a ``fuzzer``). Only that one is
+        checked, so a registration error in the other mode's BuildSpec never
+        blocks this one.
+
+        Run by the v2 paths alone (``workflow._campaign_draft``,
+        ``workflow._fixed_round_draft`` and the ``freeze_plan`` re-check), so one case's registration error never
         affects other cases or v1 (delta §5, P2 #73 R5-B1). A registered
         BuildSpec must pass the freeze rules; a failure keeps the rules' own
         reason code (``BUILD_PROVENANCE_MISSING``), never ``MATERIAL_MISSING``.
         """
+        if build_spec_field not in V2_BUILD_SPEC_FIELDS.values():
+            raise ValueError(f"unknown BuildSpec field {build_spec_field!r}")
         definition = self.case(case_id)
-        if "build_spec" in definition.entry:
+        if build_spec_field in definition.entry:
             from datacon import build_provenance
 
             decision = build_provenance.validate_build_spec_for_freeze(
-                definition.entry["build_spec"]
+                definition.entry[build_spec_field]
             )
             if not decision.ok:
                 raise CaseConfigurationError(
                     decision.reason_code or build_provenance.BUILD_PROVENANCE_MISSING,
-                    f"case {case_id} build_spec is invalid: {decision.error_detail}",
+                    f"case {case_id} {build_spec_field} is invalid: "
+                    f"{decision.error_detail}",
                 )
+            if build_spec_field == "fixed_build_spec":
+                # Delta §5 (改9 增补): the fixed BuildSpec lists the replay
+                # product alone; the guided build_spec is not checked here.
+                outputs_error = build_provenance.replay_only_outputs_error(
+                    definition.entry[build_spec_field]
+                )
+                if outputs_error is not None:
+                    raise CaseConfigurationError(
+                        build_provenance.BUILD_PROVENANCE_MISSING,
+                        f"case {case_id} {build_spec_field} is invalid: "
+                        f"{outputs_error}",
+                    )
         # P2 #73 R5-B2: v2 only, digest first (DIGEST_MISMATCH), then object
         # (SNAPSHOT_UNREADABLE), then source (SOURCE_CONFLICT).
         _require_snapshot_source(
@@ -784,7 +813,7 @@ def load_registry(
             jsonutil.require_object(
                 entry,
                 required=set(_CASE_FIELDS),
-                optional={"build_spec"},
+                optional=set(V2_BUILD_SPEC_FIELDS.values()),
                 label=f"case {case_id}",
             )
             jsonutil.require_text(entry["cve_id"], f"{case_id}.cve_id")

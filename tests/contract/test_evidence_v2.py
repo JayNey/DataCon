@@ -2,10 +2,13 @@
 
 T10 owns the v2 dispatch and the fixed-path/role surface. Full semantic replay
 of report/plan belongs to later evidence tasks, so these bundles carry valid
-manifests and raw bytes; the verifier must accept them without T13/T14/T15
-roles and must fail closed on the conditional shapes.
+manifests and raw bytes and must fail closed on the conditional shapes. Since
+T13/T14/T15 the complete execution/campaign fixtures also carry the
+build_provenance, model_audit, intel_snapshot and license_record roles.
 """
 
+import base64
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -23,6 +26,8 @@ from test_plan_family import BUILD_SPEC as _PLAN_FAMILY_BUILD_SPEC  # noqa: E402
 
 from datacon import contracts, evidence, jsonutil
 from datacon.evidence import BundleError, export_bundle, verify_bundle
+from datacon.tools.intel_evidence import build_intel_documents
+from datacon.tools.model_outlet import build_model_audit, model_audit_summary
 
 # The complete frozen v0.1 role table. It is listed explicitly rather than
 # reflected from ``evidence._ROLE_NAMES`` so deleting a production role makes
@@ -83,17 +88,121 @@ PHASES = ("normal", "candidate_1", "candidate_2")
 # BuildSpec (a cmake one, whose face is the fixtures' compile_commands.json)
 # instead of an empty case.json.
 REGISTERED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
+# T12 改9 增补: a fixed execution bundle binds the registry's fixed_build_spec.
+# PR #78 R2: its outputs are the replay parser alone, archived at
+# build/<version>/parser exactly as the real writer does (the registered
+# fixed_build_spec in tests/fixtures/cases lists ``outputs: ["parser"]``).
+REGISTERED_FIXED_BUILD_SPEC = json.loads(json.dumps(_PLAN_FAMILY_BUILD_SPEC))
+REGISTERED_FIXED_BUILD_SPEC["outputs"] = ["parser"]
 
 
-def registry_case_config(build_spec, *, case_id="fixture-c-parser") -> dict:
-    """The archived case_config of a case registered with ``build_spec``."""
+# T14/T15 (delta §8): a complete v2 execution/campaign bundle archives the
+# offline model audit and the case's intel documents. The fixture documents
+# are built through the producers' own closed schemas, as the writer does.
+_AUDIT_RECORD = build_model_audit(
+    job_id="00000000-0000-4000-8000-000000000014",
+    stage="hypothesis_aggregator",
+    provider="offline",
+    allowed_fields=(),
+    outcome="offline",
+)
+AUDIT_SUMMARY = model_audit_summary(_AUDIT_RECORD)
+AUDIT_DOCUMENT = jsonutil.canonical_bytes(_AUDIT_RECORD) + b"\n"
+_ADVISORY_BODY = b"fixture advisory\n"
+_INTEL = build_intel_documents(
+    None,
+    _ADVISORY_BODY,
+    case_id="fixture-c-parser",
+    source_id="fixture-c-parser/advisory",
+    source_url="https://nvd.invalid/vuln/detail/CVE-2099-0001",
+    snapshot_digest="sha256:" + hashlib.sha256(_ADVISORY_BODY).hexdigest(),
+    license="CC0-1.0",
+    permitted_uses=("reproduction",),
+)
+INTEL_SUMMARY = {
+    "snapshot_digest": _INTEL.snapshot["snapshot_digest"],
+    "license": _INTEL.snapshot["license"],
+    "redirect_chain_digest": _INTEL.snapshot["redirect_chain_digest"],
+}
+INTEL_SNAPSHOT_DOCUMENT = jsonutil.canonical_bytes(_INTEL.snapshot) + b"\n"
+INTEL_LICENSE_DOCUMENT = jsonutil.canonical_bytes(_INTEL.license_record) + b"\n"
+AUDIT_INTEL_FILES = {
+    "model/audit.json": ("model_audit", AUDIT_DOCUMENT),
+    "intel/snapshot.json": ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT),
+    "intel/license.json": ("license_record", INTEL_LICENSE_DOCUMENT),
+}
+# The frozen plan's intel summary and case the fixture intel documents bind to
+# (``verify_intel_documents``: content_digest names the snapshot, sources
+# include its source_url; an offline snapshot has no collection to pin
+# collected_at against).
+FIXTURE_CASE_ID = "fixture-c-parser"
+PLAN_INTEL = {
+    "snapshot": "advisory.json",
+    "collected_at": "2026-01-02T00:00:00Z",
+    "content_digest": _INTEL.snapshot["snapshot_digest"],
+    "sources": [_INTEL.snapshot["source_url"]],
+}
+
+
+def _fixture_plan(**fields) -> dict:
+    """A synthetic v2 plan bound to the fixture intel documents."""
+    plan = {
+        "plan": True,
+        "build_provenance_rules_version": "build-provenance-v1",
+        "case_id": FIXTURE_CASE_ID,
+        "intel": deepcopy(PLAN_INTEL),
+    }
+    plan.update(fields)
+    return plan
+
+
+def audit_document_for(job_id: str) -> bytes:
+    """The fixture offline audit as the writer issues it for ``job_id``."""
+    record = build_model_audit(
+        job_id=job_id,
+        stage="hypothesis_aggregator",
+        provider="offline",
+        allowed_fields=(),
+        outcome="offline",
+    )
+    return jsonutil.canonical_bytes(record) + b"\n"
+
+
+def bind_fixture_audit(manifest, files) -> dict:
+    """Re-issue the fixture audit for the bundle's own job (delta §8).
+
+    The verifier binds ``model/audit.json`` to the manifest ``job_id``; the
+    synthetic manifests draw a fresh job per test, so the untouched fixture
+    audit is re-issued for that job, exactly as the writer would. A test that
+    archives any other audit bytes keeps them as written.
+    """
+    entry = files.get("model/audit.json")
+    if (
+        entry is not None
+        and entry[1] == AUDIT_DOCUMENT
+        and manifest.get("bundle_kind") in ("execution", "campaign")
+        and isinstance(manifest.get("job_id"), str)
+    ):
+        files = dict(files)
+        files["model/audit.json"] = (entry[0], audit_document_for(manifest["job_id"]))
+    return files
+
+
+def registry_case_config(
+    build_spec, *, case_id="fixture-c-parser", field="build_spec"
+) -> dict:
+    """The archived case_config of a case registered with ``build_spec``.
+
+    ``field`` is ``build_spec`` (guided) or, T12 改9 增补, ``fixed_build_spec``
+    (a fixed execution plan).
+    """
     return {
         "case_id": case_id,
-        "registry_entry": {"build_spec": json.loads(json.dumps(build_spec))},
+        "registry_entry": {field: json.loads(json.dumps(build_spec))},
     }
 
 
-def bind_registry_case_config(plan: dict, build_spec=None) -> bytes:
+def bind_registry_case_config(plan: dict, build_spec=None, *, field="build_spec") -> bytes:
     """Bind ``plan`` to a registry case_config; return the case.json bytes.
 
     ``plan.build_spec`` (or ``build_spec``) is the registered one, and
@@ -102,7 +211,7 @@ def bind_registry_case_config(plan: dict, build_spec=None) -> bytes:
     """
     if build_spec is not None:
         plan["build_spec"] = json.loads(json.dumps(build_spec))
-    case_config = registry_case_config(plan["build_spec"])
+    case_config = registry_case_config(plan["build_spec"], field=field)
     plan["case_config_digest"] = jsonutil.digest_json(case_config)
     return jsonutil.canonical_bytes({"case_config": case_config}) + b"\n"
 
@@ -110,6 +219,7 @@ def bind_registry_case_config(plan: dict, build_spec=None) -> bytes:
 def _write_v2_bundle(tmp_path: Path, manifest, files, *, name="v2-bundle"):
     root = tmp_path / f"{name}-{uuid4().hex}"
     root.mkdir()
+    files = bind_fixture_audit(manifest, files)
     entries = []
     for relative, (role, data) in sorted(files.items()):
         path = root / relative
@@ -150,21 +260,21 @@ def _base_files(*, execution, campaign):
                     "report": True,
                     "build_provenance_rules_version": "build-provenance-v1",
                     "build_provenance": _report_build_provenance(),
+                    "model_audit": AUDIT_SUMMARY,
+                    "intel": INTEL_SUMMARY,
                 },
                 sort_keys=True,
             ).encode("utf-8")
             + b"\n",
         ),
         "report.md": ("report_markdown", b"# report\n"),
-        "plan.json": (
-            "plan",
-            b'{"plan":true,"build_provenance_rules_version":"build-provenance-v1"}\n',
-        ),
+        "plan.json": ("plan", jsonutil.canonical_bytes(_fixture_plan()) + b"\n"),
         "envelope.json": ("envelope", b'{"envelope":true}\n'),
         "budget/snapshot.json": ("budget_snapshot", b'{"budget":true}\n'),
         "metadata/execution.json": ("execution_metadata", b"{}\n"),
         "metadata/probe.json": ("probe", b"{}\n"),
         "metadata/case.json": ("case_config", b"{}\n"),
+        **AUDIT_INTEL_FILES,
     }
     for version in VERSIONS:
         prefix = f"build/{version}/"
@@ -187,8 +297,17 @@ def _base_files(*, execution, campaign):
                     files[base + "stderr.log"] = ("asan_log", b"asan\n")
                 files[base + "metadata.json"] = ("replay_metadata", b"{}\n")
         files["review.json"] = ("review", b'{"decision":"approve"}\n')
+        if not campaign:
+            # T12 改9 增补: a non-reuse execution is the fixed round, whose
+            # plan takes the registry's fixed_build_spec (parser only).
+            plan = _fixture_plan()
+            case_json = bind_registry_case_config(
+                plan, REGISTERED_FIXED_BUILD_SPEC, field="fixed_build_spec"
+            )
+            files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
+            files["metadata/case.json"] = ("case_config", case_json)
     if campaign:
-        plan = {"plan": True, "build_provenance_rules_version": "build-provenance-v1"}
+        plan = _fixture_plan()
         case_json = bind_registry_case_config(plan, REGISTERED_BUILD_SPEC)
         files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
         files["metadata/case.json"] = ("case_config", case_json)
@@ -1205,17 +1324,19 @@ def test_v2_non_reuse_plan_and_report_must_not_claim_build_ref(tmp_path):
     """Fixed/non-reuse execution must keep both provenance pointers null."""
     manifest = _manifest("execution")
     files = _base_files(execution=True, campaign=False)
-    files["plan.json"] = (
-        "plan",
-        json.dumps(
-            {
-                "schema_version": 2,
-                "build_provenance_rules_version": "build-provenance-v1",
-                "build_ref": _build_ref(),
-            }
-        ).encode()
-        + b"\n",
+    plan = {
+        "schema_version": 2,
+        "build_provenance_rules_version": "build-provenance-v1",
+        "build_ref": _build_ref(),
+    }
+    # T12 改9 增补: keep the registry binding valid so the non-reuse check runs.
+    files["metadata/case.json"] = (
+        "case_config",
+        bind_registry_case_config(
+            plan, REGISTERED_FIXED_BUILD_SPEC, field="fixed_build_spec"
+        ),
     )
+    files["plan.json"] = ("plan", json.dumps(plan).encode() + b"\n")
     plan_root = _write_v2_bundle(
         tmp_path, manifest, files, name="non-reuse-plan-build-ref"
     )
@@ -1230,6 +1351,8 @@ def test_v2_non_reuse_plan_and_report_must_not_claim_build_ref(tmp_path):
                 "schema_version": 2,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "build_ref": _build_ref(),
             }
         ).encode()
@@ -1252,6 +1375,8 @@ def test_campaign_report_must_not_carry_verdict_fields(tmp_path, field):
         "bundle_kind": "campaign",
         "build_provenance_rules_version": "build-provenance-v1",
         "build_provenance": _report_build_provenance(),
+        "model_audit": AUDIT_SUMMARY,
+        "intel": INTEL_SUMMARY,
         field: "REPRODUCED",
     }
     files["report.json"] = (
@@ -1280,11 +1405,26 @@ def test_v2_build_provenance_faces_are_fixed(tmp_path):
                     "report": True,
                     "build_provenance_rules_version": "build-provenance-v1",
                     "build_provenance": _report_build_provenance(face=face_name),
+                    "model_audit": AUDIT_SUMMARY,
+                    "intel": INTEL_SUMMARY,
                 },
                 sort_keys=True,
             ).encode("utf-8")
             + b"\n",
         )
+        # T12 改9 增补: the bound fixed_build_spec's kind names the face.
+        spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
+        spec["kind"] = {
+            "compile_commands.json": "cmake",
+            "cc-shim.log": "make",
+            "shell-face.log": "shell",
+        }[face_name]
+        plan = _fixture_plan()
+        allowed["metadata/case.json"] = (
+            "case_config",
+            bind_registry_case_config(plan, spec, field="fixed_build_spec"),
+        )
+        allowed["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
         for version in ("vulnerable", "fixed"):
             allowed.pop(f"build/{version}/build_provenance/compile_commands.json")
             allowed[f"build/{version}/build_provenance/{face_name}"] = (
@@ -1736,6 +1876,8 @@ def _partial_execution_files():
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -1770,6 +1912,8 @@ def test_verify_v2_partial_inconclusive_without_rule_is_accepted(tmp_path):
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -1998,6 +2142,8 @@ def test_campaign_bundle_with_candidate_seeds_requires_crash_seed_role(tmp_path)
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "candidate_seeds": [DIGEST],
             }
         ).encode("utf-8")
@@ -2084,6 +2230,8 @@ def test_campaign_crash_seed_enforcement_covers_int_crashes_alt_paths_and_corrup
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "crashes": 2,
             }
             if target == "report.json"
@@ -2149,6 +2297,8 @@ def test_campaign_crash_seed_enforcement_covers_int_crashes_alt_paths_and_corrup
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "candidate_seeds": [DIGEST],
             }
         ).encode("utf-8")
@@ -2336,6 +2486,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             }
         ).encode("utf-8")
         + b"\n",
@@ -2361,6 +2513,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2374,6 +2528,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2387,6 +2543,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2400,6 +2558,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2413,6 +2573,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "boom",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
         (
@@ -2426,6 +2588,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "error": "timed out",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             },
         ),
     ):
@@ -2458,6 +2622,8 @@ def test_b1_partial_failed_enforces_state_reason_rule_and_non_hollow_evidence(
                 "evidence_complete": False,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=False),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             }
         ).encode("utf-8")
         + b"\n",
@@ -2580,6 +2746,8 @@ def test_b2_report_build_provenance_closed_schema_types_and_consistency(tmp_path
                 "rule": None,
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(comparable=True),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
             }
         ).encode("utf-8")
         + b"\n",
@@ -2677,6 +2845,8 @@ def test_s1_rejects_non_mapping_build_spec_and_dirty_rules_version(tmp_path):
                 {
                     "build_provenance_rules_version": dirty_version,
                     "build_provenance": _report_build_provenance(),
+                    "model_audit": AUDIT_SUMMARY,
+                    "intel": INTEL_SUMMARY,
                 }
             ).encode("utf-8")
             + b"\n",
@@ -2752,6 +2922,8 @@ def test_s2_campaign_crash_seed_supports_seed_digest_nested_fuzz_and_count_lower
                 "bundle_kind": "campaign",
                 "build_provenance_rules_version": "build-provenance-v1",
                 "build_provenance": _report_build_provenance(),
+                "model_audit": AUDIT_SUMMARY,
+                "intel": INTEL_SUMMARY,
                 "fuzz": {"crashes": 2},
             }
         ).encode("utf-8")
@@ -2852,6 +3024,8 @@ def _bound_report(**fields):
     report = {
         "build_provenance_rules_version": "build-provenance-v1",
         "build_provenance": _report_build_provenance(),
+        "model_audit": AUDIT_SUMMARY,
+        "intel": INTEL_SUMMARY,
     }
     report.update(fields)
     return ("report_json", json.dumps(report, sort_keys=True).encode("utf-8") + b"\n")
@@ -2980,3 +3154,874 @@ def test_v2_pre_build_failed_bundle_in_writer_shape_verifies(tmp_path):
     verified = verify_bundle(root)
     assert verified.manifest["verdict"] == "FAILED"
     assert not any(path.startswith("build/") for path in verified.file_data)
+
+
+def _fixed_build_metadata(files, version="fixed", *, outputs, digests=None):
+    """Write ``build/<version>/metadata.json`` with ``files``/``file_digests`` outputs."""
+    metadata = {
+        "files": {"outputs": outputs},
+        "file_digests": {"outputs": outputs if digests is None else digests},
+    }
+    files[f"build/{version}/metadata.json"] = (
+        "build_metadata",
+        json.dumps(metadata).encode() + b"\n",
+    )
+    return metadata
+
+
+def _fixed_bundle_with_fuzzer(variant):
+    """A synthetic non-reuse (fixed) execution bundle carrying a fuzzer output.
+
+    PR #78 R2 B-1/S-1 add the list/value-path shapes of ``outputs``, a report
+    whose ``builds`` repeats the forged record verbatim, case variants of the
+    fuzzer basename and a product the plan never declared.
+    """
+    files = _base_files(execution=True, campaign=False)
+    if variant == "plan_build_spec":
+        spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
+        spec["outputs"] = ["build/parser", "build/fuzzer"]
+        plan = _fixture_plan()
+        files["metadata/case.json"] = (
+            "case_config",
+            bind_registry_case_config(plan, spec, field="fixed_build_spec"),
+        )
+        files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
+    elif variant == "bundle_file":
+        files["build/fixed/fuzzer"] = ("build_artifact", b"fuzzer\n")
+    elif variant == "files_outputs":
+        _fixed_build_metadata(
+            files,
+            outputs={"parser": "build/fixed/parser", "fuzzer": "build/fixed/fuzzer"},
+            digests={"parser": DIGEST, "fuzzer": OTHER_DIGEST},
+        )
+    elif variant == "outputs_list_fuzzer":
+        _fixed_build_metadata(files, outputs=["fuzzer"])
+    elif variant == "outputs_list_parser_fuzzer":
+        _fixed_build_metadata(files, outputs=["parser", "fuzzer"])
+    elif variant == "outputs_list_paths":
+        _fixed_build_metadata(
+            files, outputs=["build/fixed/parser", "build/fixed/fuzzer"]
+        )
+    elif variant == "outputs_value_path":
+        _fixed_build_metadata(
+            files,
+            outputs={"parser": "build/fixed/parser", "aux": "build/fixed/fuzzer"},
+            digests={"parser": DIGEST, "aux": OTHER_DIGEST},
+        )
+    elif variant == "outputs_list_with_report_builds":
+        record = _fixed_build_metadata(files, outputs=["parser", "fuzzer"])
+        files["report.json"] = _bound_report(report=True, builds=[record])
+    elif variant == "bundle_file_upper":
+        files["build/fixed/FUZZER"] = ("build_artifact", b"fuzzer\n")
+    elif variant == "bundle_file_suffix":
+        files["build/fixed/fuzzer.bin"] = ("build_artifact", b"fuzzer\n")
+    elif variant == "bundle_file_extra":
+        files["build/fixed/extra"] = ("build_artifact", b"extra\n")
+    else:  # pragma: no cover - parametrization guard
+        raise AssertionError(variant)
+    return files
+
+
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("plan_build_spec", "fuzzer"),
+        ("bundle_file", "fuzzer"),
+        ("files_outputs", "fuzzer"),
+        # PR #78 R2 B-1: non-object outputs and value-path forgeries.
+        ("outputs_list_fuzzer", "must be an object"),
+        ("outputs_list_parser_fuzzer", "must be an object"),
+        ("outputs_list_paths", "must be an object"),
+        ("outputs_value_path", "fuzzer"),
+        ("outputs_list_with_report_builds", "must be an object"),
+        # PR #78 R2 S-1: casefolded basename and the plan-outputs whitelist.
+        ("bundle_file_upper", "fuzzer"),
+        ("bundle_file_suffix", "build_spec.outputs"),
+        ("bundle_file_extra", "build_spec.outputs"),
+    ],
+)
+def test_v2_fixed_execution_with_a_fuzzer_output_is_invalid_manifest(
+    tmp_path, variant, match
+):
+    """S-2 (T12 改9 增补): a non-reuse execution builds the replay parser alone.
+
+    A fuzzer output in ``plan.build_spec.outputs``, in the bundle's build
+    files or in a build record's ``files.outputs`` fails closed as
+    ``INVALID_MANIFEST``. PR #78 R2: ``outputs`` that is not an object, a
+    fuzzer reached through a value path or a casefolded basename, and any
+    shipped product outside ``plan.build_spec.outputs`` fail the same way.
+    The unmodified fixed bundle still verifies.
+    """
+    clean = _write_v2_bundle(
+        tmp_path,
+        _manifest("execution"),
+        _base_files(execution=True, campaign=False),
+        name="fixed-clean",
+    )
+    assert verify_bundle(clean).manifest["bundle_kind"] == "execution"
+    root = _write_v2_bundle(
+        tmp_path,
+        _manifest("execution"),
+        _fixed_bundle_with_fuzzer(variant),
+        name=f"fixed-fuzzer-{variant}",
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+def test_v2_fixed_execution_with_writer_shaped_outputs_verifies(tmp_path):
+    """PR #78 R2 anti-false-kill: the real writer's outputs object passes.
+
+    ``_persist_build`` writes ``files.outputs`` / ``file_digests.outputs`` as
+    objects keyed by the normalized plan output, one key per archived file.
+    """
+    files = _base_files(execution=True, campaign=False)
+    for version in VERSIONS:
+        _fixed_build_metadata(
+            files,
+            version,
+            outputs={"parser": f"build/{version}/parser"},
+            digests={"parser": DIGEST},
+        )
+    root = _write_v2_bundle(
+        tmp_path, _manifest("execution"), files, name="fixed-writer-outputs"
+    )
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("outputs_list", "must be an object"),
+        ("outputs_fuzzer_key", "fuzzer"),
+        ("extra_file", "build_spec.outputs"),
+        ("extra_key", "build_spec.outputs"),
+    ],
+)
+def test_v2_fixed_partial_execution_outputs_are_whitelisted(tmp_path, variant, match):
+    """PR #78 R2 B-1/S-1: a FAILED partial fixed bundle is held to the same rule.
+
+    A failed build archives the plan outputs it produced, so a partial
+    bundle's products and ``outputs`` keys are a subset of
+    ``plan.build_spec.outputs``; a list, a fuzzer or an undeclared product is
+    ``INVALID_MANIFEST``. The unmodified partial bundle and one whose build
+    produced no product at all still verify.
+    """
+    manifest = _manifest("execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING")
+    clean = _write_v2_bundle(
+        tmp_path, manifest, _partial_execution_files(), name="partial-clean"
+    )
+    assert verify_bundle(clean).manifest["verdict"] == "FAILED"
+    no_product = _partial_execution_files()
+    del no_product["build/vulnerable/parser"]
+    root = _write_v2_bundle(tmp_path, manifest, no_product, name="partial-no-product")
+    assert verify_bundle(root).manifest["verdict"] == "FAILED"
+
+    files = _partial_execution_files()
+    if variant == "outputs_list":
+        _fixed_build_metadata(files, "vulnerable", outputs=["parser", "fuzzer"])
+    elif variant == "outputs_fuzzer_key":
+        _fixed_build_metadata(
+            files,
+            "vulnerable",
+            outputs={"parser": "build/vulnerable/parser", "Fuzzer": "x"},
+            digests={"parser": DIGEST, "Fuzzer": OTHER_DIGEST},
+        )
+    elif variant == "extra_file":
+        files["build/vulnerable/extra"] = ("build_artifact", b"extra\n")
+    else:
+        _fixed_build_metadata(
+            files,
+            "vulnerable",
+            outputs={"parser": "build/vulnerable/parser", "extra": "build/vulnerable/extra"},
+            digests={"parser": DIGEST, "extra": OTHER_DIGEST},
+        )
+    root = _write_v2_bundle(tmp_path, manifest, files, name=f"partial-{variant}")
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+# PR #78 R3 B-1/S-1: every build-record carrier of a fixed execution bundle
+# (build/<v>/metadata.json, report.json["builds"] and
+# metadata/execution.json["builds"]) is held to one replay-only whitelist.
+_WRITER_JOB_PREFIX = "jobs/00000000-0000-0000-0000-000000000078/gen-1"
+
+
+def _writer_build_record(version, *, outputs=("parser",)):
+    """A build record in the real ``_persist_build`` shape.
+
+    ``files.outputs`` maps each normalized plan output to its archive path
+    ``<gen_prefix>/build/<version>/<norm_rel>``; ``files.artifact`` is the
+    primary output's archive path; ``file_digests.outputs`` holds sha256
+    digests under the same keys.
+    """
+    archive = {
+        output: f"{_WRITER_JOB_PREFIX}/build/{version}/{output}" for output in outputs
+    }
+    return {
+        "tool_id": "sandbox.build",
+        "status": "succeeded",
+        "version": version,
+        "files": {
+            "log": f"{_WRITER_JOB_PREFIX}/build/{version}/build.log",
+            "artifact": archive[outputs[0]],
+            "outputs": archive,
+        },
+        "file_digests": {
+            "log": DIGEST,
+            "artifact": DIGEST,
+            "outputs": {output: DIGEST for output in outputs},
+        },
+    }
+
+
+def _with_carrier_builds(files, carrier, builds, *, report_fields=None):
+    """Put ``builds`` in ``report.json`` or ``metadata/execution.json`` only."""
+    if carrier == "report":
+        fields = dict(report_fields or {})
+        files["report.json"] = _bound_report(builds=builds, **fields)
+    else:
+        files["metadata/execution.json"] = (
+            "execution_metadata",
+            json.dumps({"builds": builds}, sort_keys=True).encode() + b"\n",
+        )
+    return files
+
+
+def _forged_record(version, variant):
+    record = _writer_build_record(version)
+    files_outputs = record["files"]["outputs"]
+    digests = record["file_digests"]["outputs"]
+    prefix = f"{_WRITER_JOB_PREFIX}/build/{version}/"
+    if variant == "fuzzer_key":
+        files_outputs["fuzzer"] = prefix + "fuzzer"
+        digests["fuzzer"] = OTHER_DIGEST
+    elif variant == "outputs_list":
+        record["files"]["outputs"] = ["parser", "fuzzer"]
+    elif variant == "undeclared_key":
+        files_outputs["extra"] = prefix + "extra"
+        digests["extra"] = OTHER_DIGEST
+    elif variant == "duplicate_files_key":
+        files_outputs["./parser"] = prefix + "parser"
+    elif variant == "duplicate_digest_key":
+        digests["./parser"] = DIGEST
+    elif variant == "value_fuzzer_suffix":
+        files_outputs["parser"] = f"build/{version}/fuzzer.bin"
+    elif variant == "value_escape":
+        files_outputs["parser"] = "../../etc/passwd"
+    elif variant == "value_absolute":
+        files_outputs["parser"] = f"/build/{version}/parser"
+    elif variant == "value_control":
+        files_outputs["parser"] = f"build/{version}/par\x01ser"
+    elif variant == "value_other_product":
+        files_outputs["parser"] = f"build/{version}/extra"
+    elif variant == "value_other_version":
+        other = "vulnerable" if version == "fixed" else "fixed"
+        files_outputs["parser"] = f"{_WRITER_JOB_PREFIX}/build/{other}/parser"
+    elif variant == "value_not_string":
+        files_outputs["parser"] = 1
+    elif variant == "artifact_fuzzer":
+        record["files"]["artifact"] = f"build/{version}/fuzzer"
+    elif variant == "artifact_extra":
+        record["files"]["artifact"] = f"build/{version}/extra"
+    elif variant == "artifact_escape":
+        record["files"]["artifact"] = "../parser"
+    elif variant == "digest_invalid":
+        digests["parser"] = "sha256:abc"
+    elif variant == "digest_not_string":
+        digests["parser"] = None
+    elif variant == "files_not_object":
+        record["files"] = ["parser"]
+    else:  # pragma: no cover - parametrization guard
+        raise AssertionError(variant)
+    return record
+
+
+_FORGED_RECORD_VARIANTS = [
+    ("fuzzer_key", "fuzzer"),
+    ("outputs_list", "must be an object"),
+    ("undeclared_key", "build_spec.outputs"),
+    ("duplicate_files_key", "duplicate"),
+    ("duplicate_digest_key", "duplicate"),
+    ("value_fuzzer_suffix", "fuzzer"),
+    ("value_escape", "files.outputs"),
+    ("value_absolute", "files.outputs"),
+    ("value_control", "files.outputs"),
+    ("value_other_product", "files.outputs"),
+    ("value_other_version", "files.outputs"),
+    ("value_not_string", "files.outputs"),
+    ("artifact_fuzzer", "fuzzer"),
+    ("artifact_extra", "files.artifact"),
+    ("artifact_escape", "files.artifact"),
+    ("digest_invalid", "file_digests.outputs"),
+    ("digest_not_string", "file_digests.outputs"),
+    ("files_not_object", "must be an object"),
+]
+
+
+@pytest.mark.parametrize("carrier", ["report", "execution"])
+@pytest.mark.parametrize(("variant", "match"), _FORGED_RECORD_VARIANTS)
+def test_v2_fixed_carrier_builds_are_whitelisted_in_a_complete_bundle(
+    tmp_path, carrier, variant, match
+):
+    """PR #78 R3 B-1/S-1: report/execution ``builds`` alone are checked.
+
+    ``build/<version>/metadata.json`` stays clean; only ``report.json`` or
+    ``metadata/execution.json`` carries the forged fixed record. A fuzzer,
+    a non-object ``outputs``, an undeclared or normalization-duplicate key,
+    an unsafe or mismatched output path, an off-whitelist ``files.artifact``
+    and a non-sha256 output digest each fail closed as ``INVALID_MANIFEST``.
+    Before the fix every case verified, since only the build metadata files
+    were checked.
+    """
+    clean = _with_carrier_builds(
+        _base_files(execution=True, campaign=False),
+        carrier,
+        [_writer_build_record(version) for version in VERSIONS],
+    )
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), clean, name="carrier-clean")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+    builds = [_writer_build_record("vulnerable"), _forged_record("fixed", variant)]
+    files = _with_carrier_builds(
+        _base_files(execution=True, campaign=False), carrier, builds
+    )
+    for version in VERSIONS:
+        assert files[f"build/{version}/metadata.json"][1] == b"{}\n"
+    root = _write_v2_bundle(
+        tmp_path, _manifest("execution"), files, name=f"carrier-{carrier}-{variant}"
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+@pytest.mark.parametrize("carrier", ["report", "execution"])
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("fuzzer_key", "fuzzer"),
+        ("outputs_list", "must be an object"),
+        ("undeclared_key", "build_spec.outputs"),
+        ("duplicate_files_key", "duplicate"),
+        ("value_escape", "files.outputs"),
+        ("artifact_extra", "files.artifact"),
+        ("digest_invalid", "file_digests.outputs"),
+    ],
+)
+def test_v2_fixed_carrier_builds_are_whitelisted_in_a_partial_bundle(
+    tmp_path, carrier, variant, match
+):
+    """PR #78 R3 B-1/S-1: a FAILED partial bundle's carriers are checked too.
+
+    The partial bundle keeps the vulnerable build alone; its record in
+    ``report.json`` / ``metadata/execution.json`` is held to the subset
+    whitelist. A clean record and an empty ``builds: []`` still verify.
+    """
+    manifest = _manifest("execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING")
+    partial_report = {
+        "rule": None,
+        "build_provenance": _report_build_provenance(comparable=False),
+        "model_audit": AUDIT_SUMMARY,
+        "intel": INTEL_SUMMARY,
+    }
+    for builds in ([], [_writer_build_record("vulnerable")]):
+        clean = _with_carrier_builds(
+            _partial_execution_files(), carrier, builds, report_fields=partial_report
+        )
+        root = _write_v2_bundle(tmp_path, manifest, clean, name="carrier-partial-clean")
+        assert verify_bundle(root).manifest["verdict"] == "FAILED"
+
+    files = _with_carrier_builds(
+        _partial_execution_files(),
+        carrier,
+        [_forged_record("vulnerable", variant)],
+        report_fields=partial_report,
+    )
+    root = _write_v2_bundle(
+        tmp_path, manifest, files, name=f"carrier-partial-{carrier}-{variant}"
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ("duplicate_files_key", "duplicate"),
+        ("duplicate_digest_key", "duplicate"),
+        ("value_fuzzer_suffix", "fuzzer"),
+        ("value_escape", "files.outputs"),
+        ("value_other_version", "files.outputs"),
+        ("artifact_fuzzer", "fuzzer"),
+        ("artifact_extra", "files.artifact"),
+        ("digest_invalid", "file_digests.outputs"),
+    ],
+)
+def test_v2_fixed_build_metadata_paths_and_digests_are_whitelisted(
+    tmp_path, variant, match
+):
+    """PR #78 R3 S-1: ``build/<version>/metadata.json`` takes the same rule.
+
+    Normalization-duplicate keys, an output value outside its declared
+    product (a fuzzer, an escaping path, another version's directory), an
+    off-whitelist ``files.artifact`` and a malformed output digest fail
+    closed as ``INVALID_MANIFEST``.
+    """
+    files = _base_files(execution=True, campaign=False)
+    record = _forged_record("fixed", variant)
+    files["build/fixed/metadata.json"] = (
+        "build_metadata",
+        json.dumps(record).encode() + b"\n",
+    )
+    root = _write_v2_bundle(
+        tmp_path, _manifest("execution"), files, name=f"metadata-{variant}"
+    )
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+def test_v2_fixed_writer_shaped_records_verify_in_every_carrier(tmp_path):
+    """PR #78 R3 anti-false-kill: the real ``_persist_build`` shape passes.
+
+    ``files.outputs = {"parser": "jobs/<id>/gen-1/build/<v>/parser"}``, the
+    same-shaped ``files.artifact`` and sha256 ``file_digests.outputs`` verify
+    in ``build/<v>/metadata.json``, ``report.json["builds"]`` and
+    ``metadata/execution.json["builds"]`` together, as do the fixtures'
+    ``build/<v>/parser`` paths.
+    """
+    files = _base_files(execution=True, campaign=False)
+    records = [_writer_build_record(version) for version in VERSIONS]
+    for record in records:
+        files[f"build/{record['version']}/metadata.json"] = (
+            "build_metadata",
+            json.dumps(record).encode() + b"\n",
+        )
+    _with_carrier_builds(files, "report", records)
+    _with_carrier_builds(files, "execution", records)
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), files, name="writer-all")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+    fixture_shaped = _writer_build_record("fixed")
+    fixture_shaped["files"]["outputs"] = {"parser": "build/fixed/parser"}
+    fixture_shaped["files"]["artifact"] = "build/fixed/parser"
+    files = _with_carrier_builds(
+        _base_files(execution=True, campaign=False), "report", [fixture_shaped]
+    )
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), files, name="fixture-shape")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+
+def test_v2_fixed_nested_output_path_verifies(tmp_path):
+    """PR #78 R3 anti-false-kill: a multi-level output ``build/parser`` passes.
+
+    The plan declares ``outputs: ["build/parser"]``; the writer archives it
+    at ``<gen_prefix>/build/<v>/build/parser`` and ships
+    ``build/<v>/build/parser``. Every carrier's record verifies.
+    """
+    files = _base_files(execution=True, campaign=False)
+    spec = json.loads(json.dumps(REGISTERED_FIXED_BUILD_SPEC))
+    spec["outputs"] = ["build/parser"]
+    plan = _fixture_plan()
+    files["metadata/case.json"] = (
+        "case_config",
+        bind_registry_case_config(plan, spec, field="fixed_build_spec"),
+    )
+    files["plan.json"] = ("plan", jsonutil.canonical_bytes(plan) + b"\n")
+    records = []
+    for version in VERSIONS:
+        del files[f"build/{version}/parser"]
+        files[f"build/{version}/build/parser"] = ("build_artifact", b"binary\n")
+        record = _writer_build_record(version, outputs=("build/parser",))
+        records.append(record)
+        files[f"build/{version}/metadata.json"] = (
+            "build_metadata",
+            json.dumps(record).encode() + b"\n",
+        )
+    _with_carrier_builds(files, "report", records)
+    _with_carrier_builds(files, "execution", records)
+    root = _write_v2_bundle(tmp_path, _manifest("execution"), files, name="nested-output")
+    assert verify_bundle(root).manifest["bundle_kind"] == "execution"
+
+
+# T14/T15 (delta §8): model_audit, intel_snapshot and license_record are
+# required roles of every v2 execution/campaign bundle, partial
+# FAILED/INCONCLUSIVE ones included (the writer archives them for every
+# non-blocked bundle), and their content is bound to the bundle: the audit to the job and
+# report.model_audit, the intel documents to each other, the plan's case_id,
+# report.intel and plan.intel. A blocked bundle carries none of them.
+AUDIT_INTEL_ROLES = ("model_audit", "intel_snapshot", "license_record")
+AUDIT_INTEL_PATHS = {
+    "model_audit": "model/audit.json",
+    "intel_snapshot": "intel/snapshot.json",
+    "license_record": "intel/license.json",
+}
+
+
+def _report_with(files, **changes):
+    """Rewrite ``files["report.json"]``: set or (value ``...``) drop keys."""
+    role, data = files["report.json"]
+    report = json.loads(data)
+    for key, value in changes.items():
+        if value is ...:
+            report.pop(key, None)
+        else:
+            report[key] = value
+    files["report.json"] = (role, json.dumps(report, sort_keys=True).encode() + b"\n")
+    return files
+
+
+def _without_audit_intel(files):
+    """Drop every audit/intel file and report summary (the pre-T14 shape)."""
+    for path in AUDIT_INTEL_PATHS.values():
+        files.pop(path, None)
+    return _report_with(files, model_audit=..., intel=...)
+
+
+def _drop_audit_intel_role(files, role):
+    """Drop one produced role; the report summary stays (a forged omission)."""
+    files.pop(AUDIT_INTEL_PATHS[role])
+    return files
+
+
+@pytest.mark.parametrize("role", AUDIT_INTEL_ROLES)
+@pytest.mark.parametrize("bundle_kind", ["execution", "campaign"])
+def test_v2_complete_bundle_requires_model_audit_and_intel_roles(
+    tmp_path, bundle_kind, role
+):
+    """T14/T15: a complete execution/campaign bundle needs all three roles.
+
+    The unmodified bundle (which carries ``model/audit.json``,
+    ``intel/snapshot.json`` and ``intel/license.json`` with their report
+    summaries) verifies; dropping one role, or all three together with
+    their report summaries, is ``INVALID_MANIFEST`` naming the missing
+    role. Before T14/T15 the roles were optional and both bundles verified.
+    """
+    execution = bundle_kind == "execution"
+    clean = _base_files(execution=execution, campaign=not execution)
+    for path in AUDIT_INTEL_PATHS.values():
+        assert path in clean
+    manifest = (
+        _manifest(bundle_kind)
+        if execution
+        else _manifest(bundle_kind, verdict=None, reason=None)
+    )
+    root = _write_v2_bundle(tmp_path, manifest, clean, name="audit-clean")
+    assert verify_bundle(root).manifest["bundle_kind"] == bundle_kind
+
+    for files in (
+        _drop_audit_intel_role(
+            _base_files(execution=execution, campaign=not execution), role
+        ),
+        _without_audit_intel(_base_files(execution=execution, campaign=not execution)),
+    ):
+        root = _write_v2_bundle(
+            tmp_path, manifest, files, name=f"audit-{bundle_kind}-{role}"
+        )
+        with pytest.raises(BundleError) as caught:
+            verify_bundle(root)
+        assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+        assert role in str(caught.value), caught.value
+
+
+def _partial_inconclusive_files():
+    """INCONCLUSIVE before the six-replay rule, in the writer's partial shape."""
+    files = _partial_execution_files()
+    return _report_with(
+        files,
+        verdict="INCONCLUSIVE",
+        state="INCONCLUSIVE",
+        reason_code="RUN_INCOMPLETE",
+        missing=["replay did not complete"],
+    )
+
+
+_PARTIAL_SHAPES = {
+    "failed_partial": (
+        _partial_execution_files, "FAILED", "BUILD_PROVENANCE_MISSING"
+    ),
+    "failed_pre_build": (_pre_build_failed_files, "FAILED", "BUILD_FAILED"),
+    "inconclusive_partial": (
+        _partial_inconclusive_files, "INCONCLUSIVE", "RUN_INCOMPLETE"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["drop_model_audit", "drop_intel_snapshot", "drop_license_record", "strip_all"],
+)
+@pytest.mark.parametrize("shape", sorted(_PARTIAL_SHAPES))
+def test_v2_partial_bundle_requires_model_audit_and_intel_roles(
+    tmp_path, shape, variant
+):
+    """T14/T15 (review SF-2): partial bundles carry all three roles too.
+
+    The writer archives ``model/audit.json`` and the two intel documents for
+    every non-blocked bundle (``_evidence_artifacts`` and ``_build_report``
+    run for a pre-build ``_finish_failed`` as well), so a partial
+    FAILED, pre-build FAILED or pre-rule INCONCLUSIVE bundle in the writer's
+    shape verifies, and dropping any one role - or stripping all three files
+    together with their report summaries - is ``INVALID_MANIFEST`` naming
+    the missing role(s).
+    """
+    make, verdict, reason = _PARTIAL_SHAPES[shape]
+    manifest = _manifest("execution", verdict=verdict, reason=reason)
+    root = _write_v2_bundle(tmp_path, manifest, make(), name=f"{shape}-clean")
+    assert verify_bundle(root).manifest["verdict"] == verdict
+
+    files = make()
+    if variant == "strip_all":
+        _without_audit_intel(files)
+        expected = AUDIT_INTEL_ROLES
+    else:
+        role = variant[len("drop_") :]
+        _drop_audit_intel_role(files, role)
+        expected = (role,)
+    root = _write_v2_bundle(tmp_path, manifest, files, name=f"{shape}-{variant}")
+    with pytest.raises(BundleError, match="missing required roles") as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    for role in expected:
+        assert role in str(caught.value), caught.value
+
+
+def _foreign_license_document() -> bytes:
+    """A license record for the fixture snapshot that grants analysis only."""
+    documents = build_intel_documents(
+        None,
+        _ADVISORY_BODY,
+        case_id=FIXTURE_CASE_ID,
+        source_id="fixture-c-parser/advisory",
+        source_url="https://nvd.invalid/vuln/detail/CVE-2099-0001",
+        snapshot_digest="sha256:" + hashlib.sha256(_ADVISORY_BODY).hexdigest(),
+        license="CC0-1.0",
+        permitted_uses=("analysis",),
+    )
+    return jsonutil.canonical_bytes(documents.license_record) + b"\n"
+
+
+def _forged_audit_document() -> bytes:
+    record = json.loads(AUDIT_DOCUMENT)
+    record.update({"job_id": "evil", "provider": "", "outcome": "ok"})
+    return json.dumps(record).encode() + b"\n"
+
+
+def _audit_with(**changes) -> bytes:
+    record = json.loads(AUDIT_DOCUMENT)
+    record.update(changes)
+    return json.dumps(record).encode() + b"\n"
+
+
+def _snapshot_with_foreign_body() -> bytes:
+    """The fixture snapshot whose body no longer hashes to snapshot_digest."""
+    snapshot = json.loads(INTEL_SNAPSHOT_DOCUMENT)
+    snapshot["body_base64"] = base64.b64encode(b"other advisory\n").decode()
+    return jsonutil.canonical_bytes(snapshot) + b"\n"
+
+
+def _tamper_plan(files, **changes):
+    role, data = files["plan.json"]
+    plan = json.loads(data)
+    plan.update(changes)
+    files["plan.json"] = (role, jsonutil.canonical_bytes(plan) + b"\n")
+    return files
+
+
+_AUDIT_INTEL_TAMPERS = {
+    # report summaries: the documents are archived but not summarized, or the
+    # summary is not the documents' own.
+    "report_without_model_audit": (
+        lambda files: _report_with(files, model_audit=...), "model_audit"
+    ),
+    "report_without_intel": (lambda files: _report_with(files, intel=...), "intel"),
+    "report_without_both": (
+        lambda files: _report_with(files, model_audit=..., intel=...),
+        "model_audit",
+    ),
+    "report_model_audit_null": (
+        lambda files: _report_with(files, model_audit=None), "model_audit"
+    ),
+    "report_intel_null": (lambda files: _report_with(files, intel=None), "intel"),
+    "report_model_audit_junk": (
+        lambda files: _report_with(files, model_audit={"x": 1}), "model_audit"
+    ),
+    "report_model_audit_other_outcome": (
+        lambda files: _report_with(
+            files, model_audit={**AUDIT_SUMMARY, "outcome": "ok"}
+        ),
+        "model_audit",
+    ),
+    "report_intel_junk": (
+        lambda files: _report_with(files, intel="nonsense"), "intel"
+    ),
+    "report_intel_other_snapshot": (
+        lambda files: _report_with(
+            files, intel={**INTEL_SUMMARY, "snapshot_digest": OTHER_DIGEST}
+        ),
+        "intel",
+    ),
+    # the documents themselves.
+    "audit_forged": (
+        lambda files: files.update(
+            {"model/audit.json": ("model_audit", _forged_audit_document())}
+        ),
+        "model/audit.json",
+    ),
+    "audit_empty_provider": (
+        lambda files: files.update(
+            {"model/audit.json": ("model_audit", _audit_with(provider=""))}
+        ),
+        "AUDIT_INVALID",
+    ),
+    "audit_other_job": (
+        lambda files: files.update(
+            {"model/audit.json": ("model_audit", audit_document_for(str(uuid4())))}
+        ),
+        "another job",
+    ),
+    "license_not_json": (
+        lambda files: files.update(
+            {"intel/license.json": ("license_record", b"not json\n")}
+        ),
+        "intel/license.json",
+    ),
+    "snapshot_not_object": (
+        lambda files: files.update(
+            {"intel/snapshot.json": ("intel_snapshot", b"[]\n")}
+        ),
+        "intel/snapshot.json",
+    ),
+    "snapshot_body_digest_mismatch": (
+        lambda files: files.update(
+            {"intel/snapshot.json": ("intel_snapshot", _snapshot_with_foreign_body())}
+        ),
+        "MATERIAL_MISSING/DIGEST_MISMATCH",
+    ),
+    "license_refuses_use": (
+        lambda files: files.update(
+            {"intel/license.json": ("license_record", _foreign_license_document())}
+        ),
+        "LICENSE_REJECTED",
+    ),
+    # the plan anchors.
+    "plan_other_case": (
+        lambda files: _tamper_plan(files, case_id="other-case"),
+        "SOURCE_CASE_MISMATCH",
+    ),
+    "plan_intel_other_snapshot": (
+        lambda files: _tamper_plan(
+            files, intel={**PLAN_INTEL, "content_digest": OTHER_DIGEST}
+        ),
+        "content_digest",
+    ),
+    "plan_without_intel": (
+        lambda files: _tamper_plan(files, intel=None), "plan.intel"
+    ),
+    "plan_intel_without_source": (
+        lambda files: _tamper_plan(
+            files, intel={**PLAN_INTEL, "sources": ["https://other.invalid/a"]}
+        ),
+        "sources",
+    ),
+}
+
+_BOUND_SHAPES = {
+    "execution": (
+        lambda: _base_files(execution=True, campaign=False),
+        lambda: _manifest("execution"),
+    ),
+    "campaign": (
+        lambda: _base_files(execution=False, campaign=True),
+        lambda: _manifest("campaign", verdict=None, reason=None),
+    ),
+    "failed_partial": (
+        _partial_execution_files,
+        lambda: _manifest(
+            "execution", verdict="FAILED", reason="BUILD_PROVENANCE_MISSING"
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("tamper", sorted(_AUDIT_INTEL_TAMPERS))
+@pytest.mark.parametrize("shape", sorted(_BOUND_SHAPES))
+def test_v2_audit_and_intel_content_is_bound_to_the_bundle(tmp_path, shape, tamper):
+    """T14/T15 (review SF-1): presence is not enough, the content binds.
+
+    The verifier runs ``verify_model_audit_document`` (audit valid, produced
+    by this bundle's job, ``report.model_audit`` its six-field summary) and
+    ``verify_intel_documents`` (both documents valid and agreeing, filed for
+    the plan's ``case_id``, ``report.intel`` and ``plan.intel`` bound, the
+    archived grant permitting the system use). Each tamper keeps the
+    manifest digests consistent and is ``INVALID_MANIFEST`` naming the fault.
+    """
+    make_files, make_manifest = _BOUND_SHAPES[shape]
+    manifest = make_manifest()
+    root = _write_v2_bundle(tmp_path, manifest, make_files(), name=f"{shape}-bound")
+    verify_bundle(root)
+
+    change, match = _AUDIT_INTEL_TAMPERS[tamper]
+    files = make_files()
+    change(files)
+    root = _write_v2_bundle(tmp_path, manifest, files, name=f"{shape}-{tamper}")
+    with pytest.raises(BundleError) as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value
+    assert match in str(caught.value), caught.value
+
+
+@pytest.mark.parametrize(
+    "carried",
+    [
+        pytest.param({"report": "model_audit"}, id="summary-model_audit"),
+        pytest.param({"report": "intel"}, id="summary-intel"),
+        pytest.param({"files": ("model_audit",)}, id="file-model_audit"),
+        pytest.param({"files": ("intel_snapshot",)}, id="file-half-intel"),
+        pytest.param({"files": AUDIT_INTEL_ROLES}, id="files-all"),
+        pytest.param(
+            {"files": AUDIT_INTEL_ROLES, "report": "model_audit"},
+            id="files-and-summary",
+        ),
+    ],
+)
+def test_v2_blocked_bundle_carries_no_audit_or_intel(tmp_path, carried):
+    """T14/T15 (review SF-3): a blocked bundle carries no audit and no intel.
+
+    Like ``admission.json``, the three documents and the two report keys
+    belong only to bundles that ran (delta §8: ``blocked`` 不携带). The
+    writer's blocked bundle verifies, and so does one whose report spells
+    both keys as null; any of the documents, or a non-null
+    ``model_audit``/``intel`` in the report, is ``INVALID_MANIFEST``.
+    """
+    manifest = _manifest("blocked")
+    root = _write_v2_bundle(tmp_path, manifest, _blocked_files(manifest), name="blocked")
+    assert verify_bundle(root).manifest["verdict"] == "BLOCKED"
+    null_keys = _blocked_files(
+        manifest, report_overrides={"model_audit": None, "intel": None}
+    )
+    root = _write_v2_bundle(tmp_path, manifest, null_keys, name="blocked-null")
+    assert verify_bundle(root).manifest["verdict"] == "BLOCKED"
+
+    overrides = {}
+    if "report" in carried:
+        key = carried["report"]
+        overrides[key] = AUDIT_SUMMARY if key == "model_audit" else INTEL_SUMMARY
+    extra = {
+        AUDIT_INTEL_PATHS[role]: (role, AUDIT_INTEL_FILES[AUDIT_INTEL_PATHS[role]][1])
+        for role in carried.get("files", ())
+    }
+    files = _blocked_files(manifest, report_overrides=overrides, extra_files=extra)
+    root = _write_v2_bundle(tmp_path, manifest, files, name="blocked-carries")
+    with pytest.raises(BundleError, match="blocked bundle") as caught:
+        verify_bundle(root)
+    assert caught.value.reason_code == "INVALID_MANIFEST", caught.value

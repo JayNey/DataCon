@@ -880,5 +880,12 @@
     "impact": "CVE-2026-107494 is a QUIC denial of service triggered by unbounded RETIRE_CONNECTION_ID frame queueing on retransmitted NEW_CONNECTION_ID frames. The legacy provider is loaded only when a caller explicitly requests it through an openssl configuration, which nothing in this repository does, and the image never speaks QUIC. Debian 13 has no fixed package yet (3.5.7-1~deb13u3 installed; Trivy reports no fixed version for trixie). This waiver is removed once Debian publishes a fixed openssl, and the base digest is refreshed at that point.",
     "owner": "platform-security",
     "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-137992",
+    "scope": "package:libexpat1",
+    "impact": "CVE-2026-137992 is a denial of service in expat when a document declares the same XML attribute repeatedly. libexpat1 is not in the base image; it arrives only as a dependency of git, whose sole expat consumers are the WebDAV push and IMAP helpers (git-http-push, git-imap-send). The worker runs git only through fixed `init --bare`, `fetch <local bundle>`, `rev-parse`, `cat-file`, `ls-tree` and `diff` templates, never a remote transport, so no XML reaches libexpat1. Python's pyexpat in this image is linked against its own bundled expat, not libexpat1, and the only XML the repository parses is the JUnit report of its own CI run. The Debian 13 advisory data lists no fixed version yet; this waiver is removed once trixie-security ships one, in the same review as the base digest refresh.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
   }
 ]

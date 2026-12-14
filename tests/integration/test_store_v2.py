@@ -138,3 +138,33 @@ def test_submit_waits_for_the_release_promotion_lock(isolated_database):
         (submitted["job_id"],),
     ).fetchone()
     assert row == ("family", 2, "AGGREGATING")
+
+
+def _jobs_count(database) -> int:
+    return database.connection.execute("SELECT count(*) FROM jobs").fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["bogus_mode", "missing_limits", "unfilled_fixed_exploration"],
+)
+def test_submit_v2_refuses_a_request_that_is_not_normalized(isolated_database, variant):
+    """S-3: ``store.submit`` takes only a ``contracts.parse_request`` result.
+
+    A v2 request with an unknown ``exploration.mode``, without ``limits`` or
+    with an unfilled fixed exploration block raises before any write: no
+    family, no round 1. Before the fix the first two queued a family with a
+    round 1 (a ``bogus`` round 1 is never claimable) and the third froze a
+    plan against a 0 ceiling.
+    """
+    request = contracts.parse_request(json.dumps(REQUEST_V2))
+    if variant == "bogus_mode":
+        request["exploration"] = dict(request["exploration"], mode="bogus")
+    elif variant == "missing_limits":
+        del request["limits"]
+    else:
+        request["exploration"] = {"mode": "fixed"}
+    before = _jobs_count(isolated_database)
+    with pytest.raises(contracts.InvalidRequest):
+        store.submit(isolated_database.dsn, request)
+    assert _jobs_count(isolated_database) == before

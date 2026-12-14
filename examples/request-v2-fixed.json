@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "cve_id": "CVE-2099-0001",
+  "target": {
+    "kind": "source",
+    "case_id": "fixture-c-parser",
+    "goal": "回放登记的候选输入，六次回放判定"
+  },
+  "limits": {
+    "prepare_seconds": 600,
+    "execute_seconds": 1200,
+    "replay_seconds": 10,
+    "cpu": 2,
+    "memory_mib": 2048,
+    "pids": 128,
+    "scratch_mib": 512
+  },
+  "exploration": {"mode": "fixed"}
+}

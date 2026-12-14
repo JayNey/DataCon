@@ -16,7 +16,15 @@ from uuid import uuid4
 import pytest
 from test_plan import PLAN as BASE_PLAN_V1
 
+from test_evidence_v2 import (
+    INTEL_LICENSE_DOCUMENT,
+    INTEL_SNAPSHOT_DOCUMENT,
+    INTEL_SUMMARY,
+    PLAN_INTEL,
+)
+
 from datacon import build_provenance as provenance, contracts, evidence, jsonutil
+from datacon.tools.model_outlet import build_model_audit, model_audit_summary
 
 PROVENANCE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "provenance"
 REPO_ROOT = "/work/repo"
@@ -134,6 +142,8 @@ def _write_v2_bundle(
     plan = _make_plan_v2()
     plan["family_id"] = family_id
     plan["parent_job_id"] = family_id
+    # T14/T15: the frozen intel summary names the archived fixture snapshot.
+    plan["intel"] = deepcopy(PLAN_INTEL)
     if bundle_kind == "campaign":
         plan["round_no"] = None
         plan["inputs"] = None
@@ -159,16 +169,17 @@ def _write_v2_bundle(
     envelope_bytes = jsonutil.canonical_bytes(envelope) + b"\n"
 
     plan["envelope_digest"] = envelope_digest
-    case_document: dict[str, Any] = {"case_id": plan["case_id"]}
-    if bundle_kind == "campaign":
-        # P2 #73 R5-B3: a campaign bundle binds metadata/case.json to
-        # plan.case_config_digest and its registry build_spec to the plan's.
-        case_config = {
-            "case_id": plan["case_id"],
-            "registry_entry": {"build_spec": plan["build_spec"]},
-        }
-        plan["case_config_digest"] = jsonutil.digest_json(case_config)
-        case_document = {"case_config": case_config}
+    # P2 #73 R5-B3: a campaign bundle binds metadata/case.json to
+    # plan.case_config_digest and its registry build_spec to the plan's; a
+    # fixed execution bundle (T12 改9 增补) binds the registry's
+    # fixed_build_spec the same way.
+    field = "build_spec" if bundle_kind == "campaign" else "fixed_build_spec"
+    case_config = {
+        "case_id": plan["case_id"],
+        "registry_entry": {field: plan["build_spec"]},
+    }
+    plan["case_config_digest"] = jsonutil.digest_json(case_config)
+    case_document: dict[str, Any] = {"case_config": case_config}
     plan_digest = contracts.plan_digest(plan)
     plan_bytes = jsonutil.canonical_bytes(plan) + b"\n"
 
@@ -266,6 +277,17 @@ def _write_v2_bundle(
     }
     if bundle_kind == "execution":
         report_doc["replays"] = replays_list
+    # T14/T15 (delta §8): the offline model audit and the case's intel
+    # documents, with their report summaries, as the writer archives them.
+    audit_record = build_model_audit(
+        job_id=job_id,
+        stage="hypothesis_aggregator",
+        provider="offline",
+        allowed_fields=(),
+        outcome="offline",
+    )
+    report_doc["model_audit"] = model_audit_summary(audit_record)
+    report_doc["intel"] = dict(INTEL_SUMMARY)
 
     files_spec: dict[str, tuple[str, bytes]] = {
         "report.json": ("report_json", jsonutil.canonical_bytes(report_doc) + b"\n"),
@@ -292,6 +314,12 @@ def _write_v2_bundle(
             "case_config",
             jsonutil.canonical_bytes(case_document) + b"\n",
         ),
+        "model/audit.json": (
+            "model_audit",
+            jsonutil.canonical_bytes(audit_record) + b"\n",
+        ),
+        "intel/snapshot.json": ("intel_snapshot", INTEL_SNAPSHOT_DOCUMENT),
+        "intel/license.json": ("license_record", INTEL_LICENSE_DOCUMENT),
     }
 
     for version, fixture_name in (
@@ -306,7 +334,13 @@ def _write_v2_bundle(
             "build_log",
             f"build {version} ok\n".encode("utf-8"),
         )
-        files_spec[f"build/{version}/parser"] = (
+        # PR #78 R2: a fixed execution ships exactly plan.build_spec.outputs
+        # under build/<version>/, at the writer's archive path (the output's
+        # own relative path, e.g. build/<version>/build/parser).
+        artifact_rel = (
+            plan["build_spec"]["outputs"][0] if bundle_kind == "execution" else "parser"
+        )
+        files_spec[f"build/{version}/{artifact_rel}"] = (
             "build_artifact",
             f"elf-{version}".encode("utf-8"),
         )

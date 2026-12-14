@@ -1,0 +1,42 @@
+{
+  "annotation_version": "b04-annotations-v1+sha256:148783ee64ae1f90cf960a76c6c99f739ea40f07704f4e0aa69ed05f327e8042",
+  "source": "manual:B04-H frozen annotations derived from repository-verifiable cases: (1) B01 fixture-c-parser (CVE-2099-0001, tests/fixtures/cases/fix.patch sha256:8b8dc1d2b56ee973cda8ebc7e5752cde9a498a3c2831c60cf5b80e5b6c6f947d, commits 07281ef141ece556cf9b0d37dd2233b6beceb566 -> 4c481b77b733d61b8946e0d3fada5be978cd611e); (2) B03 b03-oniguruma-cve-2019-13224 (CVE-2019-13224, tests/fixtures/cases/B03-admission.json, https://github.com/kkos/oniguruma commits c509265c5f6ae7264f7b8a8aae1cfa5fc59d108c -> 0f7f61ed1b7b697e283e37bd2d731d0bd57adb55, v6.9.3, BSD-2-Clause)",
+  "samples": [
+    {
+      "case_id": "fixture-c-parser",
+      "cve_id": "CVE-2099-0001",
+      "target_symbol": "parse_token",
+      "target_path": "parser.c",
+      "target_line_start": 17,
+      "target_line_end": 22,
+      "accepted_signature": {
+        "error": "heap-buffer-overflow",
+        "function": "parse_token",
+        "source": "parser.c",
+        "operation": "WRITE",
+        "access_size": 1
+      },
+      "input_family": "length_boundary",
+      "source": "repo:tests/fixtures/cases/fix.patch (sha256:8b8dc1d2b56ee973cda8ebc7e5752cde9a498a3c2831c60cf5b80e5b6c6f947d); commits 07281ef141ece556cf9b0d37dd2233b6beceb566 -> 4c481b77b733d61b8946e0d3fada5be978cd611e; tests/fixtures/cases/vulnerable/parser.c#L17-22",
+      "patch_summary": "Changes malloc(MAX_TOKEN) to malloc(MAX_TOKEN + 1) in parse_token() (parser.c:17), fixing the 1-byte heap-buffer-overflow WRITE of the NUL terminator at token[size] (parser.c:22) when size == MAX_TOKEN (4)."
+    },
+    {
+      "case_id": "b03-oniguruma-cve-2019-13224",
+      "cve_id": "CVE-2019-13224",
+      "target_symbol": "onig_new_deluxe",
+      "target_path": "src/regext.c",
+      "target_line_start": 170,
+      "target_line_end": 174,
+      "accepted_signature": {
+        "error": "heap-use-after-free",
+        "function": "utf16be_mbc_to_code",
+        "source": "/fixture/vulnerable/src/utf16_be.c",
+        "operation": "READ",
+        "access_size": 1
+      },
+      "input_family": "encoding_mismatch",
+      "source": "repo:tests/fixtures/cases/B03-admission.json; upstream https://github.com/kkos/oniguruma commits c509265c5f6ae7264f7b8a8aae1cfa5fc59d108c -> 0f7f61ed1b7b697e283e37bd2d731d0bd57adb55 (v6.9.3, BSD-2-Clause); hunk @@ -169,7 +171,5 @@ in src/regext.c",
+      "patch_summary": "Rejects mismatched ci->pattern_enc != ci->target_enc in onig_new_deluxe() (src/regext.c:170-174) with ONIGERR_NOT_SUPPORTED_ENCODING_COMBINATION instead of calling conv_encoding(), fixing the 1-byte heap-use-after-free READ in utf16be_mbc_to_code."
+    }
+  ]
+}

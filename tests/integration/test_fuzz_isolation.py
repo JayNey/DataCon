@@ -232,7 +232,7 @@ from datacon import build_provenance, evidence, state, workflow  # noqa: E402
 
 # The reviewed shell face of the fixture build: the runner's only log line.
 # Both versions produce the same normalized face (a pre-reviewed baseline).
-FIXTURE_SHELL_FACE = b"datacon-build-runner: warning: chmod -R u+w /work failed\n"
+FIXTURE_SHELL_FACE = b"$ sh ./build.sh\n"
 
 
 def _reviewed_campaign_spec() -> dict:

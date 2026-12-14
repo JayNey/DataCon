@@ -23,6 +23,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 from datacon import build_provenance, contracts, fileio, jsonutil
 from datacon.asan import has_asan_diagnostic, parse_asan, signature_matches
+from datacon.tools.intel_evidence import IntelEvidenceError, verify_intel_documents
+from datacon.tools.model_outlet import OutletError, verify_model_audit_document
 from datacon.verdict import (
     RunObservation,
     VerdictPolicy,
@@ -50,6 +52,8 @@ MAX_ROLE_LENGTH = 64
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_SOURCE_TREE_FIELDS = frozenset({"commit", "tree", "digest", "file_count"})
 _REQUIRED_ROLES = frozenset(
     {"report_json", "report_markdown", "plan", "review"}
 )
@@ -132,9 +136,14 @@ _V2_ROLE_NAMES = _ROLE_NAMES | frozenset(
 # name as well so existing internal imports do not change.
 V2_ROLE_NAMES = _V2_ROLE_NAMES
 # Roles a v2 bundle must carry today. T13 activates ``build_provenance`` as a
-# mandatory role for full v2 execution and campaign bundles; roles introduced
-# for T14/T15 (model_audit, intel_snapshot, license_record) are accepted by
-# _V2_ROLE_NAMES until their producers land.
+# mandatory role for full v2 execution and campaign bundles; T14/T15 activate
+# ``model_audit``, ``intel_snapshot`` and ``license_record`` the same way
+# (delta §8: the writer archives the offline audit and the case's intel
+# documents for every non-blocked bundle, partial FAILED/INCONCLUSIVE ones
+# included). Each document and its report summary appear together
+# (``_verify_v2_produced_audit_intel``), their content is bound to the bundle
+# by ``_verify_v2_audit_intel_binding``, and a blocked bundle carries none of
+# them (``_verify_v2_blocked_without_audit_intel``).
 # crash_seed is conditionally required only when a campaign records at least
 # one candidate seed; a zero-crash campaign legitimately has none
 # (enforced in ``_verify_v2_campaign_crash_seeds`` rather than the unconditional
@@ -153,6 +162,9 @@ _V2_EXECUTION_REQUIRED_ROLES = frozenset(
         "build_log",
         "build_artifact",
         "build_provenance",
+        "model_audit",
+        "intel_snapshot",
+        "license_record",
         "normal_output",
         "normal_error",
         "asan_log",
@@ -177,6 +189,9 @@ _V2_CAMPAIGN_REQUIRED_ROLES = frozenset(
         "build_log",
         "build_artifact",
         "build_provenance",
+        "model_audit",
+        "intel_snapshot",
+        "license_record",
         "fuzz_log",
         "fuzz_provenance",
     }
@@ -193,6 +208,9 @@ _V2_REQUIRED_PATHS = {
         "plan.json": "plan",
         "envelope.json": "envelope",
         "budget/snapshot.json": "budget_snapshot",
+        "model/audit.json": "model_audit",
+        "intel/snapshot.json": "intel_snapshot",
+        "intel/license.json": "license_record",
     },
     "campaign": {
         "report.json": "report_json",
@@ -201,6 +219,9 @@ _V2_REQUIRED_PATHS = {
         "review.json": "review",
         "envelope.json": "envelope",
         "budget/snapshot.json": "budget_snapshot",
+        "model/audit.json": "model_audit",
+        "intel/snapshot.json": "intel_snapshot",
+        "intel/license.json": "license_record",
     },
 }
 # A FAILED or pre-rule INCONCLUSIVE execution bundle is allowed to archive
@@ -219,6 +240,13 @@ _V2_PARTIAL_EXECUTION_REQUIRED_ROLES = frozenset(
         "budget_snapshot",
         "execution_metadata",
         "case_config",
+        # T14/T15: the writer archives the offline audit and the case's intel
+        # documents for every non-blocked bundle (``_evidence_artifacts`` and
+        # ``_build_report``, pre-build ``_finish_failed`` included), so a
+        # partial bundle carries them too.
+        "model_audit",
+        "intel_snapshot",
+        "license_record",
     }
 )
 _V2_PARTIAL_EXECUTION_REQUIRED_PATHS = {
@@ -229,7 +257,16 @@ _V2_PARTIAL_EXECUTION_REQUIRED_PATHS = {
     "budget/snapshot.json": "budget_snapshot",
     "metadata/execution.json": "execution_metadata",
     "metadata/case.json": "case_config",
+    "model/audit.json": "model_audit",
+    "intel/snapshot.json": "intel_snapshot",
+    "intel/license.json": "license_record",
 }
+# Roles and report keys of the T14/T15 audit/intel evidence. A blocked
+# bundle carries none of them (delta §8).
+_V2_AUDIT_INTEL_ROLES = frozenset(
+    {"model_audit", "intel_snapshot", "license_record"}
+)
+_V2_AUDIT_INTEL_REPORT_KEYS = ("model_audit", "intel")
 # Pre-rule INCONCLUSIVE reasons that can legitimately occur before a complete
 # 6-replay verdict decision. Rule-backed 6-replay reasons (CONTROL_FAILED,
 # FIXED_STILL_VULNERABLE, INTERMITTENT, OTHER_CRASH, VERDICT_UNCLASSIFIED)
@@ -3961,17 +3998,22 @@ def _verify_v2_reuse_plan(
 
 
 def _verify_v2_registered_build_spec(
-    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+    listed: Mapping[str, Mapping[str, Any]],
+    data: Mapping[str, bytes],
+    *,
+    field: str = "build_spec",
 ) -> None:
     """The plan's BuildSpec is the one the archived case registry entry names.
 
-    Delta §5 (改9 增补): a guided v2 plan (campaign, reuse validation) takes
-    ``build_spec`` verbatim from ``cases.<case_id>.build_spec``, and the
-    registry entry is part of ``case_config``, so the BuildSpec is bound by
-    both ``case_config_digest`` and ``build_recipe_digest``. Fail-closed
-    (§12 #5, P2 #73 R5-B3): a missing ``metadata/case.json``, registry entry
-    or BuildSpec is ``INVALID_MANIFEST``; a ``case_config`` that is not the
-    one ``plan.case_config_digest`` froze is ``DIGEST_MISMATCH``.
+    Delta §5 (改9 增补): every v2 plan takes ``build_spec`` verbatim from the
+    case registry: a guided plan (campaign, reuse validation) from
+    ``cases.<case_id>.build_spec``, a fixed execution plan from
+    ``cases.<case_id>.fixed_build_spec``. The registry entry is part of
+    ``case_config``, so the BuildSpec is bound by both ``case_config_digest``
+    and ``build_recipe_digest``. Fail-closed (§12 #5, P2 #73 R5-B3): a missing
+    ``metadata/case.json``, registry entry or BuildSpec is
+    ``INVALID_MANIFEST``; a ``case_config`` that is not the one
+    ``plan.case_config_digest`` froze is ``DIGEST_MISMATCH``.
     """
     if "plan.json" not in listed:
         raise BundleError("INVALID_MANIFEST", "plan.json is required")
@@ -3981,18 +4023,279 @@ def _verify_v2_registered_build_spec(
         raise BundleError(
             "INVALID_MANIFEST", "metadata/case.json carries no case_config.registry_entry"
         )
-    if "build_spec" not in entry:
+    if field not in entry:
         raise BundleError(
             "INVALID_MANIFEST",
-            "the archived registry entry declares no reviewed build_spec",
+            f"the archived registry entry declares no reviewed {field}",
         )
     plan = _parse_json_file(data, "plan.json")
-    if plan.get("build_spec") != entry["build_spec"]:
+    if plan.get("build_spec") != entry[field]:
         raise BundleError(
             "INVALID_MANIFEST",
-            "plan build_spec does not match the archived registry entry build_spec",
+            f"plan build_spec does not match the archived registry entry {field}",
         )
     _require_case_config_digest(case_config, plan)
+
+
+def _fixed_record_path(value: Any, label: str) -> str:
+    """Return the normalized safe relative path ``value`` of a fixed build record.
+
+    PR #78 R3 S-1: a build record path is a string, not a fuzzer, and a safe
+    relative path (``jsonutil.safe_relative_path``: no absolute path, ``..``,
+    backslash or whitespace) without control characters.
+    """
+    if not isinstance(value, str):
+        raise BundleError("INVALID_MANIFEST", f"{label} must be a string path")
+    if build_provenance.is_fuzzer_output_name(value):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"{label} of a fixed execution must not name a fuzzer: {value}",
+        )
+    try:
+        relative = jsonutil.safe_relative_path(value, label)
+    except ValueError as error:
+        raise BundleError(
+            "INVALID_MANIFEST", f"{label} is not a safe relative path: {error}"
+        ) from error
+    if build_provenance.has_control_chars(value):
+        raise BundleError(
+            "INVALID_MANIFEST", f"{label} must not contain control characters"
+        )
+    return posixpath.normpath(relative)
+
+
+def _names_other_version(prefix: str, version: str) -> bool:
+    """Return True iff ``prefix`` holds a ``build/<v>/`` segment for another ``v``."""
+    parts = PurePosixPath(prefix).parts if prefix else ()
+    return any(
+        parts[index] == "build"
+        and parts[index + 1] in _REPLAY_VERSIONS
+        and not (index + 2 == len(parts) and parts[index + 1] == version)
+        for index in range(len(parts) - 1)
+    )
+
+
+def _verify_v2_fixed_build_record(
+    record: Any,
+    declared: set[str],
+    *,
+    label: str,
+    version: str | None = None,
+    partial_execution: bool = False,
+) -> None:
+    """Hold one fixed build record to the replay-only whitelist (PR #78 R3).
+
+    Shared by every build-record carrier of a fixed execution bundle:
+    ``build/<version>/metadata.json``, ``report.json["builds"]`` and
+    ``metadata/execution.json["builds"]`` (B-1). ``files``/``file_digests``
+    and their ``outputs`` must be objects when present. Each ``outputs`` key
+    is normalized as a BuildSpec output path, must not repeat after
+    normalization, must not be a fuzzer, and the key set must equal
+    ``declared`` (a subset of it in a partial bundle). A ``files.outputs``
+    value is a safe relative path to its key's product: equal to the key or
+    ending in ``/<key>``, and, when the record's version is known and the
+    path holds a ``build/<v>/`` segment, ending in ``build/<version>/<key>``.
+    A non-null ``files.artifact`` is a safe relative path to a declared
+    product, and a ``file_digests.outputs`` value is a sha256 digest (S-1).
+    Any breach is ``INVALID_MANIFEST``.
+    """
+    if not isinstance(record, Mapping):
+        raise BundleError("INVALID_MANIFEST", f"{label} must be an object")
+    for key in ("files", "file_digests"):
+        if key not in record:
+            continue
+        block = record[key]
+        if not isinstance(block, Mapping):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} {key} of a fixed execution must be an object",
+            )
+        if key == "files" and block.get("artifact") is not None:
+            artifact = _fixed_record_path(
+                block["artifact"], f"{label} files.artifact"
+            )
+            if not any(
+                artifact == item or artifact.endswith(f"/{item}") for item in declared
+            ):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} files.artifact {artifact!r} of a fixed execution "
+                    f"must be a plan build_spec.outputs product {sorted(declared)}",
+                )
+        if "outputs" not in block:
+            continue
+        outputs = block["outputs"]
+        if not isinstance(outputs, Mapping):
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} {key}.outputs of a fixed execution must be an object",
+            )
+        names: set[str] = set()
+        for index, (name, value) in enumerate(outputs.items()):
+            if not isinstance(name, str):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} {key}.outputs of a fixed execution must be keyed "
+                    "by output paths",
+                )
+            if build_provenance.is_fuzzer_output_name(name):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} {key}.outputs of a fixed execution must not list "
+                    f"a fuzzer: {name}",
+                )
+            try:
+                norm_rel, _ = build_provenance.validate_build_spec_output_path(
+                    name, index
+                )
+            except ValueError as error:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} {key}.outputs key {name!r} is not a valid output "
+                    f"path: {error}",
+                ) from error
+            if norm_rel in names:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} {key}.outputs has a duplicate key for {norm_rel!r} "
+                    "after normalization",
+                )
+            names.add(norm_rel)
+            value_label = f"{label} {key}.outputs[{name!r}]"
+            if key == "file_digests":
+                if isinstance(value, str) and build_provenance.is_fuzzer_output_name(
+                    value
+                ):
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        f"{value_label} of a fixed execution must not name a "
+                        f"fuzzer: {value}",
+                    )
+                if not isinstance(value, str) or _DIGEST.fullmatch(value) is None:
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        f"{value_label} must be a sha256 digest",
+                    )
+                continue
+            path = _fixed_record_path(value, value_label)
+            if path == norm_rel:
+                prefix = ""
+            elif path.endswith(f"/{norm_rel}"):
+                prefix = path[: -len(norm_rel) - 1]
+            else:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{value_label} {path!r} does not archive the declared "
+                    f"product {norm_rel!r}",
+                )
+            if version is not None and _names_other_version(prefix, version):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{value_label} {path!r} must end with "
+                    f"build/{version}/{norm_rel}",
+                )
+        if names == declared or (partial_execution and names <= declared):
+            continue
+        relation = "be a subset of" if partial_execution else "equal"
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"{label} {key}.outputs keys {sorted(names)} of a fixed execution "
+            f"must {relation} the plan build_spec.outputs {sorted(declared)}",
+        )
+
+
+def _verify_v2_fixed_replay_only(
+    listed: Mapping[str, Mapping[str, Any]],
+    data: Mapping[str, bytes],
+    *,
+    partial_execution: bool = False,
+) -> None:
+    """A non-reuse (fixed) execution built no fuzz target (S-2).
+
+    Delta §5 (改9 增补): ``fixed_build_spec.outputs`` lists the replay
+    product alone, so the plan's BuildSpec must pass the same replay-only
+    rule as the freeze, and neither the bundle's build files nor any build
+    record may carry a fuzzer.
+
+    PR #78 R2 (B-1/S-1): the rule is a whitelist, not a name blacklist: the
+    files actually shipped under ``build/<v>/`` (beside ``metadata.json``,
+    ``build.log`` and ``build_provenance/``) must equal the normalized
+    ``plan.build_spec.outputs``, or be a subset of it in a partial
+    (FAILED/INCONCLUSIVE) bundle, since a failed build archives only the
+    outputs it produced. PR #78 R3 (B-1): every build-record carrier
+    (``build/<v>/metadata.json``, ``report.json["builds"]`` and
+    ``metadata/execution.json["builds"]``) goes through
+    :func:`_verify_v2_fixed_build_record`. Any breach fails closed as
+    ``INVALID_MANIFEST``.
+    """
+    plan = _parse_json_file(data, "plan.json")
+    outputs_error = build_provenance.replay_only_outputs_error(plan.get("build_spec"))
+    if outputs_error is not None:
+        raise BundleError(
+            "INVALID_MANIFEST", f"a fixed execution plan is not replay-only: {outputs_error}"
+        )
+    declared = set(_declared_build_outputs(plan.get("build_spec")))
+    for path in listed:
+        parts = PurePosixPath(path).parts
+        if (
+            len(parts) >= 3
+            and parts[0] == "build"
+            and build_provenance.is_fuzzer_output_name(path)
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST", f"a fixed execution bundle must not ship a fuzzer: {path}"
+            )
+
+    def _check_record(record: Any, label: str, version: str | None) -> None:
+        _verify_v2_fixed_build_record(
+            record,
+            declared,
+            label=label,
+            version=version,
+            partial_execution=partial_execution,
+        )
+
+    def _check_carrier(relative: str) -> None:
+        if relative not in data:
+            return
+        carrier = _parse_json_file(data, relative)
+        if "builds" not in carrier:
+            return
+        builds = carrier["builds"]
+        if not isinstance(builds, list):
+            raise BundleError("INVALID_MANIFEST", f"{relative} builds must be a list")
+        for index, record in enumerate(builds):
+            record_version = (
+                record.get("version") if isinstance(record, Mapping) else None
+            )
+            _check_record(
+                record,
+                f"{relative} builds[{index}]",
+                record_version if record_version in _REPLAY_VERSIONS else None,
+            )
+
+    _check_carrier("report.json")
+    _check_carrier("metadata/execution.json")
+    for version in _REPLAY_VERSIONS:
+        prefix = f"build/{version}/"
+        relative = prefix + "metadata.json"
+        if relative in data:
+            _check_record(_parse_json_file(data, relative), relative, version)
+        shipped = {
+            path[len(prefix) :]
+            for path in listed
+            if path.startswith(prefix)
+            and path not in (prefix + "metadata.json", prefix + "build.log")
+            and not path.startswith(prefix + "build_provenance/")
+        }
+        if shipped == declared or (partial_execution and shipped <= declared):
+            continue
+        relation = "be a subset of" if partial_execution else "equal"
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"build/{version}/ products {sorted(shipped)} of a fixed execution "
+            f"must {relation} the plan build_spec.outputs {sorted(declared)}",
+        )
 
 
 def _verify_v2_non_reuse(data: Mapping[str, bytes], bundle_kind: str) -> None:
@@ -4658,6 +4961,121 @@ def _is_partial_execution(
     return has_runtime_evidence or has_missing or has_error
 
 
+def _verify_v2_produced_audit_intel(
+    report: Mapping[str, Any], roles: set[str]
+) -> None:
+    """Each archived audit/intel document and its report summary go together.
+
+    T14/T15 (delta §8), for execution/campaign bundles (partial ones
+    included): ``model_audit`` is archived exactly when ``report.model_audit``
+    is a non-null summary object, ``intel_snapshot`` and ``license_record``
+    are archived together and exactly when ``report.intel`` is one. The role
+    tables already require all three documents, so in practice both summaries
+    must be JSON objects - missing, null or any other value is
+    ``INVALID_MANIFEST``. Their content is bound afterwards by
+    ``_verify_v2_audit_intel_binding``.
+    """
+    for key in _V2_AUDIT_INTEL_REPORT_KEYS:
+        value = report.get(key)
+        if value is not None and not isinstance(value, dict):
+            raise BundleError(
+                "INVALID_MANIFEST", f"report.{key} must be a JSON object"
+            )
+    has_audit = "model_audit" in roles
+    if has_audit != (report.get("model_audit") is not None):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "model/audit.json and report.model_audit must appear together",
+        )
+    intel_roles = {"intel_snapshot", "license_record"} & roles
+    if intel_roles and len(intel_roles) != 2:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "intel_snapshot and license_record must be archived together, "
+            f"but the bundle carries only {sorted(intel_roles)[0]}",
+        )
+    if bool(intel_roles) != (report.get("intel") is not None):
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "intel/snapshot.json, intel/license.json and report.intel must "
+            "appear together",
+        )
+
+
+def _verify_v2_blocked_without_audit_intel(
+    report: Mapping[str, Any], roles: set[str]
+) -> None:
+    """A blocked bundle carries no model audit and no intel (delta §8).
+
+    Like ``admission.json``, the T14/T15 documents only belong to bundles
+    that ran: a blocked bundle may carry neither ``model/audit.json``,
+    ``intel/snapshot.json`` nor ``intel/license.json``, and its report has
+    no non-null ``model_audit`` or ``intel``. Any breach is
+    ``INVALID_MANIFEST``.
+    """
+    carried = sorted(_V2_AUDIT_INTEL_ROLES & roles)
+    if carried:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "a blocked bundle must not carry " + ", ".join(carried),
+        )
+    for key in _V2_AUDIT_INTEL_REPORT_KEYS:
+        if report.get(key) is not None:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"a blocked bundle report must not carry {key}",
+            )
+
+
+def _verify_v2_audit_intel_binding(
+    data: Mapping[str, bytes], *, job_id: str, report: Mapping[str, Any]
+) -> None:
+    """Bind the archived model audit and intel documents to their bundle.
+
+    T14/T15 (delta §8): every execution/campaign bundle, partial ones
+    included, archives ``model/audit.json``, ``intel/snapshot.json`` and
+    ``intel/license.json`` (the role tables make them present). Presence is
+    not enough: the audit must validate and belong to this bundle's job,
+    with ``report.model_audit`` exactly its six-field summary
+    (``verify_model_audit_document``); the two intel documents must
+    validate, agree, be filed for the plan's ``case_id`` and bind
+    ``report.intel`` and the frozen ``plan.intel``, and the archived grant
+    must permit the system use (``verify_intel_documents``). The bundle
+    reason is ``INVALID_MANIFEST`` (no new §10 reason code); the checkers'
+    own reason code (intel: ``MATERIAL_MISSING``/``SOURCE_CONFLICT``/
+    ``POLICY_DENIED``) and sub-reason are passed through unchanged in the
+    message as ``[reason_code/sub_reason]``.
+    """
+    audit = _parse_json_file(data, "model/audit.json")
+    try:
+        verify_model_audit_document(
+            audit, job_id=job_id, report_model_audit=report.get("model_audit")
+        )
+    except OutletError as error:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"model/audit.json does not bind to this bundle "
+            f"[{error.sub_reason}]: {error}",
+        ) from error
+    snapshot = _parse_json_file(data, "intel/snapshot.json")
+    license_record = _parse_json_file(data, "intel/license.json")
+    plan = _parse_json_file(data, "plan.json")
+    try:
+        verify_intel_documents(
+            snapshot,
+            license_record,
+            case_id=plan.get("case_id"),
+            report_intel=report.get("intel"),
+            plan_intel=plan.get("intel"),
+        )
+    except IntelEvidenceError as error:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            f"intel/snapshot.json and intel/license.json do not bind to this "
+            f"bundle [{error.reason_code}/{error.sub_reason}]: {error}",
+        ) from error
+
+
 def _v2_required_roles_and_paths(
     bundle_kind: str, partial_execution: bool
 ) -> tuple[frozenset[str], Mapping[str, str]]:
@@ -4669,6 +5087,81 @@ def _v2_required_roles_and_paths(
             _V2_PARTIAL_EXECUTION_REQUIRED_PATHS,
         )
     return _V2_REQUIRED_ROLES[bundle_kind], _V2_REQUIRED_PATHS[bundle_kind]
+
+
+def _verify_v2_source_tree_records(
+    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+) -> None:
+    """Bind every build record's ``source_tree`` to the plan (#80).
+
+    When the plan's ``build_spec.source_tree`` is true each build record -
+    ``build/<version>/metadata.json``, ``report.json["builds"]`` and
+    ``metadata/execution.json["builds"]`` - names the repository tree it
+    was staged from: exactly ``commit``/``tree``/``digest``/``file_count``,
+    with ``commit`` the plan's pinned revision for that version. When it is
+    not, no record may claim a tree. Any breach is ``INVALID_MANIFEST``.
+    """
+    plan = _parse_json_file(data, "plan.json")
+    build_spec = plan.get("build_spec")
+    wanted = isinstance(build_spec, Mapping) and build_spec.get("source_tree") is True
+    revisions = plan.get("revisions")
+    records: list[tuple[str, Any, str | None]] = []
+    for path, entry in listed.items():
+        if entry["role"] == "build_metadata":
+            parts = path.split("/")
+            version = parts[1] if len(parts) == 3 else None
+            records.append((path, _parse_json_file(data, path), version))
+    for carrier in ("report.json", "metadata/execution.json"):
+        if carrier not in data:
+            continue
+        builds = _parse_json_file(data, carrier).get("builds")
+        if isinstance(builds, list):
+            for index, record in enumerate(builds):
+                records.append((f"{carrier} builds[{index}]", record, None))
+    for label, record, path_version in records:
+        if not isinstance(record, Mapping):
+            continue
+        summary = record.get("source_tree")
+        if not wanted:
+            if "source_tree" in record:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} names a source_tree the plan build_spec did not ask for",
+                )
+            continue
+        if not isinstance(summary, Mapping) or set(summary) != _SOURCE_TREE_FIELDS:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} source_tree must be an object with exactly "
+                + ", ".join(sorted(_SOURCE_TREE_FIELDS)),
+            )
+        version = record.get("version", path_version)
+        expected = (
+            revisions.get(version) if isinstance(revisions, Mapping) else None
+        )
+        if not isinstance(expected, str) or summary["commit"] != expected:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} source_tree.commit is not the plan's {version} revision",
+            )
+        if not isinstance(summary["tree"], str) or not _GIT_OID.fullmatch(
+            summary["tree"]
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST", f"{label} source_tree.tree is not a Git object ID"
+            )
+        if not isinstance(summary["digest"], str) or not _DIGEST.fullmatch(
+            summary["digest"]
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST", f"{label} source_tree.digest is not a sha256 digest"
+            )
+        count = summary["file_count"]
+        if type(count) is not int or count < 1:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} source_tree.file_count must be a positive integer",
+            )
 
 
 def _verify_v2_layout(
@@ -4926,6 +5419,11 @@ def _verify_bundle_v2(
     if data is None:
         data = _read_listed_files(root_path, listed)
     _verify_v2_build_records(listed, data)
+    if bundle_kind == "blocked":
+        # Only now parsed: execution/campaign reuse the report read above.
+        _verify_v2_blocked_without_audit_intel(
+            _parse_json_file(data, "report.json"), roles
+        )
     if bundle_kind in ("execution", "campaign"):
         _verify_v2_provenance_rules_version(
             manifest,
@@ -4934,12 +5432,19 @@ def _verify_bundle_v2(
             bundle_kind=bundle_kind,
             partial_execution=partial_execution,
         )
+        _verify_v2_source_tree_records(listed, data)
     if bundle_kind == "campaign" or (
         bundle_kind == "execution" and manifest.get("reuse_origin") is not None
     ):
-        # Guided plans (the campaign and its reuse rounds) are the v2 plans
-        # built from the registry today; a fixed v2 entry is not wired yet.
+        # Guided plans: the campaign and its reuse rounds.
         _verify_v2_registered_build_spec(listed, data)
+    elif bundle_kind == "execution":
+        # A non-reuse execution is the fixed round (T12 改9 增补): its plan
+        # takes the registry's fixed_build_spec. Partial bundles included.
+        _verify_v2_registered_build_spec(listed, data, field="fixed_build_spec")
+        _verify_v2_fixed_replay_only(
+            listed, data, partial_execution=partial_execution
+        )
     if bundle_kind == "execution":
         if manifest.get("reuse_origin") is not None:
             _verify_v2_reuse_plan(manifest, data)
@@ -4956,6 +5461,11 @@ def _verify_bundle_v2(
             manifest_reason=manifest_reason,
             data=data,
         )
+    else:
+        # Last, so the build/reuse/replay faults above keep their reason codes;
+        # ``report`` is the one parsed for the verdict binding above.
+        _verify_v2_produced_audit_intel(report, roles)
+        _verify_v2_audit_intel_binding(data, job_id=job_id, report=report)
 
     return BundleVerification(
         root=root_path,

@@ -3147,3 +3147,175 @@ def test_attach_disconnect_while_container_runs_is_capture_error(tmp_path):
     assert result.capture_error is not None
     assert "exited before the container stopped" in result.capture_error
     assert any(call and call[0] == "kill" for call in sandbox.calls)
+
+
+# ---------------------------------------------------------------------------
+# Artifact wait: a container that is still "created" has not run yet
+# ---------------------------------------------------------------------------
+
+
+class _EmptyPipe:
+    def fileno(self):
+        raise OSError("scripted pipe has no file descriptor")
+
+    def read(self, size=-1):
+        return b""
+
+    def close(self):
+        pass
+
+
+def _scripted_start_sandbox(tmp_path, *, created_calls, exits_before_done=False):
+    """A sandbox whose container stays ``created`` for a while after start.
+
+    ``docker start -a`` returns before the daemon has the process running
+    under load (seen on the amd64-emulated runner: ``docker exec`` answers
+    "container ... is not running" and ``inspect`` still reports
+    ``Status=created``). The container then runs, writes ``/work/done``
+    with the artifact files, and stops once ``/work/release`` exists; with
+    ``exits_before_done`` it instead exits on its own without ``done``.
+    The container leaves ``created`` after ``created_calls`` docker calls,
+    and its files exist only once ``/work/done`` does.
+    """
+    files = {"/work/crash-0": b"ABCD\n", "/work/parser": b"parser-bytes"}
+
+    class Scripted(DockerSandbox):
+        def __init__(self):
+            super().__init__(
+                image=IMAGE,
+                platform="linux/amd64",
+                policy=POLICY,
+                limits=LIMITS,
+                docker="docker",
+                job_id="job-created",
+                run_root=tmp_path / "runs",
+                generation=1,
+            )
+            self.phase = "created"
+            self.ticks = 0
+            self.done_checks = 0
+            self.calls: list[list[str]] = []
+
+        def _advance(self):
+            self.ticks += 1
+            if self.phase == "created" and self.ticks > created_calls:
+                self.phase = "exited" if exits_before_done else "running"
+
+        def _start_attached(self, name):
+            sandbox = self
+
+            class Process:
+                stdout = _EmptyPipe()
+                stderr = _EmptyPipe()
+
+                def poll(self):
+                    return 0 if sandbox.phase == "exited" else None
+
+                def wait(self, timeout=None):
+                    sandbox.phase = "exited"
+                    return 0
+
+                def kill(self):
+                    sandbox.phase = "exited"
+
+            return Process()
+
+        def _docker(self, command, *, timeout=60.0):
+            self.calls.append([str(part) for part in command])
+            self._advance()
+            verb = command[0]
+
+            def ok(out=b""):
+                return SimpleNamespace(returncode=0, stdout=out, stderr=b"")
+
+            missing = SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+            not_running = SimpleNamespace(
+                returncode=1,
+                stdout=b"",
+                stderr=b"Error response from daemon: container cid is not running\n",
+            )
+            if verb == "inspect":
+                running = self.phase == "running"
+                payload = _inspect_payload()
+                payload["State"] = {
+                    "Status": self.phase,
+                    "Running": running,
+                    "ExitCode": 0,
+                    "OOMKilled": False,
+                }
+                return ok(json.dumps([payload]).encode("utf-8"))
+            if verb == "exec":
+                if self.phase != "running":
+                    return not_running
+                if command[2:] == ["test", "-e", "/work/done"]:
+                    self.done_checks += 1
+                    return ok() if self.done_checks >= 2 else missing
+                if command[2:] == ["touch", "/work/release"]:
+                    self.phase = "exited"
+                    return ok()
+                produced = files if self.done_checks >= 2 else {}
+                if "datacon-copy-size" in command:
+                    data = produced.get(command[-1])
+                    return missing if data is None else ok(f"{len(data)}\n".encode())
+                if "datacon-copy-data" in command:
+                    data = produced.get(command[-1])
+                    return missing if data is None else ok(data)
+                raise AssertionError(f"unexpected exec: {command}")
+            if verb == "wait":
+                return ok(b"0\n")
+            if verb in ("kill", "rm"):
+                return ok()
+            raise AssertionError(f"unexpected docker command: {command}")
+
+    return Scripted()
+
+
+def test_artifact_wait_keeps_polling_while_the_container_is_still_created(tmp_path):
+    """A container not yet running has not exited: copy only after ``done``.
+
+    Before the fix the artifact loop read ``Running=False`` on a ``created``
+    container as "the container stopped", copied nothing, released the
+    runner, and a fuzz campaign whose runner then reported a crash failed
+    closed with ``crash 0 does not match the size/sha256 the runner
+    reported`` (7 of 24 real campaigns under three-way load on the
+    amd64-emulated host).
+    """
+    sandbox = _scripted_start_sandbox(tmp_path, created_calls=4)
+    _out, _err, files, _truncated, _state, timed_out, exit_code, _cleanup = (
+        sandbox._start_and_wait(
+            "datacon-created-fuzz",
+            deadline_seconds=10,
+            artifact=True,
+            extra_copy_paths=[("/work/crash-0", 1024)],
+        )
+    )
+    assert not timed_out and exit_code == 0
+    assert files.get("/work/crash-0") == b"ABCD\n"
+    assert files.get("/work/parser") == b"parser-bytes"
+    copies = [i for i, call in enumerate(sandbox.calls) if "datacon-copy-size" in call]
+    done = [
+        i
+        for i, call in enumerate(sandbox.calls)
+        if call[2:] == ["test", "-e", "/work/done"]
+    ]
+    # Every copy happens after the done check that succeeded.
+    assert copies and min(copies) > done[-1]
+
+
+def test_artifact_wait_still_stops_on_a_container_that_exited_without_done(tmp_path):
+    """The loop keeps its early exit for a container that really stopped."""
+    sandbox = _scripted_start_sandbox(
+        tmp_path, created_calls=2, exits_before_done=True
+    )
+    started = time.monotonic()
+    _out, _err, files, _truncated, _state, timed_out, _exit_code, _cleanup = (
+        sandbox._start_and_wait(
+            "datacon-exited-fuzz",
+            deadline_seconds=10,
+            artifact=True,
+            extra_copy_paths=[("/work/crash-0", 1024)],
+        )
+    )
+    assert not timed_out
+    assert time.monotonic() - started < 5
+    assert "/work/crash-0" not in files

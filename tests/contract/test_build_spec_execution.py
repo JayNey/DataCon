@@ -67,10 +67,40 @@ from datacon.tools.sandbox import (
     merge_cc_shim_log,
     prepare_build_spec_execution,
     render_build_runner_script,
+    render_cc_shim_merge_script,
     render_cc_shim_script,
 )
 
 FIXTURE_CASES = Path(__file__).resolve().parents[1] / "fixtures" / "cases"
+
+# T12 改9 增补: a fixed (non-reuse) v2 execution bundle binds its plan's
+# build_spec to the archived registry entry's ``fixed_build_spec``. The
+# BuildSpec variants these tests exercise are each registered in a real copy
+# of the fixture case root, so metadata/case.json is the real case_config of a
+# registry that declares exactly that BuildSpec.
+_REGISTERED_FIXED_ROOTS: dict[str, Path] = {}
+_REGISTERED_ROOT_FOR_JOB: dict[str, Path] = {}
+_real_load_registry = execution.load_registry
+
+
+def registered_fixed_case_root(spec: dict[str, Any]) -> Path:
+    """A fixture case root whose registry declares ``spec`` as fixed_build_spec."""
+    import atexit
+    import tempfile
+
+    key = jsonutil.digest_json(spec)
+    root = _REGISTERED_FIXED_ROOTS.get(key)
+    if root is None:
+        parent = Path(tempfile.mkdtemp(prefix="datacon-fixed-case-"))
+        atexit.register(shutil.rmtree, parent, True)
+        root = parent / "cases"
+        shutil.copytree(FIXTURE_CASES, root)
+        registry_path = root / "registry.json"
+        document = json.loads(registry_path.read_text())
+        document["cases"]["fixture-c-parser"]["fixed_build_spec"] = deepcopy(spec)
+        registry_path.write_text(json.dumps(document, indent=2) + "\n")
+        _REGISTERED_FIXED_ROOTS[key] = root
+    return root
 POLICY = IsolationPolicy(
     network="none",
     user="65534:65534",
@@ -249,7 +279,13 @@ def _setup_fixture_plan_and_job(
     round_no: int | None = 1,
     job_kind: str = "round",
 ) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
-    registry = load_registry(str(FIXTURE_CASES))
+    spec = None
+    case_root_path = FIXTURE_CASES
+    if version == 2:
+        spec = deepcopy(build_spec) if build_spec is not None else _cmake_spec()
+        if job_kind == "round" and isinstance(spec, dict):
+            case_root_path = registered_fixed_case_root(spec)
+    registry = load_registry(str(case_root_path))
     case = registry.case("fixture-c-parser")
     manifest = case.manifest
     manifest_case = case.manifest_case
@@ -357,8 +393,9 @@ def _setup_fixture_plan_and_job(
         max_total_seconds=manifest["limits"]["execute_seconds"],
     )
     envelope_digest = contracts.envelope_digest(fixed_envelope)
+    if case_root_path != FIXTURE_CASES:
+        _REGISTERED_ROOT_FOR_JOB[str(job_id)] = case_root_path
     if version == 2:
-        spec = deepcopy(build_spec) if build_spec is not None else _cmake_spec()
         flags = (
             list(compile_flags)
             if compile_flags is not None
@@ -438,6 +475,22 @@ class _InMemoryState:
         self.family_envelope: dict[str, Any] | None = None
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The fixture case root as this job's registry declares it: the same
+        # materials, with the plan's BuildSpec registered (or the plain
+        # fixture root for v1 and campaign jobs). Re-installed per state.
+        registered_root = _REGISTERED_ROOT_FOR_JOB.get(str(self.job["job_id"]))
+        real_load_registry = _real_load_registry
+
+        def _load_registry(root=None):
+            if (
+                registered_root is not None
+                and root is not None
+                and Path(str(root)) == FIXTURE_CASES
+            ):
+                root = str(registered_root)
+            return real_load_registry(root)
+
+        monkeypatch.setattr(execution, "load_registry", _load_registry)
         monkeypatch.setattr(execution.state, "load_job", self.load_job)
         monkeypatch.setattr(execution.state, "get_plan", self.get_plan)
         monkeypatch.setattr(execution.state, "get_review", self.get_review)
@@ -2069,6 +2122,7 @@ def test_build_with_spec_missing_primary_output_never_falls_back_to_work_parser_
             {
                 "/work/parser": b"UNRELATED-STALE-BINARY",
                 "/work/build/compile_commands.json": face_bytes,
+                sandbox_mod.DEFAULT_SHELL_FACE_PATH: b"$ sh ./build.sh\n",
             },
             set(),
             {"Running": False, "Status": "exited", "ExitCode": 0},
@@ -2108,7 +2162,9 @@ def test_build_with_spec_missing_primary_output_never_falls_back_to_work_parser_
     assert shell_res.artifact is None
     assert shell_res.log_truncated is False
     assert shell_res.metadata["provenance_face_truncated"] is False
-    assert shell_res.provenance_face == shell_res.log
+    # #81: the shell face is the runner-written face file, not the step log.
+    assert shell_res.provenance_face == b"$ sh ./build.sh\n"
+    assert shell_res.provenance_face != shell_res.log
 
 
 @pytest.mark.parametrize("mode", ["truncated_stream", "oversize_bytes", "shell_stream_truncated"])
@@ -2136,11 +2192,16 @@ def test_build_with_spec_provenance_face_truncation_and_oversize_fail_closed(
         def fake_start_shell(
             name, *, deadline_seconds, artifact=False, extra_copy_paths=()
         ):
+            # #81: the shell face is its own file; a truncated face file
+            # (not a truncated step stream) is what fails the face closed.
             return (
                 b"truncated log...",
                 _build_result_marker(artifact_bytes, code=0),
-                {out_path: artifact_bytes},
-                {"stdout"},
+                {
+                    out_path: artifact_bytes,
+                    sandbox_mod.DEFAULT_SHELL_FACE_PATH: b"$ sh ./build.sh\n",
+                },
+                {"stdout", sandbox_mod.DEFAULT_SHELL_FACE_PATH},
                 {"Running": False, "Status": "exited", "ExitCode": 0},
                 False,
                 0,
@@ -6731,3 +6792,492 @@ def test_blocked_bundle_does_not_carry_intel_documents(
     report = json.loads(verified.file_data["report.json"])
     assert report["bundle_kind"] == "blocked"
     assert "intel" not in report
+
+
+# ---------------------------------------------------------------------------
+# #81: the shell face is the recipe's own output, not the container step's
+# ---------------------------------------------------------------------------
+
+
+def test_shell_face_records_only_the_recipe_output_with_its_command(tmp_path):
+    """#81: the face is ``$ <build argv>`` plus what that command printed.
+
+    Before the fix the shell face was the whole container step (runner
+    warnings, wrapper lines), so the registered fixture face was literally
+    ``datacon-build-runner: warning: chmod -R u+w /work failed``. Now the
+    runner writes the face itself, at a fixed ``/work`` path: one header
+    line per executed BuildSpec command (the registered argv, without the
+    executor's version argument, so both versions share one face) followed
+    by that command's merged stdout/stderr. The step's build log still
+    carries the recipe output.
+    """
+    from dataclasses import replace
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "build.sh").write_text(
+        "#!/bin/sh\n"
+        'echo "compiling $1"\n'
+        'echo "note: from stderr" >&2\n'
+        'printf "ELF-PARSER" > out/parser\n',
+        encoding="utf-8",
+    )
+    (work / "out").mkdir()
+    spec = _shell_spec(
+        face_digest="sha256:" + "a" * 64,
+        review={
+            "reviewer_id": "reviewer-01",
+            "reviewed_at": "2099-01-01T00:00:00Z",
+            "face_kind": "build_log",
+        },
+    )
+    plan = prepare_build_spec_execution(spec)
+    assert plan.provenance_face_container_path is not None
+    assert plan.provenance_face_container_path.startswith("/work/")
+    face_path = work / "shell-face.log"
+    plan_for_host = replace(
+        plan,
+        primary_output_container_path=str(work / "out" / "parser"),
+        output_container_paths=(("out/parser", str(work / "out" / "parser")),),
+        provenance_face_container_path=str(face_path),
+    )
+    faces = {}
+    for version in ("vulnerable", "fixed"):
+        cmd = build_runner_command(
+            plan_for_host,
+            stage_fixture=False,
+            emit_result_marker=True,
+            wait_for_release=False,
+            build_version=version,
+        )
+        proc = subprocess.run(
+            cmd, cwd=str(work), capture_output=True, text=True, timeout=15, check=False
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        # The build log keeps the recipe output.
+        assert f"compiling {version}" in proc.stdout + proc.stderr
+        faces[version] = face_path.read_text(encoding="utf-8")
+    assert faces["vulnerable"] == (
+        "$ sh ./build.sh\ncompiling vulnerable\nnote: from stderr\n"
+    )
+    assert "DATACON_BUILD_RESULT" not in faces["vulnerable"]
+    assert "datacon-build-runner" not in faces["vulnerable"]
+
+
+def test_shell_face_is_read_from_its_file_not_from_the_step_log(tmp_path):
+    """#81: the sandbox takes the shell face from the runner's face file."""
+    spec = _shell_spec(
+        face_digest="sha256:" + "a" * 64,
+        review={
+            "reviewer_id": "reviewer-01",
+            "reviewed_at": "2099-01-01T00:00:00Z",
+            "face_kind": "build_log",
+        },
+    )
+    plan = prepare_build_spec_execution(spec)
+    script = render_build_runner_script(
+        stage_fixture=True, emit_result_marker=True, wait_for_release=True,
+        shell_face_log=plan.provenance_face_container_path,
+    )
+    # The staging chmod never targets the root-owned /work tmpfs itself.
+    assert "chmod -R u+w /work 2>" not in script
+    assert "! -type l" in script
+
+
+# ---------------------------------------------------------------------------
+# #64: build path boundaries, CMake truthiness, cc-shim shell merger & cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "label,spec_kwargs",
+    [
+        (
+            "cmake-install-prefix-env-expansion",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "-DCMAKE_INSTALL_PREFIX:PATH=/work/$ENV{X}",
+                ],
+                "env": {"CC": "clang", "X": "../../etc"},
+            },
+        ),
+        (
+            "cmake-runtime-output-env-expansion",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/work/$ENV{X}",
+                ],
+            },
+        ),
+        (
+            "cmake-per-config-library-var-expansion",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE=/work/${OUT}",
+                ],
+            },
+        ),
+        (
+            "cmake-install-prefix-flag-env-expansion",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "--install-prefix=/work/$ENV{X}",
+                ],
+            },
+        ),
+        (
+            "cmake-install-step-prefix-env-expansion",
+            {
+                "install": [
+                    "cmake",
+                    "--install",
+                    "build",
+                    "--prefix",
+                    "/work/$ENV{X}",
+                ],
+            },
+        ),
+        (
+            "cmake-env-install-prefix-expansion",
+            {
+                "env": {"CC": "clang", "CMAKE_INSTALL_PREFIX": "/work/$ENV{X}"},
+            },
+        ),
+    ],
+)
+def test_issue64_work_path_rejects_env_expansion(
+    label: str, spec_kwargs: dict[str, Any]
+):
+    """#64 #1: path arguments reject $ENV{} / ${} variable expansion at freeze."""
+    spec = _cmake_spec(**spec_kwargs)
+    decision = build_provenance.validate_build_spec_for_freeze(spec)
+    assert decision.ok is False, f"{label}: freeze must reject $ expansion"
+    assert decision.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+    with pytest.raises(SandboxError) as exc_info:
+        prepare_build_spec_execution(spec)
+    assert exc_info.value.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+    # Make -C with $(DIR) expansion is rejected identically.
+    make_spec = {**_make_spec(), "build": ["make", "-C", "/work/$(DIR)", "parser"]}
+    make_decision = build_provenance.validate_build_spec_for_freeze(make_spec)
+    assert make_decision.ok is False
+    assert make_decision.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+
+@pytest.mark.parametrize(
+    "label,spec_kwargs",
+    [
+        (
+            "cmake-install-prefix-tilde-user",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "-DCMAKE_INSTALL_PREFIX:PATH=~root/x",
+                ],
+            },
+        ),
+        (
+            "cmake-runtime-output-tilde-user",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=~root/x",
+                ],
+            },
+        ),
+        (
+            "cmake-archive-per-config-tilde-user",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG:PATH=~nobody/out",
+                ],
+            },
+        ),
+        (
+            "cmake-library-per-config-tilde-home",
+            {
+                "configure": [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    "build",
+                    "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE=~/out",
+                ],
+            },
+        ),
+        (
+            "cmake-build-dir-B-tilde-user",
+            {
+                "configure": ["cmake", "-S", ".", "-B", "~root/x"],
+            },
+        ),
+        (
+            "cmake-build-dir-B-attached-tilde-user",
+            {
+                "configure": ["cmake", "-S", ".", "-B~root/x"],
+            },
+        ),
+        (
+            "cmake-source-dir-S-tilde-user",
+            {
+                "configure": ["cmake", "-S", "~root/src", "-B", "build"],
+            },
+        ),
+        (
+            "cmake-build-step-tilde-user",
+            {
+                "build": ["cmake", "--build", "~root/x"],
+            },
+        ),
+        (
+            "cmake-install-prefix-tilde",
+            {
+                "install": ["cmake", "--install", "build", "--prefix", "~root/x"],
+            },
+        ),
+        (
+            "cmake-env-install-prefix-tilde",
+            {
+                "env": {"CC": "clang", "CMAKE_INSTALL_PREFIX": "~root/x"},
+            },
+        ),
+    ],
+)
+def test_issue64_work_path_rejects_tilde_expansion(
+    label: str, spec_kwargs: dict[str, Any]
+):
+    """#64 #2: path arguments and extract_cmake_build_dir reject ~ / ~user expansion."""
+    spec = _cmake_spec(**spec_kwargs)
+    decision = build_provenance.validate_build_spec_for_freeze(spec)
+    assert decision.ok is False, f"{label}: freeze must reject tilde expansion"
+    assert decision.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+    with pytest.raises(SandboxError) as exc_info:
+        prepare_build_spec_execution(spec)
+    assert exc_info.value.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+    with pytest.raises(ValueError, match="tilde"):
+        build_provenance.extract_cmake_build_dir(["cmake", "-S", ".", "-B", "~root/x"])
+
+    make_spec = {**_make_spec(), "build": ["make", "-C", "~root/x", "parser"]}
+    make_decision = build_provenance.validate_build_spec_for_freeze(make_spec)
+    assert make_decision.ok is False
+    assert make_decision.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["2", "maybe", '"ON"', '" ON"', "'ON'", " ON", "ON "],
+)
+def test_issue64_cmake_export_compile_commands_uses_strict_true_values(bad_value: str):
+    """#64 #4: only CMake cmValue::IsOn() values count as enabled; others fail at freeze."""
+    for flag in (
+        f"-DCMAKE_EXPORT_COMPILE_COMMANDS={bad_value}",
+        f"-DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL={bad_value}",
+    ):
+        configure = ["cmake", "-S", ".", "-B", "build", flag]
+        assert build_provenance.cmake_has_export_compile_commands(configure) is False, flag
+        assert build_provenance.cmake_disables_compile_commands(configure) is True, flag
+        decision = build_provenance.validate_build_spec_for_freeze(
+            _cmake_spec(configure=configure)
+        )
+        assert decision.ok is False, flag
+        assert decision.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+    env_decision = build_provenance.validate_build_spec_for_freeze(
+        _cmake_spec(env={"CC": "clang", "CMAKE_EXPORT_COMPILE_COMMANDS": bad_value})
+    )
+    assert env_decision.ok is False, bad_value
+    assert env_decision.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+
+@pytest.mark.parametrize(
+    "good_value",
+    ["1", "ON", "on", "YES", "yes", "TRUE", "true", "Y", "y"],
+)
+def test_issue64_cmake_export_compile_commands_accepts_canonical_true_values(
+    good_value: str,
+):
+    """#64 #4 control: all CMake cmValue::IsOn() true values remain accepted."""
+    configure = [
+        "cmake",
+        "-S",
+        ".",
+        "-B",
+        "build",
+        f"-DCMAKE_EXPORT_COMPILE_COMMANDS={good_value}",
+    ]
+    assert build_provenance.cmake_has_export_compile_commands(configure) is True
+    assert build_provenance.cmake_disables_compile_commands(configure) is False
+    assert (
+        build_provenance.validate_build_spec_for_freeze(
+            _cmake_spec(configure=configure)
+        ).ok
+        is True
+    )
+    assert (
+        build_provenance.validate_build_spec_for_freeze(
+            _cmake_spec(env={"CC": "clang", "CMAKE_EXPORT_COMPILE_COMMANDS": good_value})
+        ).ok
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "symlink_kind",
+    ["regular", "dangling", "directory", "device"],
+)
+def test_issue64_shell_cc_shim_merger_rejects_all_symlink_fragments_and_cleans_temp(
+    tmp_path: Path, symlink_kind: str
+):
+    """#64 #5: shell and Python cc-shim mergers reject every symlink kind and clean temp files."""
+    valid_line = '{"cwd":"/work","compiler":"clang","argv":["clang","-c","a.c"]}\n'
+
+    def _populate_fragment_dir(frag_dir: Path) -> None:
+        frag_dir.mkdir()
+        # A valid regular fragment is also present so silently skipping a
+        # symlink fragment would succeed instead of failing closed.
+        (frag_dir / "fragment-0-good.jsonl").write_text(valid_line, encoding="utf-8")
+        bad_fragment = frag_dir / "fragment-1-bad.jsonl"
+        if symlink_kind == "regular":
+            target = tmp_path / f"secret-{frag_dir.parent.name}.txt"
+            target.write_text(valid_line, encoding="utf-8")
+            bad_fragment.symlink_to(target)
+        elif symlink_kind == "dangling":
+            bad_fragment.symlink_to(
+                tmp_path / f"does-not-exist-{frag_dir.parent.name}"
+            )
+        elif symlink_kind == "directory":
+            target_dir = tmp_path / f"dir-{frag_dir.parent.name}"
+            target_dir.mkdir()
+            bad_fragment.symlink_to(target_dir)
+        elif symlink_kind == "device":
+            bad_fragment.symlink_to("/dev/null")
+
+    # 1. Production shell merger script (same lines embedded in build_runner_command).
+    shell_dir = tmp_path / "shell"
+    shell_dir.mkdir()
+    shell_log = shell_dir / "cc-shim.log"
+    _populate_fragment_dir(shell_dir / "cc-shim.log.d")
+    merge_script = shell_dir / "merge.sh"
+    merge_script.write_text(
+        render_cc_shim_merge_script(str(shell_log)), encoding="utf-8"
+    )
+    merge_script.chmod(0o755)
+
+    proc = subprocess.run(
+        ["/bin/sh", str(merge_script)],
+        cwd=str(shell_dir),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode != 0, (
+        f"shell merger must fail closed on {symlink_kind} symlink fragment"
+    )
+    assert not shell_log.exists(), "shell merger must not produce log_path on failure"
+    leftover_tmps = list(shell_dir.glob("*merge*"))
+    assert leftover_tmps == [merge_script], (
+        f"shell merger left temporary merge file(s) behind: {leftover_tmps}"
+    )
+
+    # 2. Host-side Python mirror agrees on every symlink kind.
+    py_dir = tmp_path / "python"
+    py_dir.mkdir()
+    py_log = py_dir / "cc-shim.log"
+    _populate_fragment_dir(py_dir / "cc-shim.log.d")
+    with pytest.raises(SandboxPolicyError, match="symlink"):
+        merge_cc_shim_log(py_log)
+    assert not py_log.exists()
+    assert list(py_dir.glob("*merge*")) == []
+
+
+def test_issue64_dead_iter_cmake_export_compile_commands_values_removed():
+    """#64 #7: unused iter_cmake_export_compile_commands_values helper is removed."""
+    assert not hasattr(
+        build_provenance, "iter_cmake_export_compile_commands_values"
+    )
+
+
+@pytest.mark.parametrize(
+    "label,configure_argv",
+    [
+        ("bare-abs-before-B", ["cmake", "/tmp/src", "-B", "build"]),
+        ("bare-abs-after-B", ["cmake", "-B", "build", "/tmp/src"]),
+        ("bare-traversal", ["cmake", "../outside", "-B", "build"]),
+        ("bare-tilde-user", ["cmake", "~root/src", "-B", "build"]),
+        ("bare-env-expansion", ["cmake", "/work/$ENV{X}", "-B", "build"]),
+        (
+            "bare-abs-after-generator",
+            ["cmake", "-G", "Unix Makefiles", "/tmp/src", "-B", "build"],
+        ),
+        ("bare-abs-after-double-dash", ["cmake", "--", "/tmp/src"]),
+    ],
+)
+def test_issue64_cmake_configure_rejects_bare_positional_path_escape(
+    label: str, configure_argv: list[str]
+):
+    """#64 #8: bare positional source/build paths in cmake configure are bounded to /work."""
+    spec = _cmake_spec(configure=configure_argv)
+    decision = build_provenance.validate_build_spec_for_freeze(spec)
+    assert decision.ok is False, f"{label}: freeze must reject escaping positional path"
+    assert decision.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+    with pytest.raises(SandboxError) as exc_info:
+        prepare_build_spec_execution(spec)
+    assert exc_info.value.reason_code == build_provenance.BUILD_PROVENANCE_MISSING
+
+
+@pytest.mark.parametrize(
+    "configure_argv",
+    [
+        ["cmake", ".", "-B", "build"],
+        ["cmake", "/work/src", "-B", "build"],
+        ["cmake", "-G", "Unix Makefiles", "-S", ".", "-B", "build"],
+    ],
+)
+def test_issue64_cmake_configure_accepts_safe_positional_and_generator_args(
+    configure_argv: list[str],
+):
+    """#64 #8 control: safe positional paths inside /work and -G <generator> stay valid."""
+    spec = _cmake_spec(configure=configure_argv)
+    decision = build_provenance.validate_build_spec_for_freeze(spec)
+    assert decision.ok is True, decision.error_detail
+    plan = prepare_build_spec_execution(spec)
+    assert plan.kind == "cmake"

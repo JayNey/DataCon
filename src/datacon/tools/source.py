@@ -23,6 +23,9 @@ MAX_DIFF_BYTES = 8 * 1024 * 1024
 # enforced while the subprocess is still running.
 MAX_TREE_BYTES = 32 * 1024 * 1024
 MAX_TREE_PATHS = 100_000
+# #80: a whole version tree exported for a multi-file build. The cap bounds
+# what the executor stages into the reviewed build copy.
+MAX_EXPORT_TREE_BYTES = 256 * 1024 * 1024
 MAX_DIFF_NAMES_BYTES = 4 * 1024 * 1024
 MAX_CHANGED_PATHS = 10_000
 MAX_SYMBOLS = 10_000
@@ -263,6 +266,21 @@ def _git_failure(
         TransientSourceToolError if returncode < 0 else SourceToolError
     )
     return error_type(tool_id, f"git {operation} failed: {message}")
+
+
+@dataclass(frozen=True)
+class ExportedTree:
+    """Every regular file of one pinned commit (#80).
+
+    ``files`` maps a safe relative path to ``(bytes, executable)``;
+    ``digest`` is the canonical digest of ``path -> sha256`` so a build
+    record can name the exact tree it was built from.
+    """
+
+    commit: str
+    tree_oid: str
+    files: Mapping[str, tuple[bytes, bool]]
+    digest: str
 
 
 class GitRepository:
@@ -516,6 +534,96 @@ class GitRepository:
         if len(paths) > MAX_TREE_PATHS:
             raise SourceToolError("git.resolve", "repository tree is too large")
         return frozenset(paths)
+
+    def export_tree(self, commit: str) -> ExportedTree:
+        """Return every regular file of ``commit`` with its executable bit.
+
+        Reads ``ls-tree`` and each blob directly (no ``git archive``, whose
+        ``.gitattributes`` export rules would let the tree rewrite itself).
+        Symlinks and submodules are refused rather than followed or
+        silently dropped; the file count and total bytes are capped.
+        """
+        if not _OID.fullmatch(commit):
+            raise SourceToolError("git.resolve", "commit must be a full object ID")
+        tree_oid = (
+            self._run_limited(
+                "rev-parse",
+                "--verify",
+                f"{commit}^{{tree}}",
+                max_stdout_bytes=1024,
+                output_cap_message="git rev-parse output exceeds the analysis cap",
+            )
+            .decode("ascii", "replace")
+            .strip()
+        )
+        if not _OID.fullmatch(tree_oid):
+            raise SourceToolError("git.resolve", "commit has no tree")
+        output = self._run_limited(
+            "ls-tree",
+            "-r",
+            "-z",
+            "-l",
+            commit,
+            "--",
+            max_stdout_bytes=MAX_TREE_BYTES,
+            output_cap_message="repository tree output exceeds the analysis cap",
+        )
+        listing = _decode_utf8(
+            output,
+            tool_id="git.resolve",
+            message="repository tree contains a non-UTF-8 path",
+        )
+        entries: list[tuple[str, str, bool]] = []
+        total = 0
+        for line in listing.split("\x00"):
+            if not line:
+                continue
+            metadata, separator, raw = line.partition("\t")
+            fields = metadata.split()
+            if not separator or len(fields) != 4:
+                raise SourceToolError("git.resolve", "repository tree entry is malformed")
+            mode, object_type, oid, raw_size = fields
+            try:
+                path = jsonutil.safe_relative_path(raw, "repository path")
+            except ValueError as error:
+                raise SourceToolError(
+                    "git.resolve", f"repository path is not allowed: {error}"
+                ) from error
+            if object_type == "commit":
+                raise SourceToolError(
+                    "git.resolve", f"source tree holds a submodule: {path}"
+                )
+            if mode == "120000":
+                raise SourceToolError(
+                    "git.resolve", f"source tree holds a symlink: {path}"
+                )
+            if object_type != "blob" or mode not in ("100644", "100755"):
+                raise SourceToolError(
+                    "git.resolve", f"source tree entry {path} has mode {mode}"
+                )
+            try:
+                total += int(raw_size)
+            except ValueError as error:
+                raise SourceToolError(
+                    "git.resolve", "repository tree entry size is malformed"
+                ) from error
+            entries.append((path, oid, mode == "100755"))
+            if len(entries) > MAX_TREE_PATHS or total > MAX_EXPORT_TREE_BYTES:
+                raise SourceToolError("git.resolve", "source tree is too large to export")
+        files: dict[str, tuple[bytes, bool]] = {}
+        for path, oid, executable in entries:
+            data = self._run_limited(
+                "cat-file",
+                "blob",
+                oid,
+                max_stdout_bytes=MAX_EXPORT_TREE_BYTES,
+                output_cap_message="source tree is too large to export",
+            )
+            files[path] = (data, executable)
+        digest = jsonutil.digest_json(
+            {path: jsonutil.digest_bytes(data) for path, (data, _x) in files.items()}
+        )
+        return ExportedTree(commit=commit, tree_oid=tree_oid, files=files, digest=digest)
 
     def diff(self, vulnerable: str, fixed: str) -> GitDiff:
         for oid in (vulnerable, fixed):

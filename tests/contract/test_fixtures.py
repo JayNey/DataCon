@@ -624,3 +624,34 @@ def test_v2_source_check_orders_digest_object_then_source(tmp_path, body, recomp
     assert (caught.value.reason_code, caught.value.sub_reason) == expected
     # The source check is v2-only: case() itself does not read the snapshot.
     registry.case("fixture-c-parser")
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        ["parser", "fuzzer"],
+        ["parser", "Fuzzer"],
+        ["parser", "build/FUZZER"],
+    ],
+    ids=["lower", "title", "upper-path"],
+)
+def test_fixed_build_spec_fuzzer_output_is_refused_casefolded(tmp_path, outputs):
+    """PR #78 R2 S-1: the fixed freeze rule casefolds the fuzzer basename.
+
+    ``fixed_build_spec.outputs`` naming ``Fuzzer`` or ``build/FUZZER`` fails
+    ``case_for_v2(..., build_spec_field="fixed_build_spec")`` as
+    BUILD_PROVENANCE_MISSING, the same as ``fuzzer``; the guided
+    ``build_spec`` (parser + fuzzer) of the same case still freezes.
+    """
+    root = tmp_path / "cases"
+    shutil.copytree(CASES, root)
+    path = root / "registry.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["cases"]["fixture-c-parser"]["fixed_build_spec"]["outputs"] = outputs
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    registry = load_registry(str(root))
+    with pytest.raises(CaseConfigurationError) as caught:
+        registry.case_for_v2("fixture-c-parser", build_spec_field="fixed_build_spec")
+    assert caught.value.reason_code == "BUILD_PROVENANCE_MISSING"
+    assert "replay products alone" in caught.value.message
+    registry.case_for_v2("fixture-c-parser")
