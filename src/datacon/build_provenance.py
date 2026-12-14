@@ -53,8 +53,11 @@ _WS_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
 _SHELL_META_RE: Final[re.Pattern[str]] = re.compile(r"[\s;&|`$<>\"'\\()]")
 _CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_CMAKE_FALSE_VALUES: Final[frozenset[str]] = frozenset(
-    {"", "0", "off", "false", "no", "n", "ignore", "notfound"}
+_CMAKE_TRUE_VALUES: Final[frozenset[str]] = frozenset(
+    {"1", "on", "yes", "true", "y"}
+)
+_CMAKE_CONFIGURE_NON_PATH_VALUE_OPTS: Final[frozenset[str]] = frozenset(
+    {"-G", "-T", "-A", "--log-level"}
 )
 _TIMESTAMP_RE: Final[re.Pattern[str]] = re.compile(
     r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -1087,12 +1090,9 @@ def _validate_str_list(
     return None
 
 
-def _is_cmake_false_value(value: str) -> bool:
-    raw_val = value.strip()
-    if _has_wrapping_quotes(raw_val):
-        raw_val = raw_val[1:-1].strip()
-    lowered = raw_val.lower()
-    return lowered in _CMAKE_FALSE_VALUES or lowered.endswith("-notfound")
+def _is_cmake_true_value(value: str) -> bool:
+    """Return True iff ``value`` satisfies CMake's ``cmValue::IsOn()``."""
+    return value.lower() in _CMAKE_TRUE_VALUES
 
 
 def _iter_cmake_var_operations(
@@ -1103,19 +1103,19 @@ def _iter_cmake_var_operations(
     index = 0
     total = len(configure)
     while index < total:
-        tok = _clean_token(configure[index])
+        tok = configure[index]
         operation: str | None = None
         expression: str | None = None
         if tok in ("-D", "-U") and index + 1 < total:
             operation = tok[1]
-            expression = _clean_token(configure[index + 1])
+            expression = configure[index + 1]
             index += 2
         elif (
             len(tok) > 2
             and tok[:2] in ("-D", "-U")
         ):
             operation = tok[1]
-            expression = _clean_token(tok[2:])
+            expression = tok[2:]
             index += 1
         else:
             index += 1
@@ -1137,8 +1137,9 @@ def cmake_export_compile_commands_state(
     ``-D`` and ``-U`` are applied in configure order. ``-D<VAR>:<TYPE>=<VAL>``
     strips ``:<TYPE>`` before matching, and ``-U<PATTERN>`` applies CMake
     glob matching (``fnmatchcase``). ``None`` means the variable was never
-    touched. A trailing ``-U`` (or a falsey final ``-D``) means
-    compile_commands.json is disabled for the effective configuration.
+    touched. A trailing ``-U`` (or a final ``-D`` whose value does not satisfy
+    CMake's ``cmValue::IsOn()``) means compile_commands.json is disabled for
+    the effective configuration.
     """
     state: tuple[str, str | None] | None = None
     for operation, name, value in _iter_cmake_var_operations(configure):
@@ -1151,26 +1152,13 @@ def cmake_export_compile_commands_state(
     return state
 
 
-def iter_cmake_export_compile_commands_values(
-    configure: Sequence[str],
-) -> list[str]:
-    """Return all ``CMAKE_EXPORT_COMPILE_COMMANDS`` values in ``configure`` (quote-aware)."""
-    return [
-        value
-        for operation, name, value in _iter_cmake_var_operations(configure)
-        if operation == "D"
-        and name == "CMAKE_EXPORT_COMPILE_COMMANDS"
-        and value is not None
-    ]
-
-
 def cmake_has_export_compile_commands(configure: Sequence[str]) -> bool:
     """Return True if ``configure`` leaves ``CMAKE_EXPORT_COMPILE_COMMANDS`` enabled."""
     state = cmake_export_compile_commands_state(configure)
     if state is None:
         return False
     operation, value = state
-    return operation == "D" and value is not None and not _is_cmake_false_value(value)
+    return operation == "D" and value is not None and _is_cmake_true_value(value)
 
 
 def cmake_disables_compile_commands(configure: Sequence[str]) -> bool:
@@ -1187,7 +1175,7 @@ def cmake_disables_compile_commands(configure: Sequence[str]) -> bool:
     if operation == "U":
         return True
     assert value is not None
-    return _is_cmake_false_value(value)
+    return not _is_cmake_true_value(value)
 
 
 
@@ -1222,6 +1210,10 @@ def extract_cmake_build_dir(configure: Sequence[str]) -> tuple[str, str]:
         or has_shell_metachars(raw_dir)
     ):
         raise ValueError(f"unsafe cmake build directory: {raw_dir!r}")
+    if raw_dir.lstrip().startswith("~"):
+        raise ValueError(
+            f"cmake build directory must not use tilde expansion: {raw_dir!r}"
+        )
 
     if raw_dir.startswith("/"):
         if raw_dir.startswith("//") or ".." in PurePosixPath(raw_dir).parts:
@@ -1262,15 +1254,20 @@ def validate_work_path_arg(value: Any, *, label: str) -> str:
         raise ValueError(f"{label} must be a non-empty path string")
     if has_control_chars(value) or "\\" in value:
         raise ValueError(f"{label} must not contain control characters or backslashes")
+    if "$" in value:
+        raise ValueError(f"{label} must not contain variable expansion ($): {value!r}")
     if value.strip().startswith(('"', "'")):
         raise ValueError(f"{label} must not be wrapped or prefixed with quotes: {value!r}")
     for candidate in (value, value.replace('"', "").replace("'", "")):
-        if not candidate.strip():
+        stripped = candidate.lstrip()
+        if not stripped.strip():
             raise ValueError(f"{label} must be a non-empty path string")
-        if candidate.startswith("/"):
-            if candidate.startswith("//"):
+        if stripped.startswith("~"):
+            raise ValueError(f"{label} must not use tilde expansion: {value!r}")
+        if stripped.startswith("/"):
+            if stripped.startswith("//"):
                 raise ValueError(f"{label} must not be a //-prefixed path: {value!r}")
-            norm = posixpath.normpath(candidate)
+            norm = posixpath.normpath(stripped)
             if norm != "/work" and not norm.startswith("/work/"):
                 raise ValueError(f"{label} must stay inside /work: {value!r}")
         else:
@@ -1598,13 +1595,22 @@ def _validate_cmake_command_paths(
     install: Sequence[str],
 ) -> str | None:
     """Constrain every CMake directory/install/output path to /work."""
-    index = 0
+    index = 1
     total = len(configure)
+    after_double_dash = False
     while index < total:
         tok = configure[index]
         value: str | None = None
         label = "configure"
-        if tok in ("-S", "-B"):
+        if after_double_dash:
+            value = tok
+            label = "configure positional path"
+            index += 1
+        elif tok == "--":
+            after_double_dash = True
+            index += 1
+            continue
+        elif tok in ("-S", "-B"):
             if index + 1 >= total:
                 return f"build_spec.configure (cmake) {tok} requires a directory"
             value = configure[index + 1]
@@ -1658,9 +1664,16 @@ def _validate_cmake_command_paths(
                     except ValueError as error:
                         return str(error)
             continue
-        else:
+        elif tok in _CMAKE_CONFIGURE_NON_PATH_VALUE_OPTS and index + 1 < total:
+            index += 2
+            continue
+        elif tok.startswith("-"):
             index += 1
             continue
+        else:
+            value = tok
+            label = "configure positional path"
+            index += 1
         if value is not None:
             try:
                 validate_work_path_arg(value, label=f"build_spec.{label}")
@@ -1945,7 +1958,7 @@ def validate_build_spec_for_freeze(
             return _freeze_fail(
                 "build_spec (cmake) explicitly disables CMAKE_EXPORT_COMPILE_COMMANDS"
             )
-        if "CMAKE_EXPORT_COMPILE_COMMANDS" in env and _is_cmake_false_value(
+        if "CMAKE_EXPORT_COMPILE_COMMANDS" in env and not _is_cmake_true_value(
             env["CMAKE_EXPORT_COMPILE_COMMANDS"]
         ):
             return _freeze_fail(
