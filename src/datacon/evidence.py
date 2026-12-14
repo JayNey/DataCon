@@ -52,6 +52,8 @@ MAX_ROLE_LENGTH = 64
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_SOURCE_TREE_FIELDS = frozenset({"commit", "tree", "digest", "file_count"})
 _REQUIRED_ROLES = frozenset(
     {"report_json", "report_markdown", "plan", "review"}
 )
@@ -5087,6 +5089,81 @@ def _v2_required_roles_and_paths(
     return _V2_REQUIRED_ROLES[bundle_kind], _V2_REQUIRED_PATHS[bundle_kind]
 
 
+def _verify_v2_source_tree_records(
+    listed: Mapping[str, Mapping[str, Any]], data: Mapping[str, bytes]
+) -> None:
+    """Bind every build record's ``source_tree`` to the plan (#80).
+
+    When the plan's ``build_spec.source_tree`` is true each build record -
+    ``build/<version>/metadata.json``, ``report.json["builds"]`` and
+    ``metadata/execution.json["builds"]`` - names the repository tree it
+    was staged from: exactly ``commit``/``tree``/``digest``/``file_count``,
+    with ``commit`` the plan's pinned revision for that version. When it is
+    not, no record may claim a tree. Any breach is ``INVALID_MANIFEST``.
+    """
+    plan = _parse_json_file(data, "plan.json")
+    build_spec = plan.get("build_spec")
+    wanted = isinstance(build_spec, Mapping) and build_spec.get("source_tree") is True
+    revisions = plan.get("revisions")
+    records: list[tuple[str, Any, str | None]] = []
+    for path, entry in listed.items():
+        if entry["role"] == "build_metadata":
+            parts = path.split("/")
+            version = parts[1] if len(parts) == 3 else None
+            records.append((path, _parse_json_file(data, path), version))
+    for carrier in ("report.json", "metadata/execution.json"):
+        if carrier not in data:
+            continue
+        builds = _parse_json_file(data, carrier).get("builds")
+        if isinstance(builds, list):
+            for index, record in enumerate(builds):
+                records.append((f"{carrier} builds[{index}]", record, None))
+    for label, record, path_version in records:
+        if not isinstance(record, Mapping):
+            continue
+        summary = record.get("source_tree")
+        if not wanted:
+            if "source_tree" in record:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"{label} names a source_tree the plan build_spec did not ask for",
+                )
+            continue
+        if not isinstance(summary, Mapping) or set(summary) != _SOURCE_TREE_FIELDS:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} source_tree must be an object with exactly "
+                + ", ".join(sorted(_SOURCE_TREE_FIELDS)),
+            )
+        version = record.get("version", path_version)
+        expected = (
+            revisions.get(version) if isinstance(revisions, Mapping) else None
+        )
+        if not isinstance(expected, str) or summary["commit"] != expected:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} source_tree.commit is not the plan's {version} revision",
+            )
+        if not isinstance(summary["tree"], str) or not _GIT_OID.fullmatch(
+            summary["tree"]
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST", f"{label} source_tree.tree is not a Git object ID"
+            )
+        if not isinstance(summary["digest"], str) or not _DIGEST.fullmatch(
+            summary["digest"]
+        ):
+            raise BundleError(
+                "INVALID_MANIFEST", f"{label} source_tree.digest is not a sha256 digest"
+            )
+        count = summary["file_count"]
+        if type(count) is not int or count < 1:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"{label} source_tree.file_count must be a positive integer",
+            )
+
+
 def _verify_v2_layout(
     listed: Mapping[str, Mapping[str, Any]],
     bundle_kind: str,
@@ -5355,6 +5432,7 @@ def _verify_bundle_v2(
             bundle_kind=bundle_kind,
             partial_execution=partial_execution,
         )
+        _verify_v2_source_tree_records(listed, data)
     if bundle_kind == "campaign" or (
         bundle_kind == "execution" and manifest.get("reuse_origin") is not None
     ):

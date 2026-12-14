@@ -287,7 +287,7 @@ v0.1 的 `AgentOutput` 允许 `finding.kind` 为 `fact` 或 `hypothesis`。v0.2 
 
 ## 5. BuildSpec
 
-BuildSpec 只有一套字段：`kind`、`configure`（仅 cmake）、`build`、`install`（可选）、`env`、`outputs`、`declared_compile_flags`，以及 shell 专属的三个面字段。`make_env` 已删除，Make 的 `CC` shim 通过 `env` 注入。
+BuildSpec 只有一套字段：`kind`、`configure`（仅 cmake）、`build`、`install`（可选）、`env`、`outputs`、`declared_compile_flags`、`source_tree`（可选，见下文），以及 shell 专属的三个面字段。`make_env` 已删除，Make 的 `CC` shim 通过 `env` 注入。
 
 | `kind` | 必填字段 | 核对面 |
 | --- | --- | --- |
@@ -364,6 +364,10 @@ shell legacy 的核对面必须显式审核并归档：
 9. 反例：`-I a -I b` 与 `-I b -I a` 归一化后仍**不相等**；即使集合相同，两版生效序列不同也必须返回 `BUILD_PROVENANCE_MISSING`。等价规则只消除封闭集合内单个选项的连写/分写差异，不消除参数顺序。
 
 判据为“声明 ⊆ 生效（多重集包含），且两版共同编译单元生效有序序列逐一严格相等”。无核对面时在冻结计划阶段返回 `BUILD_PROVENANCE_MISSING`。
+
+**从钉定的仓库树构建（#80）**。`source_tree` 为可选布尔字段，任何 `kind` 都可设置，缺省等价于 `false`；非布尔值在冻结阶段即 `BUILD_PROVENANCE_MISSING`。为 `true` 时，执行器在每次构建前，从案例注册表钉定的 git bundle 中导出该版本的完整源码树：bundle 字节必须与 plan 的 `repository.bundle_digest` 一致，版本 ref 必须解析到 plan 的 `revisions.<version>`。导出的树与审核过的案例材料一起写入同一个暂存副本的保留目录 `source-tree/`，挂载前一并重新计算摘要。构建容器里可以在只读的 `/fixture/source-tree` 看到它，runner 暂存复制后也可以在可写的 `/work/source-tree` 看到它。导出按 commit 逐个读取 blob，不使用 `git archive`，因此 `.gitattributes` 不能改写源码树。树中含符号链接或子模块，或超过文件数、总字节上限（256 MiB）时，以 `MATERIAL_MISSING` 阻断；git 暂态故障为 `FAILED`/`RUN_INCOMPLETE`。案例材料不得占用 `source-tree/` 路径。
+
+构建记录（`build/<version>/metadata.json`，以及 `report.json`、`metadata/execution.json` 的 `builds`）在 `source_tree: true` 时带封闭对象 `source_tree`，字段恰为 `commit`、`tree`、`digest`、`file_count`：`commit` 等于 plan 的该版本 revision，`tree` 为 git 树对象 ID，`digest` 为 `{路径: sha256}` 的规范 JSON 摘要，`file_count` 为正整数。`staged_materials` 仍只列案例材料。验包对每个载体逐一核对；plan 没有要求源码树而记录声称有树，同样不合格。任何不符都是 `INVALID_MANIFEST`。
 
 v2 构建记录中的 `staged_materials` 不再包含 `candidate` 与 `normal` 两个 input；input 摘要只出现在 replay 记录里。`build_inputs_digest` 只覆盖构建材料、工具链与 BuildSpec，不覆盖输入。v1 构建记录按冻结分支继续保留 `inputs/normal.txt` 与 `inputs/candidate.txt` 两个别名；既有 v1 包不改写。
 
