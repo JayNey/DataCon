@@ -465,7 +465,7 @@ def generate_sbom(
         {
             "type": "application",
             "name": str(project.get("name", "datacon")),
-            "version": str(project.get("version", "0.1.0")),
+            "version": str(project.get("version", "0.2.0")),
         }
     ]
     for pkg in lock_doc.get("package", []):
@@ -490,7 +490,7 @@ def generate_sbom(
             "component": {
                 "type": "application",
                 "name": str(project.get("name", "datacon")),
-                "version": str(project.get("version", "0.1.0")),
+                "version": str(project.get("version", "0.2.0")),
             }
         },
         "components": components,

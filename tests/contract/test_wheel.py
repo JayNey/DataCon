@@ -214,7 +214,7 @@ package_file = os.path.realpath(datacon.__file__)
 assert package_file.startswith(site + os.sep), package_file
 
 version = metadata.version("datacon")
-assert version == "0.1.0", version
+assert version == "0.2.0", version
 requires = metadata.requires("datacon") or []
 assert any(requirement.lower().startswith("psycopg") for requirement in requires), requires
 entries = {

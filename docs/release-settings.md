@@ -100,7 +100,7 @@ datacon release slots --environment internal-lab
 
 `active_slots` 不为 0 时，`promote-internal` 和 `rollback-internal` 都会 fail closed；不要绕过该检查。
 
-### 3. 应用迁移（当前 001–009）
+### 3. 应用迁移（当前 001–013）
 
 确认 `schema_migrations` 已备份后执行：
 
@@ -108,7 +108,7 @@ datacon release slots --environment internal-lab
 datacon migrate
 ```
 
-当前迁移范围为 `001` 到 `009`。其中 `009_b03_acceptance.sql` 只新增 `b03_acceptance` 表，不修改 `release_events` 的 `action` / `status` CHECK。迁移完成后可再次执行 `datacon migrate` 验证其幂等性（已记录的迁移不会重复应用）。
+当前迁移范围为 `001` 到 `013`。其中 `009_b03_acceptance.sql` 只新增 `b03_acceptance` 表，不修改 `release_events` 的 `action` / `status` CHECK；`010`–`013`（`010_v2_identity_review.sql`、`011_v2_identity_parent_guard.sql`、`012_v2_parent_demotion_guard.sql`、`013_v2_child_insert_parent_state_guard.sql`）均为前向兼容的纯增量迁移，且已全部登记在 `release.ROLLBACK_COMPATIBLE_MIGRATIONS`。迁移完成后可再次执行 `datacon migrate` 验证其幂等性（已记录的迁移不会重复应用）。
 
 ### 4. 再执行 promote 或 rollback
 
@@ -131,7 +131,7 @@ rollback job 会在切换前对目标 release 的 `evidence_root` 执行 `archiv
 
 ### 5. 重要：promote-internal 不自动迁移
 
-`promote-internal` / `rollback-internal` **不会**执行 `datacon migrate`。迁移必须由 operator 在 drain 之后、promote/rollback 之前显式完成。若数据库仍停留在旧迁移而候选镜像需要 009，promotion 的迁移账本校验会失败；不要通过手工改 `release_state.migration_version` 或跳过门禁来“修复”。
+`promote-internal` / `rollback-internal` **不会**执行 `datacon migrate`。迁移必须由 operator 在 drain 之后、promote/rollback 之前显式完成。若数据库仍停留在旧迁移而候选镜像需要 009–013，promotion 的迁移账本校验会失败；不要通过手工改 `release_state.migration_version` 或跳过门禁来“修复”。
 
 ### 6. 失败后的最小处置
 

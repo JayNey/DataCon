@@ -252,7 +252,7 @@ jobs:
           package_file = os.path.realpath(datacon.__file__)
           assert package_file.startswith(site + os.sep), package_file
 
-          assert metadata.version("datacon") == "0.1.0"
+          assert metadata.version("datacon") == "0.2.0"
           requires = metadata.requires("datacon") or []
           assert any(item.lower().startswith("psycopg") for item in requires), requires
           entry_points = {
