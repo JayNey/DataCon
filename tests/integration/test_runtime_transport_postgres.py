@@ -18,7 +18,7 @@ from uuid import UUID
 
 import pytest
 
-from datacon import evidence, jsonutil, state, store, workflow
+from datacon import evidence, execution, jsonutil, state, store, workflow
 from datacon.tools import intel_fetch
 from datacon.tools.net_adapter import OutletHttpTransport
 
@@ -124,7 +124,9 @@ def test_v2_worker_online_model_and_intel_end_to_end_with_postgres(
     # Public status hides internal model_audit and intel_collection summary keys.
     child_status = store.status(isolated_database.dsn, round_id)
     assert child_status is not None
-    public_summary = child_status["plan"]["summary"]
+    pending_plan = child_status["pending_plan"]
+    assert pending_plan is not None
+    public_summary = pending_plan["summary"]
     assert "model_audit" not in public_summary
     assert "intel_collection" not in public_summary
 
@@ -139,14 +141,20 @@ def test_v2_worker_online_model_and_intel_end_to_end_with_postgres(
     )
     assert review.status == "applied"
 
-    sandbox = _FakeCampaignSandbox(
-        case_root=FIXTURE_CASES,
-        clock=_Clock(),
-        shell_face=b"$ sh ./build.sh\n",
-    )
-    monkeypatch.setattr(
-        "datacon.execution.DockerSandbox", lambda *args, **kwargs: sandbox
-    )
+    clock = _Clock()
+    monkeypatch.setattr(execution, "STEP_CLOCK", clock)
+    shell_face = b"$ sh ./build.sh\n"
+
+    def _sandbox_factory(**kwargs):
+        return _FakeCampaignSandbox(
+            clock=clock,
+            image_digest=kwargs["image"].split("@", 1)[1],
+            build_recipe_digest="sha256:" + "0" * 64,
+            faces={"vulnerable": shell_face, "fixed": shell_face},
+            face_name="shell-face.log",
+        )
+
+    monkeypatch.setattr(execution, "DockerSandbox", _sandbox_factory)
     executed = workflow.run_worker(
         isolated_database.dsn,
         once=True,
