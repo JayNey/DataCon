@@ -18,7 +18,7 @@ from uuid import UUID
 
 import pytest
 
-from datacon import contracts, evidence, jsonutil, state, store, workflow
+from datacon import evidence, jsonutil, state, store, workflow
 from datacon.tools import intel_fetch
 from datacon.tools.net_adapter import OutletHttpTransport
 

@@ -10,7 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 from datacon import jsonutil
 from datacon.agent_contracts import (
@@ -33,6 +34,10 @@ from datacon.contracts import (
     plan_digest,
     plan_summary,
 )
+from datacon.runtime_transport import ModelOutletConfig, OnlineIntelConfig
+from datacon.tools import intel_fetch
+from datacon.tools.model_outlet import OutletError
+from datacon.tools.snapshot_store import SnapshotStoreError
 from datacon.tools.source import (
     GitRepository,
     SourceToolError,
@@ -99,6 +104,8 @@ class AnalyzedCase:
     findings: tuple[Finding, ...]
     evidence_refs: frozenset[str]
     tool_calls: tuple[dict[str, Any], ...]
+    model_audit: dict[str, Any] | None = None
+    intel_collection: dict[str, Any] | None = None
 
 
 ToolRecorder = Callable[[str, str, dict[str, Any], str], None]
@@ -458,12 +465,238 @@ def _evidence_ref_is_resolvable(
     return False
 
 
+_INTEL_POLICY_SUB_REASONS = frozenset(
+    {
+        "ALLOWLIST_DENIED",
+        "ADDRESS_DENIED",
+        "LICENSE_REJECTED",
+        "SOURCE_URL_INVALID",
+        "INVALID_SOURCE_URL",
+    }
+)
+
+
+def _fetch_online_advisory(
+    case: CaseDefinition,
+    advisory_entry: Mapping[str, Any],
+    online_intel_config: OnlineIntelConfig,
+    *,
+    registry_commits: dict[str, str],
+    resolved_commits: dict[str, str],
+) -> tuple[bytes, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Fetch, license-gate, validate and immutably persist an online advisory.
+
+    Only sources registered in the case registry may be fetched. Failures
+    always block with the §10 reason code and exact ``sub_reason`` — never
+    silently falling back to a local or cached snapshot.
+    """
+    raw_url = advisory_entry.get("source_url")
+    try:
+        stripped_url = intel_fetch.public_source_url(raw_url)
+    except intel_fetch.IntelFetchError as error:
+        raise AnalysisBlocked(
+            "POLICY_DENIED",
+            f"registered intel source URL is invalid: {error.message}",
+            sub_reason=error.sub_reason,
+        ) from error
+    assert isinstance(raw_url, str)
+
+    license_id = advisory_entry.get("license")
+    permitted_uses = advisory_entry.get("permitted_uses")
+    rejected = intel_fetch.license_rejection(license_id, permitted_uses)
+    if rejected is not None:
+        raise AnalysisBlocked(
+            "POLICY_DENIED",
+            f"registered intel source is refused before fetch: {rejected}",
+            sub_reason="LICENSE_REJECTED",
+        )
+
+    transport = online_intel_config.build_transport()
+    try:
+        fetch_result = intel_fetch.fetch_intel(
+            raw_url,
+            allowlist=online_intel_config.domain_allowlist,
+            transport=transport,
+        )
+    except intel_fetch.IntelFetchError as error:
+        reason_code = (
+            "POLICY_DENIED"
+            if error.sub_reason in _INTEL_POLICY_SUB_REASONS
+            else "MATERIAL_MISSING"
+        )
+        raise AnalysisBlocked(
+            reason_code, error.message, sub_reason=error.sub_reason
+        ) from error
+    except TimeoutError as error:
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            f"online intel fetch timed out: {error}",
+            sub_reason="FETCH_TIMEOUT",
+        ) from error
+    except (ConnectionError, OSError) as error:
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            f"online intel fetch failed: {error}",
+            sub_reason="FETCH_FAILED",
+        ) from error
+
+    try:
+        raw_snapshot = intel_fetch.build_snapshot(fetch_result, license_id)
+        normalized_fetched_at = jsonutil.require_rfc3339(
+            raw_snapshot["fetched_at"], "snapshot.fetched_at"
+        )
+        snapshot_record = {
+            **dict(raw_snapshot),
+            "fetched_at": normalized_fetched_at,
+        }
+        host = (urlsplit(stripped_url).hostname or "").lower()
+        intel_fetch.check_license(
+            snapshot_record,
+            {
+                host: {
+                    "license": license_id,
+                    "permitted_uses": permitted_uses,
+                }
+            },
+        )
+    except intel_fetch.IntelFetchError as error:
+        reason_code = (
+            "POLICY_DENIED"
+            if error.sub_reason in _INTEL_POLICY_SUB_REASONS
+            else "MATERIAL_MISSING"
+        )
+        raise AnalysisBlocked(
+            reason_code, error.message, sub_reason=error.sub_reason
+        ) from error
+    except ValueError as error:
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            f"fetched intel snapshot metadata is invalid: {error}",
+            sub_reason="SNAPSHOT_DOCUMENT_INVALID",
+        ) from error
+
+    advisory = _advisory(
+        case,
+        fetch_result.body,
+        registry_commits=registry_commits,
+        resolved_commits=resolved_commits,
+    )
+
+    try:
+        persisted = online_intel_config.snapshot_store().persist(
+            snapshot_record, fetch_result.body
+        )
+    except SnapshotStoreError as error:
+        raise AnalysisBlocked(
+            "MATERIAL_MISSING",
+            f"fetched intel snapshot could not be persisted: {error}",
+            sub_reason="SNAPSHOT_UNREADABLE",
+        ) from error
+
+    sources = list(dict.fromkeys([*(s["url"] for s in advisory["sources"]), stripped_url]))
+    plan_intel = {
+        "snapshot": persisted.snapshot_path,
+        "collected_at": normalized_fetched_at,
+        "content_digest": persisted.snapshot_digest,
+        "sources": sources,
+    }
+    intel_collection = {
+        "snapshot_root": str(online_intel_config.snapshot_root.resolve()),
+        "snapshot_path": persisted.snapshot_path,
+        "record_path": persisted.record_path,
+        "record_digest": persisted.record_digest,
+        "snapshot_digest": persisted.snapshot_digest,
+        "record": snapshot_record,
+    }
+    return (
+        fetch_result.body,
+        persisted.snapshot_digest,
+        advisory,
+        plan_intel,
+        intel_collection,
+    )
+
+
+def _crop_source_excerpt(
+    source_bytes: bytes, symbols: list[dict[str, Any]], *, path: str
+) -> list[dict[str, Any]]:
+    lines = source_bytes.decode("utf-8", "replace").splitlines()
+    excerpts: list[dict[str, Any]] = []
+    for symbol in symbols:
+        start = max(1, int(symbol.get("start_line", 1)))
+        end = min(len(lines), int(symbol.get("end_line", start)))
+        excerpts.append(
+            {
+                "name": str(symbol.get("name", "")),
+                "path": path,
+                "start_line": start,
+                "end_line": end,
+                "snippet": "\n".join(lines[start - 1 : end]),
+            }
+        )
+    return excerpts
+
+
+def _model_outlet_fields(
+    *,
+    cve_id: str,
+    advisory_summary: str,
+    source_path: str,
+    patch: bytes,
+    vulnerable: str,
+    fixed: str,
+    vulnerable_source: bytes,
+    fixed_source: bytes,
+    definitions: dict[str, list[dict[str, Any]]],
+    harness_rel: str,
+    call_sites: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Assemble only the §2.2 allowed fields for the external model outlet.
+
+    External advisory text is escaped via ``intel_fetch.as_data`` so control
+    characters and forged directives remain data-channel values. No host
+    paths, database URIs, job/family IDs, reviewer identities, evidence
+    paths, raw seeds or executable harness bytes are ever included.
+    """
+    return {
+        "advisory_excerpt": intel_fetch.as_data(advisory_summary),
+        "patch_diff": {
+            "path": source_path,
+            "hunk": _patch_body(patch).decode("utf-8", "replace"),
+        },
+        "source_excerpt": {
+            "vulnerable": _crop_source_excerpt(
+                vulnerable_source, definitions["vulnerable"], path=source_path
+            ),
+            "fixed": _crop_source_excerpt(
+                fixed_source, definitions["fixed"], path=source_path
+            ),
+        },
+        "cve_id": cve_id,
+        "versions": {"vulnerable": vulnerable, "fixed": fixed},
+        "harness_summary": {
+            "path": harness_rel,
+            "call_sites": [
+                {
+                    "name": str(site.get("name", "")),
+                    "start_line": int(site.get("start_line", 0)),
+                    "end_line": int(site.get("end_line", 0)),
+                }
+                for site in call_sites
+            ],
+        },
+    }
+
+
 def analyze_case(
     request: dict[str, Any],
     *,
     case_root: str | None = None,
     model: AnalysisModel | None = None,
     recorder: ToolRecorder | None = None,
+    job_id: str | None = None,
+    model_outlet_config: ModelOutletConfig | None = None,
+    online_intel_config: OnlineIntelConfig | None = None,
 ) -> AnalyzedCase:
     if request["target"]["kind"] == "binary":
         raise AnalysisBlocked(
@@ -709,17 +942,42 @@ def analyze_case(
             "SOURCE_CONFLICT", "the patch does not change the analysed source path"
         )
 
-    # read_snapshot already refuses a digest other than the registered one
-    # (MATERIAL_MISSING/DIGEST_MISMATCH), so advisory_digest is the pinned one.
-    advisory_bytes, advisory_digest = _read_snapshot(
-        case, advisory_entry["path"], advisory_entry["digest"]
-    )
-    advisory = _advisory(
-        case,
-        advisory_bytes,
-        registry_commits=repository["commits"],
-        resolved_commits={"vulnerable": vulnerable, "fixed": fixed},
-    )
+    # T15: offline by default (reads the case's pinned snapshot); when online
+    # intel is explicitly configured, fetch through fetch_intel + guarded
+    # transport, license-gate, validate and persist via SnapshotStore.
+    intel_collection: dict[str, Any] | None = None
+    if online_intel_config is not None:
+        (
+            advisory_bytes,
+            advisory_digest,
+            advisory,
+            plan_intel,
+            intel_collection,
+        ) = _fetch_online_advisory(
+            case,
+            advisory_entry,
+            online_intel_config,
+            registry_commits=repository["commits"],
+            resolved_commits={"vulnerable": vulnerable, "fixed": fixed},
+        )
+    else:
+        # read_snapshot already refuses a digest other than the registered one
+        # (MATERIAL_MISSING/DIGEST_MISMATCH), so advisory_digest is the pinned one.
+        advisory_bytes, advisory_digest = _read_snapshot(
+            case, advisory_entry["path"], advisory_entry["digest"]
+        )
+        advisory = _advisory(
+            case,
+            advisory_bytes,
+            registry_commits=repository["commits"],
+            resolved_commits={"vulnerable": vulnerable, "fixed": fixed},
+        )
+        plan_intel = {
+            "snapshot": advisory_entry["path"],
+            "collected_at": advisory["collected_at"],
+            "content_digest": advisory_digest,
+            "sources": [source["url"] for source in advisory["sources"]],
+        }
     added, removed = _diff_counts(patch)
     git_added, git_removed = _diff_counts(diff.patch)
     if (added, removed) != (git_added, git_removed):
@@ -783,35 +1041,90 @@ def analyze_case(
 
     resolve_all(findings)
 
-    context = ModelContext(
-        cve_id=case.cve_id,
-        advisory={
-            "collected_at": advisory["collected_at"],
-            "sources": advisory["sources"],
-            "summary": advisory["summary"],
-        },
-        diff={
-            "digest": diff_digest,
-            "changed_paths": list(changed_paths),
-        },
-        symbols=tuple(
-            [
-                *definitions["vulnerable"],
-                *definitions["fixed"],
-                *call_sites,
-            ]
-        ),
-        evidence_refs=frozenset(evidence_refs),
-    )
-    suggestion = (model or AnalysisModel()).propose(context)
-    if not isinstance(suggestion, ModelSuggestion):
-        raise AnalysisBlocked("EVIDENCE_INVALID", "model returned an invalid suggestion")
-    try:
-        model_findings = validate_findings(suggestion.findings, evidence_refs)
-    except ContractError as error:
-        raise AnalysisBlocked("EVIDENCE_INVALID", str(error)) from error
-    resolve_all(list(model_findings))
-    findings.extend(model_findings)
+    model_audit: dict[str, Any] | None = None
+    if model_outlet_config is not None:
+        outlet_fields = _model_outlet_fields(
+            cve_id=case.cve_id,
+            advisory_summary=advisory["summary"],
+            source_path=source_path,
+            patch=patch,
+            vulnerable=vulnerable,
+            fixed=fixed,
+            vulnerable_source=vulnerable_source,
+            fixed_source=fixed_source,
+            definitions=definitions,
+            harness_rel=harness_rel,
+            call_sites=call_sites,
+        )
+        try:
+            outlet = model_outlet_config.build_outlet(job_id=job_id or "")
+            outlet_result = outlet.request(
+                stage="hypothesis_aggregator",
+                fields=outlet_fields,
+                endpoint=model_outlet_config.endpoint,
+            )
+        except OutletError as error:
+            raise AnalysisBlocked(
+                "POLICY_DENIED", str(error), sub_reason=error.sub_reason
+            ) from error
+        model_audit = dict(outlet_result["model_audit"])
+        outcome = outlet_result["outcome"]
+        if outcome == "ok":
+            try:
+                raw_findings = tuple(
+                    Finding.from_mapping(item) for item in outlet_result["findings"]
+                )
+                model_findings = validate_findings(raw_findings, evidence_refs)
+                resolve_all(list(model_findings))
+            except (ContractError, AnalysisBlocked) as error:
+                raise AnalysisBlocked(
+                    "POLICY_DENIED",
+                    f"model outlet findings failed validation: {error}",
+                    sub_reason="MODEL_OUTPUT_INVALID",
+                ) from error
+            findings.extend(model_findings)
+        elif outcome in ("fallback_offline", "offline"):
+            # §2.5 degradable outage: continue deterministically with offline
+            # findings only, preserving the fallback_offline model_audit record.
+            pass
+        else:
+            raise AnalysisBlocked(
+                "POLICY_DENIED",
+                f"model outlet returned non-ok outcome {outcome!r}",
+                sub_reason="MODEL_OUTPUT_INVALID",
+            )
+    else:
+        context = ModelContext(
+            cve_id=case.cve_id,
+            advisory={
+                "collected_at": advisory["collected_at"],
+                "sources": advisory["sources"],
+                "summary": advisory["summary"],
+            },
+            diff={
+                "digest": diff_digest,
+                "changed_paths": list(changed_paths),
+            },
+            symbols=tuple(
+                [
+                    *definitions["vulnerable"],
+                    *definitions["fixed"],
+                    *call_sites,
+                ]
+            ),
+            evidence_refs=frozenset(evidence_refs),
+        )
+        suggestion = (model or AnalysisModel()).propose(context)
+        if not isinstance(suggestion, ModelSuggestion):
+            raise AnalysisBlocked(
+                "EVIDENCE_INVALID", "model returned an invalid suggestion"
+            )
+        try:
+            model_findings = validate_findings(suggestion.findings, evidence_refs)
+        except ContractError as error:
+            raise AnalysisBlocked("EVIDENCE_INVALID", str(error)) from error
+        resolve_all(list(model_findings))
+        findings.extend(model_findings)
 
     analysis = {
         "diff_digest": diff_digest,
@@ -916,12 +1229,7 @@ def analyze_case(
         "asan_signature": plan_signature,
         "limits": dict(request["limits"]),
         "isolation": dict(isolation),
-        "intel": {
-            "snapshot": advisory_entry["path"],
-            "collected_at": advisory["collected_at"],
-            "content_digest": advisory_digest,
-            "sources": [source["url"] for source in advisory["sources"]],
-        },
+        "intel": plan_intel,
         "analysis": normalized_analysis,
         "analysis_digest": normalized_analysis_digest,
         "policy_version": registry.document.get("policy_version", "1"),
@@ -939,4 +1247,6 @@ def analyze_case(
         findings=tuple(findings),
         evidence_refs=frozenset(evidence_refs),
         tool_calls=tuple(tool_calls),
+        model_audit=model_audit,
+        intel_collection=intel_collection,
     )
