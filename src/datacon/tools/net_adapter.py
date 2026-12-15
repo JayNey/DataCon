@@ -19,8 +19,9 @@ halves (security design delta 2.4 / 3.2 / 3.4):
   so a 3xx is endpoint drift, not something to follow), and the response
   must be framed, within budget, and strictly a JSON object.
 
-Nothing here is wired into a caller yet: the adapter is the seam the
-workflow/execution integration will consume.
+``datacon.runtime_transport`` consumes this adapter to assemble the
+production T14/T15 transports for the workflow/execution runtime while
+keeping default runs strictly offline.
 """
 
 from __future__ import annotations

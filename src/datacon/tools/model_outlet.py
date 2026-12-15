@@ -40,6 +40,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
+import ssl
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -85,9 +86,11 @@ MODEL_AUDIT_OUTCOMES = frozenset(
     }
 )
 
-# ``SafeHttpError.reason`` for a resolved or connected address inside the
-# shared rejection set: a policy hit, not an outage.
+# ``SafeHttpError.reason`` values that indicate a policy/contract refusal
+# rather than a transient endpoint outage.
 _ADDRESS_DENIED = "ADDRESS_DENIED"
+_OUTLET_REDIRECTED = "OUTLET_REDIRECTED"
+_OUTLET_BAD_JSON = "OUTLET_BAD_JSON"
 
 
 class OutletError(Exception):
@@ -1072,7 +1075,26 @@ class ModelOutlet:
                     f" address: {_error_text(error)}",
                     "ENDPOINT_ADDRESS_REJECTED",
                 ) from error
+            if error.reason == _OUTLET_REDIRECTED:
+                # Endpoint is exact-match whitelisted; a 3xx redirect is
+                # policy drift, never a transient outage.
+                raise blocked(
+                    "the model endpoint answered with a redirect, which the"
+                    f" outlet refuses: {_error_text(error)}",
+                    "OUTLET_REDIRECTED",
+                ) from error
+            if error.reason == _OUTLET_BAD_JSON:
+                # Non-JSON or non-object JSON is invalid model output (§2.5).
+                raise blocked(
+                    f"model output rejected: {_error_text(error)}",
+                    "MODEL_OUTPUT_INVALID",
+                ) from error
             return degraded()
+        except ssl.SSLCertVerificationError as error:
+            raise blocked(
+                f"model endpoint TLS certificate verification failed: {_error_text(error)}",
+                "ENDPOINT_TLS_REJECTED",
+            ) from error
         except (TimeoutError, ConnectionError, OSError):
             return degraded()
         except Exception as error:

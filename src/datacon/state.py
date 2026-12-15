@@ -1065,6 +1065,7 @@ def create_round_child(
     round_no: int,
     plan: Mapping[str, Any],
     admission_inputs: Mapping[str, Any] | None = None,
+    intel_collection: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Derive one later-round child with its frozen plan, without a lease (T12).
 
@@ -1217,6 +1218,11 @@ def create_round_child(
             "true)",
             (job_id, Jsonb(family["request"]), family_id, family_id, round_no),
         )
+        round_summary: dict[str, Any] = {}
+        if normalized_inputs is not None:
+            round_summary["admission_inputs"] = normalized_inputs
+        if isinstance(intel_collection, Mapping):
+            round_summary["intel_collection"] = dict(intel_collection)
         connection.execute(
             "INSERT INTO plans (plan_id, job_id, plan_digest, plan, summary) "
             "VALUES (%s, %s, %s, %s, %s)",
@@ -1225,11 +1231,7 @@ def create_round_child(
                 job_id,
                 plan_digest,
                 Jsonb(dict(plan)),
-                Jsonb(
-                    {}
-                    if normalized_inputs is None
-                    else {"admission_inputs": normalized_inputs}
-                ),
+                Jsonb(round_summary),
             ),
         )
         _audit(
@@ -7875,13 +7877,15 @@ def family_transition_inputs(dsn: str, family_id: UUID) -> dict[str, Any] | None
             ).fetchone()
             envelope = None if row is None else row["envelope_json"]
         campaign_plan = None
+        campaign_summary = None
         campaigns = [child for child in children if child["job_kind"] == "campaign"]
         if len(campaigns) == 1:
             row = connection.execute(
-                "SELECT plan FROM plans WHERE job_id = %s",
+                "SELECT plan, summary FROM plans WHERE job_id = %s",
                 (campaigns[0]["job_id"],),
             ).fetchone()
             campaign_plan = None if row is None else row["plan"]
+            campaign_summary = None if row is None else row["summary"]
         pending = connection.execute(
             "SELECT 1 FROM family_envelopes WHERE family_id = %s "
             "AND status = 'pending' LIMIT 1",
@@ -7893,6 +7897,7 @@ def family_transition_inputs(dsn: str, family_id: UUID) -> dict[str, Any] | None
         "children": children,
         "campaigns": campaigns,
         "campaign_plan": campaign_plan,
+        "campaign_summary": campaign_summary,
         "approval_tail": None if tail is None else {
             "approval_digest": tail[0],
             "envelope_digest": tail[1],
@@ -8124,6 +8129,11 @@ _STATUS_ROW_QUERY = """
             """
 
 
+_HIDDEN_PLAN_SUMMARY_KEYS = frozenset(
+    {"admission_inputs", "model_audit", "intel_collection"}
+)
+
+
 def _job_status_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     pending_plan = None
     evidence_refs: list[str] = []
@@ -8133,7 +8143,7 @@ def _job_status_payload(row: Mapping[str, Any]) -> dict[str, Any]:
             {
                 key: value
                 for key, value in raw_summary.items()
-                if key != "admission_inputs"
+                if key not in _HIDDEN_PLAN_SUMMARY_KEYS
             }
             if isinstance(raw_summary, Mapping)
             else raw_summary

@@ -34,6 +34,7 @@ from datacon.agents.analysis import (
 from datacon.cases import CaseConfigurationError, TransientCaseError, load_registry
 from datacon.cases import V2_BUILD_SPEC_FIELDS as case_registry_fields
 from datacon.experiment_spec import ExperimentSpecError, parse_experiment_spec
+from datacon.runtime_transport import RuntimeTransportConfig
 from datacon.orchestration import (
     AdmissionDecision as AdmissionDecision,
     ArchiveRecord as ArchiveRecord,
@@ -865,6 +866,7 @@ def derive_and_admit_round(
     experiment: dict[str, Any] | None = None,
     recomputable: bool = True,
     campaign_bundle_digest: str | None = None,
+    intel_collection: Mapping[str, Any] | None = None,
     run_root: str | None = None,
 ) -> dict[str, Any]:
     """Family-level transition #23/#26: gate, derive the next round, admit it.
@@ -906,6 +908,7 @@ def derive_and_admit_round(
         round_no=round_no,
         plan=plan,
         admission_inputs=admission_inputs,
+        intel_collection=intel_collection,
     )
     job_id = UUID(child["job_id"])
     if child["state"] != "READY":
@@ -1337,6 +1340,12 @@ def advance_family_transition(
             candidate_seed_count=remaining,
             next_round_no=next_round_no,
         )
+    campaign_summary = snapshot.get("campaign_summary")
+    intel_collection = (
+        campaign_summary.get("intel_collection")
+        if isinstance(campaign_summary, Mapping)
+        else None
+    )
     derived = derive_and_admit_round(
         dsn,
         family_id=family_uuid,
@@ -1347,6 +1356,7 @@ def advance_family_transition(
         experiment=experiment,
         recomputable=True,
         campaign_bundle_digest=campaign["evidence_digest"],
+        intel_collection=intel_collection,
         run_root=run_root,
     )
     return {"decision": existing, "derived": derived}
@@ -1666,6 +1676,7 @@ def _prepare_v2_first_plan(
     *,
     case_root: str | None,
     run_root: str | None,
+    transport_config: RuntimeTransportConfig | None = None,
 ) -> dict[str, Any]:
     """Freeze a v2 family's first plan and its envelope; never raises.
 
@@ -1683,7 +1694,12 @@ def _prepare_v2_first_plan(
     generation = claimed["generation"]
     try:
         return _prepare_v2_first_plan_steps(
-            dsn, job_id, generation, case_root=case_root, run_root=run_root
+            dsn,
+            job_id,
+            generation,
+            case_root=case_root,
+            run_root=run_root,
+            transport_config=transport_config,
         )
     except state_store.StaleGeneration:
         return _prepare_result(dsn, job_id, "stale")
@@ -1794,6 +1810,7 @@ def _prepare_v2_first_plan_steps(
     *,
     case_root: str | None,
     run_root: str | None,
+    transport_config: RuntimeTransportConfig | None = None,
 ) -> dict[str, Any]:
     job = state_store.load_job(dsn, job_id)
     if job is None:
@@ -1926,7 +1943,9 @@ def _prepare_v2_first_plan_steps(
         ):
             return _prepare_result(dsn, job_id, "stale")
         try:
-            draft = kind.draft(job, case_root=case_root)
+            draft = kind.draft(
+                job, case_root=case_root, transport_config=transport_config
+            )
         except AnalysisBlocked as error:
             return _deterministic(
                 attempt_no, error.reason_code, error.message, error.sub_reason
@@ -2054,9 +2073,33 @@ class _CampaignPolicyDenied(ValueError):
     """The first plan cannot be drafted within the registered policy."""
 
 
-def _fixed_round_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict[str, Any]:
-    """Analyse offline and build the fixed round 1 plan + degenerate envelope."""
-    analyzed = analyze_case(job["request"], case_root=case_root)
+def _draft_summary(analyzed: AnalyzedCase) -> dict[str, Any]:
+    summary = dict(analyzed.summary)
+    if analyzed.model_audit is not None:
+        summary["model_audit"] = dict(analyzed.model_audit)
+    if analyzed.intel_collection is not None:
+        summary["intel_collection"] = deepcopy(analyzed.intel_collection)
+    return summary
+
+
+def _fixed_round_draft(
+    job: Mapping[str, Any],
+    *,
+    case_root: str | None,
+    transport_config: RuntimeTransportConfig | None = None,
+) -> dict[str, Any]:
+    """Analyse and build the fixed round 1 plan + degenerate envelope."""
+    analyzed = analyze_case(
+        job["request"],
+        case_root=case_root,
+        job_id=str(job["job_id"]),
+        model_outlet_config=(
+            transport_config.model_outlet if transport_config is not None else None
+        ),
+        online_intel_config=(
+            transport_config.online_intel if transport_config is not None else None
+        ),
+    )
     registry = load_registry(case_root)
     field = case_registry_fields["fixed"]
     case = registry.case_for_v2(analyzed.plan["case_id"], build_spec_field=field)
@@ -2083,13 +2126,28 @@ def _fixed_round_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict
         "plan": plan,
         "plan_digest": plan_digest,
         "envelope": envelope,
-        "summary": dict(analyzed.summary),
+        "summary": _draft_summary(analyzed),
     }
 
 
-def _campaign_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict[str, Any]:
-    """Analyse offline and build the campaign plan + envelope (a JSON draft)."""
-    analyzed = analyze_case(job["request"], case_root=case_root)
+def _campaign_draft(
+    job: Mapping[str, Any],
+    *,
+    case_root: str | None,
+    transport_config: RuntimeTransportConfig | None = None,
+) -> dict[str, Any]:
+    """Analyse and build the campaign plan + envelope (a JSON draft)."""
+    analyzed = analyze_case(
+        job["request"],
+        case_root=case_root,
+        job_id=str(job["job_id"]),
+        model_outlet_config=(
+            transport_config.model_outlet if transport_config is not None else None
+        ),
+        online_intel_config=(
+            transport_config.online_intel if transport_config is not None else None
+        ),
+    )
     registry = load_registry(case_root)
     case = registry.case_for_v2(analyzed.plan["case_id"])
     ceilings = registry.exploration_ceilings(case.case_id)
@@ -2115,7 +2173,7 @@ def _campaign_draft(job: Mapping[str, Any], *, case_root: str | None) -> dict[st
         "plan": plan,
         "plan_digest": plan_digest,
         "envelope": envelope,
-        "summary": dict(analyzed.summary),
+        "summary": _draft_summary(analyzed),
     }
 
 
@@ -2200,8 +2258,14 @@ def run_worker(
     lease_seconds: int = state_store.LEASE_SECONDS,
     execute: bool = True,
     run_root: str | None = None,
+    transport_config: RuntimeTransportConfig | None = None,
 ) -> dict[str, Any]:
     execution.validate_test_hooks()
+    effective_transport = (
+        transport_config
+        if transport_config is not None
+        else RuntimeTransportConfig.from_env()
+    )
     worker = _worker_id()
     with PostgresSaver.from_conn_string(dsn) as checkpointer:
         checkpointer.setup()
@@ -2275,7 +2339,11 @@ def run_worker(
             if claimed_v2:
                 if claimed["state"] == "PREPARING":
                     result = _prepare_v2_first_plan(
-                        dsn, claimed, case_root=case_root, run_root=run_root
+                        dsn,
+                        claimed,
+                        case_root=case_root,
+                        run_root=run_root,
+                        transport_config=effective_transport,
                     )
                 elif claimed["state"] in ("RUNNING", "ARCHIVING"):
                     result = _run_execution_claim(

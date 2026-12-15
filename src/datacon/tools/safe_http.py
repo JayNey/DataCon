@@ -353,7 +353,8 @@ class GuardedConnection:
             raise SafeHttpError(
                 f"getpeername() recheck: peer {peer_address!r} is none of the"
                 f" validated addresses {sorted(self._validated_addresses)}"
-                f" for {self._hostname!r}; no HTTP bytes were sent"
+                f" for {self._hostname!r}; no HTTP bytes were sent",
+                reason="ADDRESS_DENIED",
             )
 
     @staticmethod
@@ -600,6 +601,13 @@ def connect_guarded(
     try:
         raw_socket.connect((address, port))
         tls_socket = raw_socket.wrap_tls(sni=hostname)
+    except TimeoutError as error:
+        raw_socket.close()
+        raise SafeHttpError(
+            f"guarded connection to {hostname!r} via {address} timed out:"
+            f" {error}",
+            reason="FETCH_TIMEOUT",
+        ) from error
     except OSError as error:
         raw_socket.close()
         raise SafeHttpError(

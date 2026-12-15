@@ -46,11 +46,13 @@ from datacon.tools.intel_evidence import (
 )
 from datacon.tools.intel_provider import IntelSource
 from datacon.tools.model_outlet import (
+    OutletError,
     build_model_audit,
     model_audit_summary,
     validate_model_audit_document,
     verify_model_audit_document,
 )
+from datacon.tools.snapshot_store import snapshot_loader
 from datacon.tools.source import (
     ExportedTree,
     GitRepository,
@@ -172,6 +174,10 @@ class ExecutionContext:
     # T12 C: a guided validation round reuses the campaign's build products
     # and takes its candidate from the campaign's frozen crash seed.
     reuse: Any = None
+    # T14/T15: persisted online model audit and online intel collection
+    # metadata frozen into plans.summary at prepare time (None when offline).
+    model_audit: dict[str, Any] | None = None
+    intel_collection: dict[str, Any] | None = None
 
     @property
     def job_id_text(self) -> str:
@@ -1471,18 +1477,57 @@ def _load_context(
             raise ExecutionBlocked(
                 "MATERIAL_MISSING", f"case material {relative} has no digest"
             )
-    for label, relative, expected_digest in (
-        (
-            "advisory snapshot",
-            case.advisory["path"],
-            plan["intel"]["content_digest"],
-        ),
+    plan_summary = plan_row.get("summary")
+    persisted_model_audit: dict[str, Any] | None = None
+    persisted_intel_collection: dict[str, Any] | None = None
+    if is_v2 and isinstance(plan_summary, Mapping):
+        raw_model_audit = plan_summary.get("model_audit")
+        if raw_model_audit is not None:
+            try:
+                validated_audit = validate_model_audit_document(raw_model_audit)
+                persisted_model_audit = verify_model_audit_document(
+                    validated_audit,
+                    job_id=str(job_id),
+                    report_model_audit=model_audit_summary(validated_audit),
+                )
+            except OutletError as error:
+                raise ExecutionBlocked(
+                    "PLAN_MISMATCH",
+                    f"persisted model_audit is invalid for this job: {error}",
+                ) from error
+        raw_intel_collection = plan_summary.get("intel_collection")
+        if raw_intel_collection is not None:
+            try:
+                _load_and_verify_online_snapshot(
+                    raw_intel_collection,
+                    case=case,
+                    expected_snapshot_path=plan["intel"]["snapshot"],
+                    expected_content_digest=plan["intel"]["content_digest"],
+                )
+            except ValueError as error:
+                raise ExecutionBlocked(
+                    "MATERIAL_MISSING",
+                    f"persisted online intel snapshot is unavailable: {error}",
+                ) from error
+            persisted_intel_collection = dict(raw_intel_collection)
+
+    advisory_and_bundle_checks: list[tuple[str, str, str]] = [
         (
             "repository bundle",
             case.repository["bundle"],
             plan["repository"]["bundle_digest"],
         ),
-    ):
+    ]
+    if persisted_intel_collection is None:
+        advisory_and_bundle_checks.insert(
+            0,
+            (
+                "advisory snapshot",
+                case.advisory["path"],
+                plan["intel"]["content_digest"],
+            ),
+        )
+    for label, relative, expected_digest in advisory_and_bundle_checks:
         try:
             _, actual = case.read_material(relative, expected_digest)
         except CaseConfigurationError as error:
@@ -1664,6 +1709,8 @@ def _load_context(
         reserve_seconds=_reserve_seconds(limits["execute_seconds"]),
         envelope=envelope_doc,
         budget_summary=budget_summary,
+        model_audit=persisted_model_audit,
+        intel_collection=persisted_intel_collection,
     )
     return context
 
@@ -1767,15 +1814,30 @@ def _assert_context_unchanged(
         "advisory": context.plan["intel"]["content_digest"],
         "bundle": context.plan["repository"]["bundle_digest"],
     }
+    intel_collection = getattr(context, "intel_collection", None)
+    if intel_collection is not None:
+        try:
+            _load_and_verify_online_snapshot(
+                intel_collection,
+                case=case,
+                expected_snapshot_path=context.plan["intel"]["snapshot"],
+                expected_content_digest=context.plan["intel"]["content_digest"],
+            )
+        except ValueError as error:
+            raise ExecutionBlocked(
+                "MATERIAL_MISSING",
+                f"persisted online intel snapshot drifted: {error}",
+            ) from error
     material_checks: list[tuple[str, str]] = [
         ("harness", case.manifest["harness"]),
         ("build_recipe", case.manifest["build_recipe"]),
         ("dependencies", case.manifest["dependencies"]),
         ("source_vulnerable", case.manifest["versions"]["vulnerable"]),
         ("source_fixed", case.manifest["versions"]["fixed"]),
-        ("advisory", case.advisory["path"]),
         ("bundle", case.repository["bundle"]),
     ]
+    if intel_collection is None:
+        material_checks.append(("advisory", case.advisory["path"]))
     if isinstance(plan_inputs, Mapping):
         expected_digests["input_normal"] = plan_inputs.get("normal")
         expected_digests["input_candidate"] = plan_inputs.get("candidate")
@@ -3872,6 +3934,177 @@ def _replay_step(version: str, phase: str) -> str:
     return f"replay:{version}:{phase}"
 
 
+_ONLINE_INTEL_COLLECTION_KEYS = frozenset(
+    {
+        "snapshot_root",
+        "snapshot_path",
+        "record_path",
+        "record_digest",
+        "snapshot_digest",
+        "record",
+    }
+)
+
+
+def _load_and_verify_online_snapshot(
+    intel_collection: Any,
+    *,
+    case: CaseDefinition,
+    expected_snapshot_path: str,
+    expected_content_digest: str,
+) -> tuple[bytes, dict[str, Any]]:
+    """Read and integrity-verify an immutable online intel snapshot from SnapshotStore."""
+    if not isinstance(intel_collection, Mapping):
+        raise ValueError("intel_collection must be a JSON object")
+    missing = sorted(_ONLINE_INTEL_COLLECTION_KEYS - set(intel_collection))
+    if missing:
+        raise ValueError(
+            "intel_collection is missing field(s): " + ", ".join(missing)
+        )
+    snapshot_root_raw = jsonutil.require_text(
+        intel_collection["snapshot_root"], "intel_collection.snapshot_root"
+    )
+    snapshot_path = jsonutil.safe_relative_path(
+        intel_collection["snapshot_path"], "intel_collection.snapshot_path"
+    )
+    record_path = jsonutil.safe_relative_path(
+        intel_collection["record_path"], "intel_collection.record_path"
+    )
+    record_digest = jsonutil.require_digest(
+        intel_collection["record_digest"], "intel_collection.record_digest"
+    )
+    snapshot_digest = jsonutil.require_digest(
+        intel_collection["snapshot_digest"], "intel_collection.snapshot_digest"
+    )
+    record = intel_collection["record"]
+    if not isinstance(record, Mapping):
+        raise ValueError("intel_collection.record must be a JSON object")
+    if snapshot_path != expected_snapshot_path:
+        raise ValueError(
+            "intel_collection.snapshot_path does not match plan.intel.snapshot"
+        )
+    if snapshot_digest != expected_content_digest:
+        raise ValueError(
+            "intel_collection.snapshot_digest does not match plan.intel.content_digest"
+        )
+    root = Path(snapshot_root_raw).resolve()
+    source = IntelSource(
+        source_id=f"{case.case_id}/advisory",
+        case_id=case.case_id,
+        snapshot_path=snapshot_path,
+        snapshot_digest=snapshot_digest,
+        source_url=case.advisory["source_url"],
+        license=case.advisory["license"],
+        permitted_uses=tuple(case.advisory["permitted_uses"]),
+    )
+    loader = snapshot_loader(root)
+    body = loader(case.case_id, source)
+    if body is None:
+        raise ValueError(
+            f"persisted snapshot {snapshot_path!r} could not be read from SnapshotStore"
+        )
+    if jsonutil.digest_bytes(body) != expected_content_digest:
+        raise ValueError(
+            "persisted snapshot bytes do not match plan.intel.content_digest"
+        )
+    record_file = (root / record_path).resolve()
+    if root != record_file and root not in record_file.parents:
+        raise ValueError("intel_collection.record_path escaped snapshot_root")
+    try:
+        record_bytes = record_file.read_bytes()
+    except OSError as error:
+        raise ValueError(
+            f"persisted snapshot record {record_path!r} cannot be read: {error}"
+        ) from error
+    if jsonutil.digest_bytes(record_bytes) != record_digest:
+        raise ValueError("persisted snapshot record digest does not match record_digest")
+    try:
+        stored_record = jsonutil.loads_strict(record_bytes)
+    except ValueError as error:
+        raise ValueError(f"persisted snapshot record is invalid JSON: {error}") from error
+    if stored_record != dict(record):
+        raise ValueError(
+            "persisted snapshot record on disk disagrees with intel_collection.record"
+        )
+    return body, dict(stored_record)
+
+
+def _model_audit_for_context(context: ExecutionContext) -> dict[str, Any]:
+    """Return the validated 11-field model_audit document for this execution context.
+
+    Uses the persisted prepare-phase ``model_audit`` when present (online or
+    ``fallback_offline``); falls back to ``_offline_model_audit`` only when no
+    online model call was configured for this job.
+    """
+    persisted = getattr(context, "model_audit", None)
+    if persisted is None:
+        return _offline_model_audit(context)
+    try:
+        document = validate_model_audit_document(persisted)
+        return verify_model_audit_document(
+            document,
+            job_id=context.job_id_text,
+            report_model_audit=model_audit_summary(document),
+        )
+    except OutletError as error:
+        raise BundleError(
+            "EVIDENCE_INCOMPLETE",
+            f"the model_audit document could not be bound into this bundle: {error}",
+        ) from error
+
+
+def _intel_documents_for_context(
+    context: ExecutionContext,
+) -> tuple[IntelDocuments, dict[str, Any]]:
+    """Build the intel documents for this bundle (online SnapshotStore or offline pinned)."""
+    intel_collection = getattr(context, "intel_collection", None)
+    if intel_collection is None:
+        return _offline_intel_documents(context)
+    plan_intel = context.plan.get("intel")
+    if not isinstance(plan_intel, Mapping):
+        raise BundleError(
+            "EVIDENCE_INCOMPLETE",
+            "the frozen plan carries no intel summary to bind the snapshot to",
+        )
+    source = _intel_source_from_case(context.case)
+    try:
+        body, record = _load_and_verify_online_snapshot(
+            intel_collection,
+            case=context.case,
+            expected_snapshot_path=plan_intel["snapshot"],
+            expected_content_digest=plan_intel["content_digest"],
+        )
+        documents = build_intel_documents(
+            record,
+            body,
+            case_id=source.case_id,
+            source_id=source.source_id,
+            source_url=source.source_url,
+            snapshot_digest=plan_intel["content_digest"],
+            license=source.license,
+            permitted_uses=source.permitted_uses,
+        )
+        report_intel = {
+            "snapshot_digest": documents.snapshot["snapshot_digest"],
+            "license": documents.snapshot["license"],
+            "redirect_chain_digest": documents.snapshot["redirect_chain_digest"],
+        }
+        verify_intel_documents(
+            documents.snapshot,
+            documents.license_record,
+            case_id=context.case.case_id,
+            report_intel=report_intel,
+            plan_intel=plan_intel,
+        )
+    except (IntelEvidenceError, CaseConfigurationError, KeyError, ValueError) as error:
+        message = getattr(error, "message", str(error))
+        raise BundleError(
+            "EVIDENCE_INCOMPLETE",
+            f"the online intel documents could not be bound into this bundle: {message}",
+        ) from error
+    return documents, report_intel
+
+
 def _offline_model_audit(context: ExecutionContext) -> dict[str, Any]:
     """Build the offline model audit record this bundle archives (delta §8).
 
@@ -4117,14 +4350,14 @@ def _build_report(
             # own bundle. A blocked bundle carries neither the file nor the
             # summary.
             report["model_audit"] = model_audit_summary(
-                _offline_model_audit(context)
+                _model_audit_for_context(context)
             )
             # Delta §8: report.intel is the closed three-field summary of the
             # intel/snapshot.json archived next to this report. The same
-            # offline construction feeds both, so a report may not describe
-            # another snapshot than the one in its own bundle. A blocked
-            # bundle carries neither the documents nor the summary.
-            report["intel"] = _offline_intel_documents(context)[1]
+            # construction (online SnapshotStore or offline pinned) feeds both,
+            # so a report may not describe another snapshot than the one in its
+            # own bundle. A blocked bundle carries neither documents nor summary.
+            report["intel"] = _intel_documents_for_context(context)[1]
     return report, render_report_markdown(report)
 
 
@@ -4567,19 +4800,15 @@ def _evidence_artifacts(
             # only), mirroring the admission gate above.
             artifacts["model/audit.json"] = (
                 "model_audit",
-                jsonutil.canonical_bytes(_offline_model_audit(context)) + b"\n",
+                jsonutil.canonical_bytes(_model_audit_for_context(context)) + b"\n",
             )
-            # Delta §8: an execution or campaign bundle archives the case
-            # registry's intel documents under the fixed intel_snapshot /
-            # license_record roles - the snapshot is the advisory bytes the
-            # case pins (read through the registry's digest check) and the
-            # license is the grant the registry recorded; the offline fixed
-            # snapshot records no collection, so its collection fields stay
-            # null. The documents are re-verified against report.intel and
-            # the frozen plan's intel before they enter the archive, so a
-            # bundle cannot carry intel its plan does not anchor. A blocked
-            # bundle carries neither document, mirroring the audit gate above.
-            documents, _ = _offline_intel_documents(context)
+            # Delta §8: an execution or campaign bundle archives the intel
+            # documents under the fixed intel_snapshot / license_record roles -
+            # either the online SnapshotStore collection (with all 4 collection
+            # fields populated) or the case's pinned offline bytes (4 collection
+            # fields null). Re-verified against report.intel and plan.intel
+            # before archiving. A blocked bundle carries neither document.
+            documents, _ = _intel_documents_for_context(context)
             artifacts["intel/snapshot.json"] = (
                 "intel_snapshot",
                 jsonutil.canonical_bytes(documents.snapshot) + b"\n",
