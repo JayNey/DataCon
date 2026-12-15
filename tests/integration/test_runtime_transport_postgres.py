@@ -155,6 +155,18 @@ def test_v2_worker_online_model_and_intel_end_to_end_with_postgres(
         )
 
     monkeypatch.setattr(execution, "DockerSandbox", _sandbox_factory)
+    # First poll after human approval synchronizes READY (workflow_synced=true);
+    # the next poll claims READY -> RUNNING and executes the six replays.
+    synchronized = workflow.run_worker(
+        isolated_database.dsn,
+        once=True,
+        case_root=str(FIXTURE_CASES),
+        run_root=str(run_root),
+        transport_config=RuntimeTransportConfig.offline(),
+    )
+    assert synchronized["state"] == "READY"
+    assert synchronized["workflow"] == "synchronized"
+
     executed = workflow.run_worker(
         isolated_database.dsn,
         once=True,
