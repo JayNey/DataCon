@@ -2,7 +2,7 @@
 
 DataCon 是面向授权实验环境的 CVE 复现平台项目。它的目标是让团队在隔离环境中对照运行缺陷版与修复版，并用可离线校验的证据包复核结论。
 
-**项目状态**：MVP 任务 T01–T08 已全部合入 `main`。当前提供本地 CLI 的任务提交、查询、Supervisor 计划生成、人工审核与恢复，PostgreSQL 业务记录与 LangGraph 持久化检查点，离线情报 / Git / Tree-sitter 分析，一次性 Linux Docker 隔离构建与 ASan 回放，六次回放判定、可离线校验的证据包、合成案例端到端 CI、PR 镜像构建门禁以及候选发布清单 / 推广 / 回滚状态机。B03 公开案例已完成授权 lab 的真实 calibration 并冻结 admission；仓库内的 `B03-admission.json` 记录真实 ASan 签名、expected exit/stdout 和 `plan_digest`，正式 6 回放验收已于 run `44712928866` 通过（`candidate_digest=sha256:c5b1f723...`，`verdict=REPRODUCED`，`replay_count=6`）。Step 4 的 ruff/mypy、Trivy CycloneDX SBOM、Tree-sitter 子进程、B03 promote 前置和 rollback 证据检查均已合入；真实 GitHub Actions 已完成 promote（run `44721383741`，active image `sha256:d1da5e8d...`）和 baseline rollback 演练（run `44744231383`，active image `sha256:00ce9342...`）。当前 `internal-lab` 的 active release 是 rollback 后的 baseline；如需恢复新版本，必须重新 build 产生新 candidate，不能重放 rollback 前的旧 approval。
+**项目状态**：MVP 任务 T01–T08 与 v0.2 任务 T09–T15 已全部合入 `main`。MVP 能力覆盖本地 CLI 的任务提交、查询、Supervisor 计划生成、人工审核与恢复，PostgreSQL 业务记录与 LangGraph 持久化检查点，离线情报 / Git / Tree-sitter 分析，一次性 Linux Docker 隔离构建与 ASan 回放，六次回放判定、可离线校验的证据包、合成案例端到端 CI、PR 镜像构建门禁以及候选发布清单 / 推广 / 回滚状态机。v0.2 在保持 v1 只读兼容的基础上，新增 family/campaign/round 身份与审核状态机、探索信封与 policy 自动准入、family 级预算账本、libFuzzer campaign 搜索与 validation 构建复用、BuildSpec 构建溯源、v2 证据包分派与 family 聚合导出、B04-H 冻结标注集与基线门禁，以及默认离线的 T14/T15 模型出口与在线情报传输接线；已在真实 PostgreSQL + 固定 Docker 工具链镜像上完成 fixed / guided 端到端验收（2026-12-01）并完成验收后加固（#83/#84/#85/#88/#92/#93，详见 [v0.2 规范 README §8](docs/spec/v0.2/README.md#8-验收与门禁)）。B03 公开案例已完成授权 lab 的真实 calibration 并冻结 admission；仓库内的 `B03-admission.json` 记录真实 ASan 签名、expected exit/stdout 和 `plan_digest`，正式 6 回放验收已于 run `44712928866` 通过（`candidate_digest=sha256:c5b1f723...`，`verdict=REPRODUCED`，`replay_count=6`）。Step 4 的 ruff/mypy、Trivy CycloneDX SBOM、Tree-sitter 子进程、B03 promote 前置和 rollback 证据检查均已合入；真实 GitHub Actions 已完成 promote（run `44721383741`，active image `sha256:d1da5e8d...`）和 baseline rollback 演练（run `44744231383`，active image `sha256:00ce9342...`）。当前 `internal-lab` 的 active release 仍是 rollback 后的 baseline（v0.2.0 尚未执行 `internal-lab` 正式 build / B03 / promote 推广闭环）；如需上线新版本，必须重新 build 产生新 candidate 并完成 B03 与 promote，不能重放 rollback 前的旧 approval。本轮仍留待后续版本的边界包括：发布 manifest 的 `contract_version` 固定为 `1` 且 release smoke / B03 继续走 v1 兼容路径（v2 发布 smoke 与发布世代迁移留待后续任务）；二进制目标、Ghidra、CodeQL、VM 执行后端、远端对象存储、B05 基准与工具链镜像 v2 默认切换均不在 v0.2 范围内。
 
 项目规范文档集（项目章程、PRD、SRS、系统设计、多 Agent 协作、接口契约、安全设计、MVP 规格、测试计划、任务清单、CI/CD 规范与 Agent 开发规则）随代码版本化于 [docs/spec/](docs/spec/)。该目录为 v0.1 设计稿快照，用于需求 / 验收追溯；实现状态以本 README 状态段、`tests/` 与代码为准，内容修订按独立 PR 逐项评审。
 
@@ -68,11 +68,11 @@ for migration in migrations/*.sql; do
 done
 ```
 
-本机有 `psql` 时也可以逐个执行 `psql -v ON_ERROR_STOP=1 "$DATACON_DATABASE_URL" -f "$migration"`。八个迁移都可重复执行，但任一语句失败会立即中止并返回非 0；`001`、`002` 只增量加列和表，不删除 T01/T02 的任务；`003` 在不丢数据的前提下把旧 `002` 的 `attempts` 唯一键升级为包含 `generation` 的形状；`004` 只把旧 binary 任务的 `workflow_synced` 回填为 `true`；`005` 只增加 `verdict`、`verdict_reason` 和证据归档字段及约束；`006` 只增加可为空的 `attempts.attempt_token` 与索引，旧任务保持有效且不会被复用为无 provenance 的 journal；`007` 先把违反“归档证据不变量”（`evidence_status = 'archived'` 但缺 `evidence_path` / `evidence_digest`，或非 `'archived'` 却残留 `verdict` / `verdict_reason` / `evidence_path` / `evidence_digest`）的旧行清理为 `evidence_status = 'failed'` 且相关列置空，再添加 `jobs_archived_evidence_check` 与 `jobs_failed_evidence_no_verdict_check` 约束；`008` 新增 `schema_migrations` 迁移账本、`release_state`（当前 active image / config / migration / evidence root）与只追加的 `release_events` 审计表；幂等键是 `WHERE action = 'promote'` 的 partial unique index `release_events_promote_unique_idx (environment, candidate_digest)`，它让重复 promote 不重复切换或重复写审计，同时允许对同一 baseline 多次 rollback。`release_events` 还记录 `bootstrap` 动作，持久化 baseline 的完整快照，避免首次 promote 覆盖 `release_state` 后无法回滚。`005` / `006` / `007` / `008` 在事务开头取 `pg_advisory_xact_lock(hashtext('datacon:migrations'))`，并发执行同一迁移会串行等待，不会因 `ADD CONSTRAINT` 竞态失败。
+本机有 `psql` 时也可以逐个执行 `psql -v ON_ERROR_STOP=1 "$DATACON_DATABASE_URL" -f "$migration"`。当前共十三个迁移（`001`–`013`），都可重复执行，但任一语句失败会立即中止并返回非 0；`001`、`002` 只增量加列和表，不删除 T01/T02 的任务；`003` 在不丢数据的前提下把旧 `002` 的 `attempts` 唯一键升级为包含 `generation` 的形状；`004` 只把旧 binary 任务的 `workflow_synced` 回填为 `true`；`005` 只增加 `verdict`、`verdict_reason` 和证据归档字段及约束；`006` 只增加可为空的 `attempts.attempt_token` 与索引，旧任务保持有效且不会被复用为无 provenance 的 journal；`007` 先把违反“归档证据不变量”（`evidence_status = 'archived'` 但缺 `evidence_path` / `evidence_digest`，或非 `'archived'` 却残留 `verdict` / `verdict_reason` / `evidence_path` / `evidence_digest`）的旧行清理为 `evidence_status = 'failed'` 且相关列置空，再添加 `jobs_archived_evidence_check` 与 `jobs_failed_evidence_no_verdict_check` 约束；`008` 新增 `schema_migrations` 迁移账本、`release_state`（当前 active image / config / migration / evidence root）与只追加的 `release_events` 审计表；幂等键是 `WHERE action = 'promote'` 的 partial unique index `release_events_promote_unique_idx (environment, candidate_digest)`，它让重复 promote 不重复切换或重复写审计，同时允许对同一 baseline 多次 rollback。`release_events` 还记录 `bootstrap` 动作，持久化 baseline 的完整快照，避免首次 promote 覆盖 `release_state` 后无法回滚。`009`（`009_b03_acceptance.sql`）新增 `b03_acceptance` 专用验收账本表，不改 `release_events` 的 CHECK；`010`（`010_v2_identity_review.sql`）为 `jobs` 增量添加 v2 身份列（`family_id`、`job_kind`、`parent_job_id`、`round_no`、`job_contract_version`）与 CHECK/唯一约束，并新增 `family_approvals`、`family_envelopes`、`admissions`、`budget_ledger`、`budget_charges` 表；`011`（`011_v2_identity_parent_guard.sql`）新增父身份触发器，强制非空 `parent_job_id` 必须指向 `job_contract_version=2 AND job_kind='family'`；`012`（`012_v2_parent_demotion_guard.sql`）新增父降级防护触发器，阻止仍有 child 的 family 被降级为 v1 或其他 `job_kind`；`013`（`013_v2_child_insert_parent_state_guard.sql`）收紧 `011` 的父守卫触发器，要求新增或重绑 child 时父 family 必须处于 `AGGREGATING` 状态。`005`–`013` 在事务开头均取 `pg_advisory_xact_lock(hashtext('datacon:migrations'))`，并发执行同一迁移会串行等待，不会因 `ADD CONSTRAINT` 或触发器替换竞态失败。
 
 迁移账本：推荐用 `PYTHONPATH=src python -m datacon.cli migrate --migrations-dir migrations`（安装后即 `datacon migrate`）应用迁移。它按文件名顺序执行 `migrations/*.sql`，并把每个文件的 `sha256` 写入 `schema_migrations`；重复执行时只补未记录的迁移，已记录文件的摘要发生变化会 fail closed。promote 会在切换前要求目标库账本与候选 manifest 的 `migrations` 文件名和摘要完全一致；rollback 还会检查目标版本之后跨越的迁移是否都在 `release.ROLLBACK_COMPATIBLE_MIGRATIONS` 的显式前向兼容边界内，否则拒绝回滚，避免 `release_state.migration_version` 对真实 schema 撒谎。若数据库是由旧流程直接执行 SQL（没有账本），先运行一次 `datacon migrate` 补齐（迁移本身均可重复执行）。
 
-基线发布：新环境必须先写入 baseline，否则 promote 会拒绝。使用 `datacon release bootstrap --image-id sha256:<64-hex> --migration-version 009_b03_acceptance.sql --evidence-root "$DATACON_EVIDENCE_ROOT" [--config '<json>']`；它会原子地写 `release_state` 与一条 `bootstrap` 审计事件，重复执行相同基线是幂等的，冲突基线会 fail closed。`release_state` 是控制面发布账本，只被 promote / rollback / smoke 消费，不驱动 `worker` 选择镜像；worker 仍从 `DATACON_RUN_ROOT` / 部署配置读取运行时镜像，部署入口应把同一 image id 与 `release_state` 对齐。
+基线发布：新环境必须先写入 baseline，否则 promote 会拒绝。使用 `datacon release bootstrap --image-id sha256:<64-hex> --migration-version 013_v2_child_insert_parent_state_guard.sql --evidence-root "$DATACON_EVIDENCE_ROOT" [--config '<json>']`；它会原子地写 `release_state` 与一条 `bootstrap` 审计事件，重复执行相同基线是幂等的，冲突基线会 fail closed。`release_state` 是控制面发布账本，只被 promote / rollback / smoke 消费，不驱动 `worker` 选择镜像；worker 仍从 `DATACON_RUN_ROOT` / 部署配置读取运行时镜像，部署入口应把同一 image id 与 `release_state` 对齐。
 
 发布说明（迁移锁）：`002` 的 `CREATE INDEX` 会短暂阻塞写入，`003` 的 `ADD CONSTRAINT ... UNIQUE` 需要扫描并重写 `attempts` 的索引，在大型表上会持有强锁。对已有大量数据的部署应在维护窗口执行，或先评估“`CREATE UNIQUE INDEX CONCURRENTLY` + 以现有唯一索引挂接约束”的方案；`CONCURRENTLY` 不能在事务块内运行，也不能与当前按文件整段执行的迁移脚本混用。本仓库的合成数据集很小，不在迁移中自动切换，以免改变可审计的建表顺序。
 
@@ -121,11 +121,13 @@ v0.2 的 family 流程（`schema_version: 2` 请求，fixed 与 guided 两种模
 
 | 命令 | 行为 |
 | --- | --- |
-| `datacon submit --request request.json` | 校验并提交，输出 `job_id` 和初始 `state` |
-| `datacon status JOB_ID` | 输出状态、阶段、`pending_plan`、`review_state`、原因码、错误和证据引用 |
-| `datacon review JOB_ID --plan-digest DIGEST --decision approve\|reject` | 以当前操作者身份写入决议；同一决议幂等，冲突决议返回错误 |
+| `datacon submit --request request.json` | 校验并提交（支持 `schema_version: 1` 与 v2 `schema_version: 2` 请求），输出 `job_id` 和初始 `state` |
+| `datacon status JOB_ID` | 输出状态、阶段、`pending_plan`、`review_state`、原因码、错误和证据引用（v2 family 额外包含 `campaign`、`rounds` 与含 fuzz 字段的 `budget`） |
+| `datacon propose-envelope FAMILY_ID --request envelope.json` | 为 v2 family 提交变更后的探索信封供人工重批，写入 `family_envelopes` 待审记录与 24 小时审核时限 |
+| `datacon review JOB_ID --plan-digest DIGEST [--envelope-digest DIGEST] --decision approve\|reject` | 以当前操作者身份写入决议；v2 接收 family ID，首轮可省略 `--envelope-digest`，换信封重批必填；同一决议幂等，冲突决议返回错误 |
 | `datacon worker [--once] [--poll-seconds N] [--prepare-only]` | 领取队列 / 待审 / 已决任务，领取 `READY` 执行或恢复 `RUNNING` / `ARCHIVING`；重启后读取持久化记录。`--prepare-only` 只同步工作流，不执行目标 |
-| `datacon export JOB_ID --out DIR` | 校验并复制已归档证据包；不覆盖非空目录 |
+| `datacon export JOB_ID --out DIR` | 校验并复制单任务已归档证据包；不覆盖非空目录 |
+| `datacon export --family FAMILY_ID --out DIR` | 聚合导出 v2 family 索引（`family.json`）、`campaign` 与各轮独立证据包（与 `JOB_ID` 互斥），不重写单轮清单 |
 | `datacon verify-bundle DIR [--expected-digest SHA256]` | 离线校验清单、文件摘要、路径与符号链接；不访问数据库或网络 |
 | `datacon migrate [--migrations-dir DIR]` | 按文件名顺序应用 SQL 迁移并写入 `schema_migrations` 账本；已记录迁移摘要变化会 fail closed |
 | `datacon release slots [--environment internal-lab]` | 从 PostgreSQL 读取真实 active slots 与当前 active release（仅支持单一控制面环境 `internal-lab`，其他值 fail closed）；推广 workflow 不再由调用方手填这两个值 |
@@ -321,7 +323,7 @@ T05/T06 的真实 Linux 门禁是 `-m docker`：使用固定 clang 镜像、真�
 
 ```text
 src/datacon/
-  cli.py                submit / status / review / worker / export / verify-bundle
+  cli.py                submit / status / propose-envelope / review / worker / export / verify-bundle / migrate / release
   contracts.py          请求、分析与计划契约
   cases.py              本地案例注册表与材料校验
   store.py              提交与状态查询入口
@@ -340,7 +342,7 @@ src/datacon/
   tools/sandbox.py      一次性 Docker 隔离探针、构建与回放
   data/cases/           wheel 默认案例注册表与合成材料
   data/seccomp/         固定 seccomp profile（计划记录其 canonical 摘要）
-migrations/             001 任务表、002 工作流增量、003 attempts 代次键升级、004 旧 binary 回填、005 判定 / 证据、006 journal provenance token、007 归档证据不变量修复与 CHECK、008 发布状态 / 审计事件 / 迁移账本
+migrations/             001–008（任务表 / 工作流 / attempts 代次 / binary 回填 / 判定与证据 / journal provenance / 归档不变量 / 发布账本）、009 B03 验收账本、010–013（v2 身份与审核 / 父身份守卫 / 父降级防护 / child 插入父状态守卫）
 examples/               示例请求
 docs/spec/              项目规范文档集（章程 / PRD / SRS / 架构 / 多 Agent / 接口 / 安全 / MVP / 测试 / 任务 / CI/CD / Agent 规则）
 tests/contract/         请求、计划、Agent、分析、判定、证据、沙箱策略、wheel、CI 门禁、B04、发布与 B03
@@ -383,7 +385,7 @@ BASELINE_ID="$(docker image inspect datacon-control-plane:baseline --format '{{.
 mkdir -p "$DATACON_IMAGE_ARCHIVE_DIR" && chmod 0755 "$DATACON_IMAGE_ARCHIVE_DIR"
 docker save -o "$DATACON_IMAGE_ARCHIVE_DIR/${BASELINE_ID#sha256:}.tar" "$BASELINE_ID"
 PYTHONPATH=src python -m datacon.cli release bootstrap \
-  --image-id "$BASELINE_ID" --migration-version 009_b03_acceptance.sql \
+  --image-id "$BASELINE_ID" --migration-version 013_v2_child_insert_parent_state_guard.sql \
   --evidence-root "$DATACON_EVIDENCE_ROOT" --config '{"policy_version":"1"}'
 
 # 1. 在 main 或 v* tag 上构建候选，记录 run id 与 manifest digest

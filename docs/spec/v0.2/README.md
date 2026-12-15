@@ -277,3 +277,11 @@ datacon verify-bundle ./family-export/rounds/1              # guided 还要复�
 - 给回放 `stderr.log` 追加 1 字节，报 `DIGEST_MISMATCH`。
 
 guided 共跑了 6 次，其中 5 次 `COMPLETED`/`REPRODUCED`。第 1 次（`d32e3b3b…`）的 fuzz 容器报告了 1 个 crash（`DATACON_FUZZ_RESULT code=86 crashes=1`），但取回的 `/work/crash-0` 与报告的大小或 sha256 不符（`capture_error`），campaign 以 `FAILED`/`RUN_INCOMPLETE` 失败关闭，family 随之终止，没有产出伪造的包。根因（2026-12-02 定位）：`docker start -a` 返回时容器有时仍处于 `created`，sandbox 的产物等待循环把 `Running=False` 当成“已停止”，在 runner 产出文件之前就复制并放行。3 路并发下 24 次真实 campaign 失败 7 次；修复后同条件 24 次全过。修复与回归测试见 `test_artifact_wait_keeps_polling_while_the_container_is_still_created`。日志里的 `chmod -R u+w /work failed` 每次构建都会出现，与此无关（属于 #81 的 runner 噪声）。
+
+验收后关键收尾合入（均已进入 `main`）：
+- `#83`：修复 `docker start -a` 返回后容器短暂处于 `created` 状态的产物等待竞态（`test_artifact_wait_keeps_polling_while_the_container_is_still_created`）。
+- `#84`：shell 核对面（`shell-face.log`）独立记录配方命令与其输出，不再混入 runner 噪声（对应 #81）。
+- `#85`：构建阶段改为从钉定的 `git bundle` 导出完整源码树参与构建（对应 #80）。
+- `#88`：加固 T13 构建路径边界、CMake truthiness 解析与 `cc-shim` shell 合并处理（对应 #64）。
+- `#92`：落地 T14 B04-H 冻结标注集（`B04-H-annotations.json`）、三维分桶指标与三轮 >5pp 回归基线门禁。
+- `#93`：完成 T14/T15 在线模型出口与在线情报抓取的运行时传输适配层接线（`datacon.runtime_transport`，默认 100% 离线，显式配置下端到端落档并经 `verify_bundle` 校验）。
