@@ -47,16 +47,18 @@ WORKDIR /app
 # on the host side of this image, and it dragged in 71 linux-libc-dev findings.
 # `git` stays: the worker clones operator-provided local bare repositories.
 #
-# `zlib1g`, `libzstd1`, `libc6` and `libc-bin` are requested explicitly because
-# the pinned base digest predates their trixie-security updates (`zlib1g`
-# 1:1.3.dfsg+really1.3.1-1+deb13u1 for CVE-2026-85091 / gz_vacate heap overflow,
-# `libzstd1` 1.5.7+dfsg-1+deb13u1 for CVE-2026-124851, and `libc6`/`libc-bin`
-# 2.41-12+deb13u6 for CVE-2026-136270 / AT_SECURE OUTPUT_CHARSET). All four are
-# already installed, so this only upgrades them to the fixed copies from
-# trixie-security instead of waiving vulnerabilities that have upstream fixes.
+# `zlib1g`, `libzstd1`, `libc6`, `libc-bin`, `login.defs` and `passwd` are
+# requested explicitly because the pinned base digest predates their
+# trixie-security updates (`zlib1g` 1:1.3.dfsg+really1.3.1-1+deb13u1 for
+# CVE-2026-85091 / gz_vacate heap overflow, `libzstd1` 1.5.7+dfsg-1+deb13u1 for
+# CVE-2026-124851, `libc6`/`libc-bin` 2.41-12+deb13u6 for CVE-2026-136270 /
+# AT_SECURE OUTPUT_CHARSET, and `login.defs`/`passwd` 1:4.17.5-0+deb13u1 for
+# CVE-2026-150246 / shadow-utils --prefix symlink race). All six are already
+# installed, so this only upgrades them to the fixed copies from trixie-security
+# instead of waiving vulnerabilities that have upstream fixes.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates docker-cli git zlib1g libzstd1 libc6 libc-bin \
+        ca-certificates docker-cli git zlib1g libzstd1 libc6 libc-bin login.defs passwd \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/.venv /app/.venv
