@@ -2,7 +2,7 @@
 
 DataCon 是面向授权实验环境的 CVE 复现平台项目。它的目标是让团队在隔离环境中对照运行缺陷版与修复版，并用可离线校验的证据包复核结论。
 
-**项目状态**：MVP 任务 T01–T08 与 v0.2 任务 T09–T15 已全部合入 `main`。MVP 能力覆盖本地 CLI 的任务提交、查询、Supervisor 计划生成、人工审核与恢复，PostgreSQL 业务记录与 LangGraph 持久化检查点，离线情报 / Git / Tree-sitter 分析，一次性 Linux Docker 隔离构建与 ASan 回放，六次回放判定、可离线校验的证据包、合成案例端到端 CI、PR 镜像构建门禁以及候选发布清单 / 推广 / 回滚状态机。v0.2 在保持 v1 只读兼容的基础上，新增 family/campaign/round 身份与审核状态机、探索信封与 policy 自动准入、family 级预算账本、libFuzzer campaign 搜索与 validation 构建复用、BuildSpec 构建溯源、v2 证据包分派与 family 聚合导出、B04-H 冻结标注集与基线门禁，以及默认离线的 T14/T15 模型出口与在线情报传输接线；已在真实 PostgreSQL + 固定 Docker 工具链镜像上完成 fixed / guided 端到端验收（2026-12-01）并完成验收后加固（#83/#84/#85/#88/#92/#93，详见 [v0.2 规范 README §8](docs/spec/v0.2/README.md#8-验收与门禁)）。B03 公开案例已完成授权 lab 的真实 calibration 并冻结 admission；仓库内的 `B03-admission.json` 记录真实 ASan 签名、expected exit/stdout 和 `plan_digest`，正式 6 回放验收已于 run `44712928866` 通过（`candidate_digest=sha256:c5b1f723...`，`verdict=REPRODUCED`，`replay_count=6`）。Step 4 的 ruff/mypy、Trivy CycloneDX SBOM、Tree-sitter 子进程、B03 promote 前置和 rollback 证据检查均已合入；真实 GitHub Actions 已完成 promote（run `44721383741`，active image `sha256:d1da5e8d...`）和 baseline rollback 演练（run `44744231383`，active image `sha256:00ce9342...`）。当前 `internal-lab` 的 active release 仍是 rollback 后的 baseline（v0.2.0 尚未执行 `internal-lab` 正式 build / B03 / promote 推广闭环）；如需上线新版本，必须重新 build 产生新 candidate 并完成 B03 与 promote，不能重放 rollback 前的旧 approval。本轮仍留待后续版本的边界包括：发布 manifest 的 `contract_version` 固定为 `1` 且 release smoke / B03 继续走 v1 兼容路径（v2 发布 smoke 与发布世代迁移留待后续任务）；二进制目标、Ghidra、CodeQL、VM 执行后端、远端对象存储、B05 基准与工具链镜像 v2 默认切换均不在 v0.2 范围内。
+**项目状态**：MVP 任务 T01–T08 与 v0.2 任务 T09–T15 已全部合入 `main`，并已于 **2026-12-17** 正式发布 **`v0.2.0`**（tag `v0.2.0` → `ece27a8`）。MVP 能力覆盖本地 CLI 的任务提交、查询、Supervisor 计划生成、人工审核与恢复，PostgreSQL 业务记录与 LangGraph 持久化检查点，离线情报 / Git / Tree-sitter 分析，一次性 Linux Docker 隔离构建与 ASan 回放，六次回放判定、可离线校验的证据包、合成案例端到端 CI、PR 镜像构建门禁以及候选发布清单 / 推广 / 回滚状态机。v0.2 在保持 v1 只读兼容的基础上，新增 family/campaign/round 身份与审核状态机、探索信封与 policy 自动准入、family 级预算账本、libFuzzer campaign 搜索与 validation 构建复用、BuildSpec 构建溯源、v2 证据包分派与 family 聚合导出、B04-H 冻结标注集与基线门禁，以及默认离线的 T14/T15 模型出口与在线情报传输接线；已在真实 PostgreSQL + 固定 Docker 工具链镜像上完成 fixed / guided 端到端验收（2026-12-01）并完成验收后加固（#83/#84/#85/#88/#92/#93/#95，详见 [v0.2 规范 README §8](docs/spec/v0.2/README.md#8-验收与门禁)）。B03 公开案例已完成授权 lab 的真实 calibration 并冻结 admission；仓库内的 `B03-admission.json` 记录真实 ASan 签名、expected exit/stdout 和 `plan_digest`。Step 4 的 ruff/mypy、Trivy CycloneDX SBOM、Tree-sitter 子进程、B03 promote 前置和 rollback 证据检查均已合入；`internal-lab` 已在真实 GitHub Actions 中完成 **v0.2.0** 完整发布闭环：候选构建（run `49970863422`，`manifest_digest=sha256:23d77dd9...`，`image_id=sha256:4afe70f3...`）、B03 6 回放验收（run `49984293773`，`verdict=REPRODUCED`，`replay_count=6`，`bundle_verified=true`）与正式推广（run `49987511880`，`status=promoted`，`migration_version=013_v2_child_insert_parent_state_guard.sql`，当前 `internal-lab` active image 为 `sha256:4afe70f3...`；此前 2026-11-20 的 MVP promote / baseline rollback 演练记录见文末）。本轮仍留待后续版本（v0.3+）的边界包括：发布 manifest 的 `contract_version` 固定为 `1` 且 release smoke / B03 继续走 v1 兼容路径（v2 发布 smoke 与发布世代迁移留待后续任务）；二进制目标、Ghidra、CodeQL、VM 执行后端、远端对象存储、B05 基准与工具链镜像 v2 默认切换均不在 v0.2 范围内。
 
 项目规范文档集（项目章程、PRD、SRS、系统设计、多 Agent 协作、接口契约、安全设计、MVP 规格、测试计划、任务清单、CI/CD 规范与 Agent 开发规则）随代码版本化于 [docs/spec/](docs/spec/)。该目录为 v0.1 设计稿快照，用于需求 / 验收追溯；实现状态以本 README 状态段、`tests/` 与代码为准，内容修订按独立 PR 逐项评审。
 
@@ -407,9 +407,19 @@ gh workflow run release.yml --ref main -f action=rollback -f target_digest=sha25
 gh workflow run release.yml --ref main -f action=build -f run_b03=true -f artifact_run_id=<release-yml-success-run-id>
 ```
 
-`release.yml` 已于 2026-11-20 在真实 GitHub Actions 中完成 build、B03、promote 与 baseline rollback；后续每次发布仍应保留 run id、manifest digest 与 rollback-result 作为验证依据。
+`release.yml` 已在真实 GitHub Actions 中完成 2026-11-20 的 MVP 发布/回滚演练与 2026-12-17 的 `v0.2.0` 正式推广闭环；后续每次发布仍应保留 run id、manifest digest 与 rollback-result 作为验证依据。
 
-### 发布验收记录（2026-11-20）
+### 发布验收记录
+
+#### `v0.2.0` 正式发布（2026-12-17，tag `v0.2.0` → `ece27a8`）
+
+| 阶段 | run | 结果 |
+|---|---|---|
+| build | `49970863422` | success；CycloneDX SBOM 含 119 个 `pkg:deb/` 与 49 个 `pkg:pypi/`；Trivy `77 findings, blocked=0`；candidate `sha256:23d77dd9...`；image `sha256:4afe70f3...` |
+| B03 | `49984293773` | `status=passed`；`verdict=REPRODUCED`；`replay_count=6`；`bundle_verified=true`；`b03_manifest_digest=sha256:815b159d...` |
+| promote | `49987511880` | `status=promoted`；`migration_version=013_v2_child_insert_parent_state_guard.sql`；active image `sha256:4afe70f3...`（由 baseline `sha256:00ce9342...` 切换） |
+
+#### 历史演练记录（2026-11-20，MVP + baseline rollback 演练）
 
 | 阶段 | run | 结果 |
 |---|---|---|
@@ -418,7 +428,7 @@ gh workflow run release.yml --ref main -f action=build -f run_b03=true -f artifa
 | promote | `44721383741` | `status=promoted`；active image `sha256:d1da5e8d...` |
 | rollback | `44744231383` | `status=rolled_back`；active image `sha256:00ce9342...` |
 
-回滚演练后 `release_state` 停在 baseline。若要再次上线同一源码的新版本，需要重新 build 生成新的 candidate digest，并重新完成 B03 与 promote；`promote_and_smoke` 会拒绝 rollback 前旧 approval 的 stale 重放。
+每次发布均需生成新的 candidate digest 并完成对应的 B03 与新鲜审批；`promote_and_smoke` 会拒绝旧 approval 或 rollback 前审批的 stale 重放。
 
 ## 开发方式
 
