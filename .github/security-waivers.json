@@ -887,5 +887,19 @@
     "impact": "CVE-2026-137992 is a denial of service in expat when a document declares the same XML attribute repeatedly. libexpat1 is not in the base image; it arrives only as a dependency of git, whose sole expat consumers are the WebDAV push and IMAP helpers (git-http-push, git-imap-send). The worker runs git only through fixed `init --bare`, `fetch <local bundle>`, `rev-parse`, `cat-file`, `ls-tree` and `diff` templates, never a remote transport, so no XML reaches libexpat1. Python's pyexpat in this image is linked against its own bundled expat, not libexpat1, and the only XML the repository parses is the JUnit report of its own CI run. The Debian 13 advisory data lists no fixed version yet; this waiver is removed once trixie-security ships one, in the same review as the base digest refresh.",
     "owner": "platform-security",
     "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-91094",
+    "scope": "package:dpkg",
+    "impact": "CVE-2026-91094 is a directory traversal in dpkg when unpacking 3.0 (quilt) Debian source packages whose .pc directory contains attacker-controlled symlinks. The control-plane image runs as unprivileged user 65534:65534, ships no dpkg-dev toolchain, and never unpacks Debian source packages or invokes dpkg at runtime. Debian 13 (trixie) tracks dpkg 1.22.22 as <no-dsa> with no fixed package published yet; this waiver is removed once trixie ships a fixed dpkg, in the same review as the base digest refresh.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-119586",
+    "scope": "package:libsqlite3-0",
+    "impact": "CVE-2026-119586 is a command injection in the sqlite3 CLI .recover command when untrusted sqlite_schema.sql payloads embed dot-commands such as .shell or .system. The control-plane image carries only the libsqlite3-0 shared library (for Python's sqlite3 stdlib), not the sqlite3 CLI binary; furthermore, DataCon's production journal is PostgreSQL and the control plane never opens SQLite databases or runs .recover. Debian 13 (trixie) has no fixed package published yet; this waiver is removed once trixie-security ships one, in the same review as the base digest refresh.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
   }
 ]
