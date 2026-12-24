@@ -81,6 +81,59 @@ def test_req_scope_accepts_v2_reference_in_tests_notes(tmp_path):
     assert ci_gates.check_req_tc_consistency([note], root=tmp_path) == []
 
 
+def test_req_scope_rejects_v3_reference_in_v01_spec_root(tmp_path):
+    spec_root = tmp_path / "docs" / "spec"
+    spec_root.mkdir(parents=True)
+    doc = spec_root / "srs.md"
+    doc.write_text("Covers REQ-17.\n", encoding="utf-8")
+
+    errors = ci_gates.check_req_tc_consistency([doc], root=tmp_path)
+
+    assert any("REQ-17" in error for error in errors)
+
+
+def test_req_scope_rejects_v3_reference_in_v02_spec(tmp_path):
+    spec_v02 = tmp_path / "docs" / "spec" / "v0.2"
+    spec_v02.mkdir(parents=True)
+    doc = spec_v02 / "srs-delta.md"
+    doc.write_text("Covers REQ-17 and TC-22.\n", encoding="utf-8")
+
+    errors = ci_gates.check_req_tc_consistency([doc], root=tmp_path)
+
+    assert any("REQ-17" in error for error in errors)
+    assert any("TC-22" in error for error in errors)
+
+
+def test_req_scope_accepts_v3_reference_under_v03_spec(tmp_path):
+    spec_v03 = tmp_path / "docs" / "spec" / "v0.3"
+    spec_v03.mkdir(parents=True)
+    doc = spec_v03 / "srs-delta.md"
+    doc.write_text("Covers REQ-17 and TC-22.\n", encoding="utf-8")
+
+    assert ci_gates.check_req_tc_consistency([doc], root=tmp_path) == []
+
+
+def test_req_scope_rejects_unknown_reference_under_v03_spec(tmp_path):
+    spec_v03 = tmp_path / "docs" / "spec" / "v0.3"
+    spec_v03.mkdir(parents=True)
+    doc = spec_v03 / "srs-delta.md"
+    doc.write_text("Unknown REQ-23 and TC-99.\n", encoding="utf-8")
+
+    errors = ci_gates.check_req_tc_consistency([doc], root=tmp_path)
+
+    assert any("REQ-23" in error for error in errors)
+    assert any("TC-99" in error for error in errors)
+
+
+def test_req_scope_accepts_v3_reference_in_tests_notes(tmp_path):
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    note = tests_dir / "notes.md"
+    note.write_text("Plans REQ-22 and TC-22 coverage.\n", encoding="utf-8")
+
+    assert ci_gates.check_req_tc_consistency([note], root=tmp_path) == []
+
+
 def _workflow(tmp_path: Path, body: str) -> Path:
     path = tmp_path / "workflow.yml"
     path.write_text(body, encoding="utf-8")
