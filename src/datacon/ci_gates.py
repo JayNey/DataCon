@@ -27,6 +27,8 @@ _V01_REQS = frozenset(f"REQ-{i:02d}" for i in range(1, 11))
 _V01_TCS = frozenset(f"TC-{i:02d}" for i in range(1, 11))
 _V02_REQS = frozenset(f"REQ-{i:02d}" for i in range(1, 17))
 _V02_TCS = frozenset(f"TC-{i:02d}" for i in range(1, 17))
+_V03_REQS = frozenset(f"REQ-{i:02d}" for i in range(1, 23))
+_V03_TCS = frozenset(f"TC-{i:02d}" for i in range(1, 23))
 # Backwards-compatible aliases for the historical, unscoped v0.1 gate scope.
 VALID_REQS = _V01_REQS
 VALID_TCS = _V01_TCS
@@ -171,21 +173,24 @@ def _reference_scope(
 
     With no ``root`` the checker keeps the historical v0.1 scope (01..10).
     With a ``root`` the scope follows the file's location so the frozen v0.1
-    spec cannot cite v0.2 requirements while the v0.2 delta and the wider
-    repository notes can. Unknown or out-of-root files use the union scope.
+    spec (01..10) and frozen v0.2 spec (01..16) cannot cite newer requirements
+    while the v0.3 delta and the wider repository notes can (01..22). Unknown
+    or out-of-root files use the union scope.
     """
     if root is None:
         return VALID_REQS, VALID_TCS
     try:
         relative = path.resolve().relative_to(root.resolve())
     except ValueError:
-        return _V02_REQS, _V02_TCS
+        return _V03_REQS, _V03_TCS
     parts = relative.parts
+    if parts[:3] == ("docs", "spec", "v0.3"):
+        return _V03_REQS, _V03_TCS
     if parts[:3] == ("docs", "spec", "v0.2"):
         return _V02_REQS, _V02_TCS
     if len(parts) == 3 and parts[:2] == ("docs", "spec"):
         return _V01_REQS, _V01_TCS
-    return _V02_REQS, _V02_TCS
+    return _V03_REQS, _V03_TCS
 
 
 def check_req_tc_consistency(
@@ -193,10 +198,11 @@ def check_req_tc_consistency(
 ) -> list[str]:
     """Verify REQ-XX and TC-XX references stay inside the file's scope.
 
-    ``docs/spec/v0.2/`` may cite REQ/TC 01..16, the frozen v0.1 files at the
-    root of ``docs/spec/`` may cite only 01..10, and every other Markdown file
-    (root README, test notes, other docs) may cite the union 01..16. Callers
-    without a repository root retain the historical 01..10 behaviour.
+    ``docs/spec/v0.3/`` may cite REQ/TC 01..22, ``docs/spec/v0.2/`` may cite
+    only 01..16, the frozen v0.1 files at the root of ``docs/spec/`` may cite
+    only 01..10, and every other Markdown file (root README, test notes, other
+    docs) may cite the union 01..22. Callers without a repository root retain
+    the historical 01..10 behaviour.
     """
     errors: list[str] = []
     for path in files:
