@@ -929,5 +929,89 @@
     "impact": "CVE-2026-137717 is a KDC denial of service via stack exhaustion from many padata elements in an AS-REQ. libkrb5support0 is only loaded when libkrb5 initializes, which never happens in this image (no KDC, keytab, ccache or realm; local git bundles only), and the flaw is in KDC request handling. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
     "owner": "platform-security",
     "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-146838",
+    "scope": "package:libc6",
+    "impact": "CVE-2026-146838 is a buffer overflow in glibc wcrtomb/wcsrtombs caused by MB_CUR_MAX being set to 1 for the CP1255 charset. The control-plane image runs strictly under the default C/C.UTF-8 locale, ships no CP1255 locale data, and processes UTF-8 JSON and local git artifacts only, so the CP1255 character conversion path is unreachable. Debian 13 (trixie) has no fixed glibc package yet (2.41-12+deb13u6 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-146838",
+    "scope": "package:libc-bin",
+    "impact": "CVE-2026-146838 is a buffer overflow in glibc wcrtomb/wcsrtombs caused by MB_CUR_MAX being set to 1 for the CP1255 charset. The control-plane image runs strictly under the default C/C.UTF-8 locale, ships no CP1255 locale data, and never invokes glibc iconv/locale helpers with CP1255. Debian 13 (trixie) has no fixed glibc package yet (2.41-12+deb13u6 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144713",
+    "scope": "package:libgssapi-krb5-2",
+    "impact": "CVE-2026-144713 is improper auth_to_local principal matching requiring an attacker-controlled Kerberos realm connected to a local realm. libgssapi-krb5-2 is only pulled in via libcurl's Negotiate support; this image runs no KDC, has no keytab or krb5.conf realm, and runs git only on local bundle paths, so no Kerberos authentication occurs. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144715",
+    "scope": "package:libgssapi-krb5-2",
+    "impact": "CVE-2026-144715 is an integer/buffer overflow in kadmind handling authenticated kadmin set-key requests. libgssapi-krb5-2 is only pulled in via libcurl's Negotiate support; this image runs no kadmind or KDC and never performs Kerberos exchanges. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144713",
+    "scope": "package:libk5crypto3",
+    "impact": "CVE-2026-144713 is improper auth_to_local principal matching requiring an attacker-controlled Kerberos realm connected to a local realm. libk5crypto3 is a transitive dependency of libkrb5-3 via libcurl; this image has no KDC, keytab, ccache or krb5.conf realm and never initializes Kerberos. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144715",
+    "scope": "package:libk5crypto3",
+    "impact": "CVE-2026-144715 is an integer/buffer overflow in kadmind handling authenticated kadmin set-key requests. libk5crypto3 is a transitive dependency of libkrb5-3 via libcurl; this image runs no kadmind or KDC and never initializes Kerberos. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144713",
+    "scope": "package:libkrb5-3",
+    "impact": "CVE-2026-144713 is improper auth_to_local principal matching requiring an attacker-controlled Kerberos realm connected to a local realm. This image has no KDC, keytab, ccache or krb5.conf realm, and every git operation uses local bundle paths only, so Kerberos auth_to_local is unreachable. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144715",
+    "scope": "package:libkrb5-3",
+    "impact": "CVE-2026-144715 is an integer/buffer overflow in kadmind handling authenticated kadmin set-key requests. This image runs no kadmind or KDC and never performs Kerberos exchanges. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144713",
+    "scope": "package:libkrb5support0",
+    "impact": "CVE-2026-144713 is improper auth_to_local principal matching requiring an attacker-controlled Kerberos realm connected to a local realm. libkrb5support0 is only loaded when libkrb5 initializes, which never happens in this image (no KDC, keytab, ccache or realm; local git bundles only). Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-144715",
+    "scope": "package:libkrb5support0",
+    "impact": "CVE-2026-144715 is an integer/buffer overflow in kadmind handling authenticated kadmin set-key requests. libkrb5support0 is only loaded when libkrb5 initializes, and this image runs no kadmind or KDC. Debian 13 (trixie) has no fixed krb5 package yet (1.21.3-5+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-154739",
+    "scope": "package:libsqlite3-0",
+    "impact": "CVE-2026-154739 is a heap buffer overflow in SQLite FTS5 fts5ExprNearIsMatch() requiring SQL execution against an FTS5 table with pgsz=65536 and a NEAR query. DataCon's production journal is PostgreSQL, and the control plane never opens a SQLite database or builds FTS5 tables (libsqlite3-0 is present only for Python's stdlib sqlite3 module). Debian 13 (trixie) has no fixed sqlite3 package yet (3.46.1-7+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
+  },
+  {
+    "id": "CVE-2026-154740",
+    "scope": "package:libsqlite3-0",
+    "impact": "CVE-2026-154740 is a heap buffer overflow in SQLite FTS5 fts5MergePrefixLists() requiring a crafted FTS5 index and a prefix MATCH query. DataCon's production journal is PostgreSQL, and the control plane never opens a SQLite database or builds FTS5 tables (libsqlite3-0 is present only for Python's stdlib sqlite3 module). Debian 13 (trixie) has no fixed sqlite3 package yet (3.46.1-7+deb13u2 installed); this waiver is removed once trixie-security ships one.",
+    "owner": "platform-security",
+    "expires_at": "2027-02-15"
   }
 ]
