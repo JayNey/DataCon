@@ -14,7 +14,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "langgraph==1.2.24",
+    "langgraph==1.3.5",
     "langgraph-checkpoint-postgres==3.3.0",
     "psycopg[binary]>=3.3.10,<4",
     "tree-sitter==0.26.1",
