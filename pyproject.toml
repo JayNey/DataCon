@@ -31,7 +31,7 @@ dev = [
     "pytest>=8,<10",
     "pyyaml>=6.0.5,<7",
     "ruff==0.17.8",
-    "mypy==2.4.1",
+    "mypy==2.5.0",
 ]
 
 [tool.ruff]
