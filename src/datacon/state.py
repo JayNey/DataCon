@@ -41,8 +41,57 @@ ATTEMPT_STATUSES = frozenset({"started", "completed", "infra_error"})
 MAX_ATTEMPT_RESULT_BYTES = 512 * 1024
 
 
+SUPPORTED_JOB_CONTRACT_VERSIONS = (1, 2)
+UNSUPPORTED_CONTRACT_STATUS = "unsupported_contract_version"
+
+
 class StateError(RuntimeError):
     """A business-state operation is not allowed."""
+
+
+class UnsupportedContractVersion(StateError):
+    """The job row uses a contract version unsupported by this control plane."""
+
+
+def _is_supported_contract_version(
+    version: Any,
+    *,
+    allowed: tuple[int, ...] = SUPPORTED_JOB_CONTRACT_VERSIONS,
+) -> bool:
+    return type(version) is int and version in allowed
+
+
+def _require_supported_contract_version(
+    version: Any,
+    *,
+    allowed: tuple[int, ...] = SUPPORTED_JOB_CONTRACT_VERSIONS,
+    label: str = "job_contract_version",
+) -> int:
+    if not _is_supported_contract_version(version, allowed=allowed):
+        raise UnsupportedContractVersion(
+            f"unsupported {label}: {version!r}; "
+            f"supported versions are {allowed}"
+        )
+    return version
+
+
+def _unsupported_contract_status_payload(
+    row: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return a read-only view for rows using an unsupported contract version."""
+    return {
+        "job_id": str(row["job_id"]),
+        "state": row["state"],
+        "stage": row["stage"],
+        "job_contract_version": row["job_contract_version"],
+        "job_kind": row.get("job_kind"),
+        "family_id": (
+            str(row["family_id"]) if row.get("family_id") is not None else None
+        ),
+        "status": UNSUPPORTED_CONTRACT_STATUS,
+        "read_only": True,
+        "reason_code": row.get("reason_code"),
+    }
 
 
 class StaleGeneration(StateError):
@@ -198,6 +247,7 @@ def _locked_job(
     ).fetchone()
     if job is None:
         raise StateError("job does not exist")
+    _require_supported_contract_version(job["job_contract_version"])
     # Evaluate the clock only after the row lock has been acquired. A target
     # list evaluated alongside FOR UPDATE could otherwise capture the time
     # before the lock wait.
@@ -274,13 +324,15 @@ def prepare_deadline_passed(dsn: str, job_id: UUID, *, generation: int) -> bool:
     """
     with _connect(dsn) as connection:
         row = connection.execute(
-            "SELECT generation, (prepare_deadline_at IS NOT NULL "
+            "SELECT generation, job_contract_version, "
+            "(prepare_deadline_at IS NOT NULL "
             "AND prepare_deadline_at <= clock_timestamp()) AS passed "
             "FROM jobs WHERE job_id = %s",
             (job_id,),
         ).fetchone()
         if row is None:
             raise StateError("job does not exist")
+        _require_supported_contract_version(row["job_contract_version"])
         if row["generation"] != generation:
             raise StaleGeneration("execution generation is no longer current")
         return row["passed"]
@@ -310,8 +362,7 @@ def claim_next(
         raise StateError("worker_id must be non-empty")
     if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
         raise StateError("lease_seconds is invalid")
-    if job_contract_version not in (1, 2):
-        raise StateError("job_contract_version must be 1 or 2")
+    _require_supported_contract_version(job_contract_version)
     execution_clause = ""
     if execute:
         execution_clause = """
@@ -707,6 +758,7 @@ def freeze_plan(
         ).fetchone()
         if identity is None:
             raise StateError("job does not exist")
+        _require_supported_contract_version(identity["job_contract_version"])
         if identity["job_contract_version"] == 2:
             if identity.get("job_kind") not in ("campaign", "round"):
                 raise StateError(
@@ -1121,6 +1173,7 @@ def create_round_child(
         ).fetchone()
         if family is None:
             raise StateError("the family does not exist")
+        _require_supported_contract_version(family["job_contract_version"])
         if family["job_contract_version"] != 2 or family["job_kind"] != "family":
             raise StateError("family_id is not a v2 family")
         existing = connection.execute(
@@ -1277,6 +1330,8 @@ def check_round_derivation(
             "WHERE job_id = %s",
             (family_id,),
         ).fetchone()
+        if family is not None:
+            _require_supported_contract_version(family["job_contract_version"])
         if (
             family is None
             or family["job_contract_version"] != 2
@@ -1416,6 +1471,13 @@ def settle_archived_blocked_family(dsn: str, job_id: UUID) -> bool:
     is updated; it then leaves the D38 drain set. Idempotent.
     """
     with _connect(dsn) as connection:
+        probe = connection.execute(
+            "SELECT job_contract_version FROM jobs WHERE job_id = %s",
+            (job_id,),
+        ).fetchone()
+        if probe is None:
+            return False
+        _require_supported_contract_version(probe["job_contract_version"])
         updated = connection.execute(
             "UPDATE jobs SET workflow_synced = true, lease_owner = NULL, "
             "lease_expires_at = NULL, state_version = state_version + 1, "
@@ -1533,6 +1595,15 @@ def recover_uncharged_attempts(
         params = (job_filter_uuid,)
     query += "ORDER BY a.started_at"
     with _connect(dsn) as connection:
+        if job_filter_uuid is not None:
+            target = connection.execute(
+                "SELECT job_contract_version FROM jobs WHERE job_id = %s",
+                (job_filter_uuid,),
+            ).fetchone()
+            if target is not None:
+                _require_supported_contract_version(
+                    target["job_contract_version"]
+                )
         candidates = connection.execute(query, params).fetchall()
     charged = 0
     for candidate in candidates:
@@ -1819,11 +1890,13 @@ def block_round_child(
     with _connect(dsn) as connection:
         with connection.transaction():
             probe = connection.execute(
-                "SELECT family_id FROM jobs WHERE job_id = %s",
+                "SELECT family_id, job_contract_version FROM jobs "
+                "WHERE job_id = %s",
                 (job_id,),
             ).fetchone()
             if probe is None:
                 return False
+            _require_supported_contract_version(probe["job_contract_version"])
             # Lock order jobs(family) -> jobs(round) matches record_admission.
             if probe["family_id"] is not None:
                 connection.execute(
@@ -1964,12 +2037,14 @@ def record_blocked_evidence(
     """
     with _connect(dsn) as connection:
         job = connection.execute(
-            "SELECT state, reason_code, generation, evidence_status FROM jobs "
+            "SELECT state, reason_code, generation, evidence_status, "
+            "job_contract_version FROM jobs "
             "WHERE job_id = %s FOR UPDATE",
             (job_id,),
         ).fetchone()
         if job is None:
             return False
+        _require_supported_contract_version(job["job_contract_version"])
         if generation is None:
             generation = job["generation"]
         if (
@@ -2083,12 +2158,13 @@ def record_attempt(
             )
     with _connect(dsn) as connection:
         job = connection.execute(
-            "SELECT generation, lease_expires_at "
+            "SELECT generation, lease_expires_at, job_contract_version "
             "FROM jobs WHERE job_id = %s FOR UPDATE",
             (job_id,),
         ).fetchone()
         if job is None:
             return False
+        _require_supported_contract_version(job["job_contract_version"])
         # Read the clock after the lock so a blocked write cannot be judged
         # against the transaction start captured before the wait.
         db_now = connection.execute(
@@ -2159,12 +2235,13 @@ def close_abandoned_attempts(
     """
     with _connect(dsn) as connection:
         job = connection.execute(
-            "SELECT generation, lease_expires_at FROM jobs "
-            "WHERE job_id = %s FOR UPDATE",
+            "SELECT generation, lease_expires_at, job_contract_version "
+            "FROM jobs WHERE job_id = %s FOR UPDATE",
             (job_id,),
         ).fetchone()
         if job is None:
             return 0
+        _require_supported_contract_version(job["job_contract_version"])
         db_now = connection.execute(
             "SELECT clock_timestamp() AS db_now"
         ).fetchone()["db_now"]
@@ -2242,6 +2319,7 @@ def begin_execution(dsn: str, job_id: UUID, *, generation: int) -> bool:
         ).fetchone()
         if identity is None:
             raise StateError("job does not exist")
+        _require_supported_contract_version(identity["job_contract_version"])
         is_v2_child = (
             identity["job_contract_version"] == 2
             and identity["job_kind"] in ("campaign", "round")
@@ -2385,10 +2463,17 @@ def assert_archive_fence(dsn: str, job_id: UUID, *, generation: int) -> bool:
     refused unless this exact generation still owns an active lease.
     """
     with _connect(dsn) as connection:
+        target = connection.execute(
+            "SELECT job_contract_version FROM jobs WHERE job_id = %s",
+            (job_id,),
+        ).fetchone()
+        if target is not None:
+            _require_supported_contract_version(target["job_contract_version"])
         row = connection.execute(
             "UPDATE jobs SET lease_expires_at = GREATEST("
             "lease_expires_at, clock_timestamp() + interval '60 seconds') "
-            "WHERE job_id = %s AND generation = %s "
+            "WHERE job_id = %s AND job_contract_version IN (1, 2) "
+            "AND generation = %s "
             "AND state IN ('RUNNING', 'ARCHIVING') "
             "AND lease_expires_at IS NOT NULL "
             "AND lease_expires_at > clock_timestamp() RETURNING job_id",
@@ -2624,6 +2709,7 @@ def _complete_family_in_tx(
     ).fetchone()
     if job is None:
         raise StateError("family job does not exist")
+    _require_supported_contract_version(job["job_contract_version"])
     if job["job_kind"] != "family" or job["job_contract_version"] != 2:
         raise StateError("job is not a v2 family")
     if job["state"] == "COMPLETED":
@@ -2801,12 +2887,13 @@ def execution_attempts(
 def finalize_workflow(dsn: str, job_id: UUID, generation: int) -> bool:
     with _connect(dsn) as connection:
         job = connection.execute(
-            "SELECT generation, lease_expires_at "
+            "SELECT generation, lease_expires_at, job_contract_version "
             "FROM jobs WHERE job_id = %s FOR UPDATE",
             (job_id,),
         ).fetchone()
         if job is None:
             return False
+        _require_supported_contract_version(job["job_contract_version"])
         # The finalize write can also wait on the job row. Read the clock only
         # after the lock so a stale lease is judged against the actual time.
         db_now = connection.execute(
@@ -3198,6 +3285,7 @@ def propose_envelope(
         ).fetchone()
         if job is None:
             raise StateError("family does not exist")
+        _require_supported_contract_version(job["job_contract_version"])
         if job["job_kind"] != "family":
             raise StateError("target job is not a family")
         if job["job_contract_version"] != 2:
@@ -4218,6 +4306,7 @@ def record_admission(
             ).fetchone()
             if family is None:
                 raise StateError("admission family does not exist")
+            _require_supported_contract_version(family["job_contract_version"])
             if (
                 family["job_contract_version"] != 2
                 or family["job_kind"] != "family"
@@ -4231,6 +4320,9 @@ def record_admission(
             ).fetchone()
             if round_job is None:
                 raise StateError("admission round job does not exist")
+            _require_supported_contract_version(
+                round_job["job_contract_version"]
+            )
             if (
                 round_job["job_contract_version"] != 2
                 or round_job["job_kind"] != "round"
@@ -5255,6 +5347,7 @@ def _initialize_budget_ledger_in_tx(
     ).fetchone()
     if target is None:
         raise StateError("budget ledger family does not exist")
+    _require_supported_contract_version(target["job_contract_version"])
     if target["job_contract_version"] != 2 or target["job_kind"] != "family":
         raise StateError("budget ledger target must be a v2 family job")
 
@@ -5512,10 +5605,15 @@ def charge_step_budget(
             # its foreign keys, so acquiring FOR KEY SHARE before locking
             # budget_ledger FOR UPDATE prevents AB-BA deadlocks with
             # propose_envelope / record_review / record_admission.
-            connection.execute(
-                "SELECT 1 FROM jobs WHERE job_id = %s FOR KEY SHARE",
+            family_row = connection.execute(
+                "SELECT job_contract_version FROM jobs WHERE job_id = %s "
+                "FOR KEY SHARE",
                 (family_id,),
             ).fetchone()
+            if family_row is not None:
+                _require_supported_contract_version(
+                    family_row["job_contract_version"]
+                )
             job_row = connection.execute(
                 "SELECT job_id, job_contract_version, family_id, job_kind, "
                 "state, generation, lease_expires_at "
@@ -5524,6 +5622,9 @@ def charge_step_budget(
             ).fetchone()
             if job_row is None:
                 raise StateError("budget charge job does not exist")
+            _require_supported_contract_version(
+                job_row["job_contract_version"]
+            )
             if job_row["job_contract_version"] != 2:
                 raise StateError(
                     "budget charge job must be on the v2 job contract"
@@ -6275,6 +6376,7 @@ def record_review(
         ).fetchone()
         if job is None:
             return ReviewOutcome("job_not_found", message="job does not exist")
+        _require_supported_contract_version(job["job_contract_version"])
         # A v2 review is family-scoped: the target is the family row and the
         # envelope/approval ledger below is the only review record. A v2 child
         # is never a review entrypoint, so it still fails closed.
@@ -6550,6 +6652,7 @@ def expire_review(dsn: str, job_id: UUID, generation: int) -> bool:
         ).fetchone()
         if identity is None:
             return False
+        _require_supported_contract_version(identity["job_contract_version"])
         family_id: UUID | None = None
         family: dict[str, Any] | None = None
         if (
@@ -6581,7 +6684,10 @@ def expire_review(dsn: str, job_id: UUID, generation: int) -> bool:
             "FROM jobs WHERE job_id = %s FOR UPDATE",
             (job_id,),
         ).fetchone()
-        if job is None or job["state"] != "AWAITING_REVIEW":
+        if job is None:
+            return False
+        _require_supported_contract_version(job["job_contract_version"])
+        if job["state"] != "AWAITING_REVIEW":
             return False
         if job["generation"] != generation:
             raise StaleGeneration("execution generation is no longer current")
@@ -7137,6 +7243,8 @@ def _family_evidence_view(row: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _family_status(connection, row: Mapping[str, Any]) -> dict[str, Any]:
+    if not _is_supported_contract_version(row.get("job_contract_version")):
+        return _unsupported_contract_status_payload(row)
     family_id = row["job_id"]
     children = _family_children(connection, family_id)
     review_plan = _family_review_plan(connection, family_id)
@@ -7320,6 +7428,9 @@ def archive_family(
                 ).fetchone()
                 if job is None:
                     raise StateError("family job does not exist")
+                _require_supported_contract_version(
+                    job["job_contract_version"]
+                )
                 if (
                     job["job_kind"] != "family"
                     or job["job_contract_version"] != 2
@@ -7522,6 +7633,18 @@ def record_family_archive_failure(
     """
     try:
         with _connect(dsn) as connection:
+            family = connection.execute(
+                "SELECT job_contract_version, job_kind "
+                "FROM jobs WHERE job_id = %s",
+                (family_id,),
+            ).fetchone()
+            if family is None:
+                raise StateError("family job does not exist")
+            _require_supported_contract_version(
+                family["job_contract_version"], allowed=(2,)
+            )
+            if family["job_kind"] != "family":
+                raise StateError("job is not a v2 family")
             connection.execute(
                 "INSERT INTO audit_events "
                 "(job_id, stage, attempt_no, event_type, reason_code, detail, "
@@ -7539,6 +7662,8 @@ def record_family_archive_failure(
                     message,
                 ),
             )
+    except UnsupportedContractVersion:
+        raise
     except (StateError, psycopg.Error):
         # A failure record must never turn a retryable archive failure into a
         # worker crash.
@@ -7985,6 +8110,9 @@ def record_family_transition_decision(
             ).fetchone()
             if family is None:
                 raise StateError("family job does not exist")
+            _require_supported_contract_version(
+                family["job_contract_version"]
+            )
             if (
                 family["job_kind"] != "family"
                 or family["job_contract_version"] != 2
@@ -8063,6 +8191,7 @@ def family_export_sources(dsn: str, family_id: UUID) -> dict[str, Any]:
         ).fetchone()
         if job is None:
             raise StateError("family job does not exist")
+        _require_supported_contract_version(job["job_contract_version"])
         if job["job_kind"] != "family" or job["job_contract_version"] != 2:
             raise StateError("job is not a v2 family")
         if (
@@ -8118,7 +8247,7 @@ _STATUS_ROW_QUERY = """
             SELECT j.job_id, j.state, j.stage, j.reason_code, j.last_error,
                    j.verdict, j.verdict_reason, j.evidence_digest, j.evidence_path,
                    j.evidence_status, j.evidence_error,
-                   j.job_kind, j.family_id, j.request,
+                   j.job_contract_version, j.job_kind, j.family_id, j.request,
                    p.plan_digest, p.summary, p.plan, p.created_at AS plan_created_at,
                    r.decision, r.reviewer_id, r.plan_digest AS review_plan_digest,
                    r.decided_at
@@ -8135,6 +8264,8 @@ _HIDDEN_PLAN_SUMMARY_KEYS = frozenset(
 
 
 def _job_status_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    if not _is_supported_contract_version(row.get("job_contract_version")):
+        return _unsupported_contract_status_payload(row)
     pending_plan = None
     evidence_refs: list[str] = []
     if row["plan_digest"] is not None:
@@ -8223,11 +8354,17 @@ def status(dsn: str, job_id: UUID) -> dict[str, Any] | None:
     """
     with _connect(dsn) as connection:
         probe = connection.execute(
-            "SELECT job_kind FROM jobs WHERE job_id = %s", (job_id,)
+            "SELECT job_kind, job_contract_version FROM jobs WHERE job_id = %s",
+            (job_id,),
         ).fetchone()
         if probe is None:
             return None
-        if probe["job_kind"] != "family":
+        if (
+            probe["job_kind"] != "family"
+            or not _is_supported_contract_version(
+                probe["job_contract_version"]
+            )
+        ):
             row = connection.execute(_STATUS_ROW_QUERY, (job_id,)).fetchone()
             if row is None:
                 return None
@@ -8424,7 +8561,7 @@ def _validate_evidence_path_syntax(evidence_path: Any) -> None:
 _ACTIVE_SLOT_SQL = (
     "SELECT COUNT(*) AS active FROM jobs "
     "WHERE state = ANY(%s) "
-    "OR (job_contract_version = 2 AND ("
+    "OR (job_contract_version IS DISTINCT FROM 1 AND ("
     "state IN ('QUEUED', 'PREPARING', 'AWAITING_REVIEW', "
     "'READY', 'RUNNING', 'ARCHIVING') "
     "OR (state = 'BLOCKED' AND workflow_synced = false) "
@@ -8432,7 +8569,7 @@ _ACTIVE_SLOT_SQL = (
     "job_kind IS DISTINCT FROM 'family' "
     "OR NOT EXISTS (SELECT 1 FROM jobs child "
     "WHERE child.parent_job_id = jobs.job_id "
-    "AND child.job_contract_version = 2 "
+    "AND child.job_contract_version = jobs.job_contract_version "
     "AND (child.state IN ('QUEUED', 'PREPARING', 'AWAITING_REVIEW', "
     "'AGGREGATING', 'READY', 'RUNNING', 'ARCHIVING') "
     "OR (child.state = 'BLOCKED'"

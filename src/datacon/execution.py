@@ -201,6 +201,9 @@ class _ProvenanceCheckOutcome:
     error_detail: str = ""
 
 
+_require_supported_contract_version = state._require_supported_contract_version
+
+
 def _is_v2_context(context: Any) -> bool:
     """Return True when the job or frozen plan uses contract version 2."""
     job = getattr(context, "job", None)
@@ -1235,6 +1238,7 @@ def _load_context(
     job = state.load_job(dsn, job_id)
     if job is None:
         raise ExecutionBlocked("JOB_NOT_FOUND", "job does not exist")
+    _require_supported_contract_version(job.get("job_contract_version", 1))
     if job["generation"] != generation:
         raise state.StaleGeneration("execution generation is no longer current")
     if job["state"] not in ("RUNNING", "ARCHIVING"):
@@ -1246,6 +1250,10 @@ def _load_context(
     if plan_row is None:
         raise ExecutionBlocked("PLAN_MISMATCH", "no frozen plan is available")
     plan = plan_row["plan"]
+    if isinstance(plan, Mapping) and "schema_version" in plan:
+        _require_supported_contract_version(
+            plan["schema_version"], label="plan.schema_version"
+        )
     is_v2 = (
         job.get("job_contract_version") == contracts.SCHEMA_VERSION_V2
         or plan.get("schema_version") == contracts.SCHEMA_VERSION_V2
@@ -3056,7 +3064,15 @@ def _budget_family_id(context: ExecutionContext) -> str | None:
     any other shape keep the v0.1 deadline-only behaviour.
     """
     job = context.job
-    if job.get("job_contract_version") != 2:
+    version = _require_supported_contract_version(
+        job.get("job_contract_version", 1)
+    )
+    plan = getattr(context, "plan", None)
+    if isinstance(plan, Mapping) and "schema_version" in plan:
+        _require_supported_contract_version(
+            plan["schema_version"], label="plan.schema_version"
+        )
+    if version != 2:
         return None
     if job.get("job_kind") not in ("campaign", "round"):
         return None
@@ -4249,6 +4265,14 @@ def _build_report(
     build_provenance_summary: Mapping[str, Any] | None = None,
     bundle_kind: str = "execution",
 ) -> tuple[dict[str, Any], str]:
+    job = getattr(context, "job", None)
+    if isinstance(job, Mapping) and "job_contract_version" in job:
+        _require_supported_contract_version(job["job_contract_version"])
+    plan = getattr(context, "plan", None)
+    if isinstance(plan, Mapping) and "schema_version" in plan:
+        _require_supported_contract_version(
+            plan["schema_version"], label="plan.schema_version"
+        )
     is_v2 = _is_v2_context(context)
     context_review = getattr(context, "review", None)
     plan_inputs = context.plan.get("inputs")
@@ -5123,7 +5147,7 @@ def archive_blocked(
             if job_contract_version is None
             else job_contract_version
         )
-        if version not in (1, 2):
+        if type(version) is not int or version not in (1, 2):
             raise BundleError(
                 "INVALID_MANIFEST", "job_contract_version must be 1 or 2"
             )
@@ -5223,7 +5247,10 @@ def record_blocked(
     ``evidence_status='failed'``.
     """
     job = state.load_job(dsn, job_id)
-    if job is None or job.get("state") != "BLOCKED":
+    if job is None:
+        return False
+    _require_supported_contract_version(job.get("job_contract_version", 1))
+    if job.get("state") != "BLOCKED":
         return False
     expected_generation = job["generation"] if generation is None else generation
     if job["generation"] != expected_generation:
@@ -5234,6 +5261,10 @@ def record_blocked(
         if plan_row is not None:
             plan = plan_row["plan"]
             expected_plan_digest = plan_row["plan_digest"]
+    if isinstance(plan, Mapping) and "schema_version" in plan:
+        _require_supported_contract_version(
+            plan["schema_version"], label="plan.schema_version"
+        )
     if review is None:
         review_job_id = job_id
         family_id = job.get("family_id")
