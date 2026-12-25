@@ -140,7 +140,18 @@ def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> di
 
 def submit(dsn: str, request: dict, *, operator_id: str | None = None) -> dict:
     """Insert one job and return its identity and initial state."""
-    if request.get("schema_version") == 2:
+    if not isinstance(request, dict):
+        raise contracts.InvalidRequest("request must be a JSON object")
+    schema_version = request.get("schema_version")
+    if type(schema_version) is not int or schema_version not in (
+        contracts.SCHEMA_VERSION,
+        contracts.SCHEMA_VERSION_V2,
+    ):
+        raise contracts.InvalidRequest(
+            f"unsupported schema_version: {schema_version!r}; "
+            "supported versions are 1 and 2"
+        )
+    if schema_version == contracts.SCHEMA_VERSION_V2:
         return _submit_v2(dsn, request, operator_id=operator_id)
     job_id = uuid4()
     job_state, reason_code = initial_state(request)

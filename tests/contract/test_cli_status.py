@@ -125,9 +125,17 @@ class _StatusConnection:
             return _Rows([{"job_id": job_id} for job_id in self.admissions])
         if "parent_job_id" in query:
             return _Rows(self.children)
-        if "SELECT job_kind FROM jobs" in query:
+        if "SELECT job_kind, job_contract_version FROM jobs" in query:
             return _Rows(
-                [{"job_kind": self.job["job_kind"]}]
+                [
+                    {
+                        "job_kind": self.job["job_kind"],
+                        "job_contract_version": self.job.get(
+                            "job_contract_version",
+                            2 if self.job.get("job_kind") == "family" else 1,
+                        ),
+                    }
+                ]
                 if self.job is not None
                 else []
             )
@@ -164,6 +172,7 @@ def _family_job(
         "reviewer_id": None,
         "review_plan_digest": None,
         "decided_at": None,
+        "job_contract_version": 2,
         "job_kind": "family",
         "family_id": FAMILY_ID,
         "request": {
