@@ -49,7 +49,25 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     submit = commands.add_parser("submit", help="validate and enqueue a request")
-    submit.add_argument("--request", required=True, type=Path)
+    submit_source = submit.add_mutually_exclusive_group(required=True)
+    submit_source.add_argument("--request", type=Path, default=None)
+    submit_source.add_argument(
+        "--cve",
+        default=None,
+        help="shortcut for a v3 cve_auto request (e.g. CVE-2024-00001)",
+    )
+    submit.add_argument(
+        "--mode",
+        choices=("targeted_repro", "guided"),
+        default=None,
+        help="exploration mode for --cve shortcut (default: targeted_repro)",
+    )
+    submit.add_argument(
+        "--max-rounds",
+        type=int,
+        default=None,
+        help="max_rounds for --cve shortcut",
+    )
 
     status = commands.add_parser("status", help="look up one job")
     status.add_argument("job_id")
@@ -165,14 +183,53 @@ def _parse_job_id(value: str) -> UUID | None:
         return None
 
 
+def build_cve_submit_request(
+    cve_id: str,
+    *,
+    mode: str = "targeted_repro",
+    max_rounds: int | None = None,
+    goal: str | None = None,
+) -> dict[str, Any]:
+    """Build and validate a normalized Request v3 for ``datacon submit --cve``."""
+    exploration: dict[str, Any] = {"mode": mode}
+    if max_rounds is not None:
+        exploration["max_rounds"] = max_rounds
+    if mode == "guided":
+        exploration.setdefault("allowed_mutation_families", ["boundary_value"])
+        exploration.setdefault("max_rounds", 1)
+        exploration.setdefault("max_total_seconds", 900)
+        exploration.setdefault("max_fuzz_seconds", 300)
+    raw = {
+        "schema_version": 3,
+        "cve_id": cve_id,
+        "target": {
+            "mode": "cve_auto",
+            "kind": "source",
+            "goal": goal or f"Reproduce {cve_id} via automated v3 workflow",
+        },
+        "exploration": exploration,
+    }
+    return parse_request(json.dumps(raw, ensure_ascii=False))
+
+
 def _submit(args) -> int:
     try:
-        size = args.request.stat().st_size
-        if size > MAX_REQUEST_BYTES:
-            raise ValueError(
-                f"request payload exceeds {MAX_REQUEST_BYTES} bytes"
+        if args.cve is not None:
+            mode = args.mode if args.mode is not None else "targeted_repro"
+            request = build_cve_submit_request(
+                args.cve, mode=mode, max_rounds=args.max_rounds
             )
-        request = parse_request(args.request.read_text(encoding="utf-8"))
+        else:
+            if args.mode is not None or args.max_rounds is not None:
+                raise ValueError(
+                    "--mode and --max-rounds can only be used with --cve"
+                )
+            size = args.request.stat().st_size
+            if size > MAX_REQUEST_BYTES:
+                raise ValueError(
+                    f"request payload exceeds {MAX_REQUEST_BYTES} bytes"
+                )
+            request = parse_request(args.request.read_text(encoding="utf-8"))
         operator = _operator_id()
     except (InvalidRequest, UnicodeError, OSError, ValueError) as error:
         return _error(2, "INVALID_REQUEST", f"cannot read request: {error}")

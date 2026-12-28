@@ -192,6 +192,10 @@ class ResourceLimits:
                 raise SandboxPolicyError(f"resource limit {name} must be positive")
         if self.scratch_mib < 32:
             raise SandboxPolicyError("scratch_mib must be at least 32 MiB")
+        if self.memory_mib - self.scratch_mib < 512:
+            raise SandboxPolicyError(
+                "memory_mib - scratch_mib must be at least 512 MiB"
+            )
 
 
 @dataclass(frozen=True)

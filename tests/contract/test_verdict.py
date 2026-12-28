@@ -456,8 +456,9 @@ def test_review_envelope_mismatch_is_not_a_terminal_reason(verdict):
 
 
 def test_unknown_reason_schema_version_is_rejected():
-    with pytest.raises(ValueError, match="schema_version"):
-        reason_allowed("BLOCKED", "ADMISSION_DENIED", schema_version=3)
+    for unknown in (0, 4):
+        with pytest.raises(ValueError, match="schema_version"):
+            reason_allowed("BLOCKED", "ADMISSION_DENIED", schema_version=unknown)
 
 
 def test_blocked_reasons_cover_non_execution_terminals():
