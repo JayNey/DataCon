@@ -21,7 +21,7 @@ import stat
 import uuid
 from typing import Any, Callable, Mapping, Sequence
 
-from datacon import build_provenance, contracts, fileio, jsonutil
+from datacon import _evidence_v3, build_provenance, contracts, fileio, jsonutil
 from datacon.asan import has_asan_diagnostic, parse_asan, signature_matches
 from datacon.tools.intel_evidence import IntelEvidenceError, verify_intel_documents
 from datacon.tools.model_outlet import OutletError, verify_model_audit_document
@@ -31,15 +31,21 @@ from datacon.verdict import (
     decide_verdict,
     reason_allowed,
     reason_allowed_v2,
+    reason_allowed_v3,
     replay_status_allowed,
 )
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_V3 = 3
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_FILE_BYTES = 128 * 1024 * 1024
 # A bundle is bounded per file and in aggregate, so a manifest cannot make an
 # offline verifier allocate MAX_FILES * MAX_FILE_BYTES.
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
+# v3 raises per-file / aggregate caps to accommodate dual 256 MiB Python
+# python-env.tar artifacts plus logs/reports while leaving v1/v2 frozen (§8).
+MAX_FILE_BYTES_V3 = 256 * 1024 * 1024
+MAX_TOTAL_BYTES_V3 = 640 * 1024 * 1024
 MAX_FILES = 4096
 # Directories are budgeted separately from regular files. A legitimate bundle
 # may need many helper directories (one per build/replay phase), so charging
@@ -135,6 +141,17 @@ _V2_ROLE_NAMES = _ROLE_NAMES | frozenset(
 # Public alias used by contract tests and later v2 producers. Keep the private
 # name as well so existing internal imports do not change.
 V2_ROLE_NAMES = _V2_ROLE_NAMES
+# v3 adds five fixed-path roles on top of the 40 v2 roles (45 roles total, §8).
+_V3_ROLE_NAMES = _V2_ROLE_NAMES | frozenset(
+    {
+        "intake_manifest",
+        "dependency_provenance",
+        "oracle_trace",
+        "driver_draft_audit",
+        "build_diagnose_patches",
+    }
+)
+V3_ROLE_NAMES = _V3_ROLE_NAMES
 # Roles a v2 bundle must carry today. T13 activates ``build_provenance`` as a
 # mandatory role for full v2 execution and campaign bundles; T14/T15 activate
 # ``model_audit``, ``intel_snapshot`` and ``license_record`` the same way
@@ -432,7 +449,18 @@ def _entry(
     }
 
 
-def _read_artifact(value: bytes | bytearray | memoryview | Path | str) -> bytes:
+def _size_limits_for_version(schema_version: int) -> tuple[int, int]:
+    if schema_version == SCHEMA_VERSION_V3:
+        return MAX_FILE_BYTES_V3, MAX_TOTAL_BYTES_V3
+    return MAX_FILE_BYTES, MAX_TOTAL_BYTES
+
+
+def _read_artifact(
+    value: bytes | bytearray | memoryview | Path | str,
+    *,
+    max_file_bytes: int | None = None,
+) -> bytes:
+    limit = MAX_FILE_BYTES if max_file_bytes is None else max_file_bytes
     if isinstance(value, (bytes, bytearray, memoryview)):
         data = bytes(value)
     else:
@@ -452,14 +480,14 @@ def _read_artifact(value: bytes | bytearray | memoryview | Path | str) -> bytes:
             raise BundleError(
                 "MISSING_FILE", f"artifact is not a regular file: {path}"
             )
-        if info.st_size > MAX_FILE_BYTES:
+        if info.st_size > limit:
             raise BundleError("FILE_TOO_LARGE", "bundle file exceeds the size cap")
         data = _read_bounded(path, expected_size=info.st_size)
         if len(data) != info.st_size:
             raise BundleError(
                 "DIGEST_MISMATCH", f"artifact changed while reading: {path}"
             )
-    if len(data) > MAX_FILE_BYTES:
+    if len(data) > limit:
         raise BundleError("FILE_TOO_LARGE", "bundle file exceeds the size cap")
     return data
 
@@ -539,6 +567,19 @@ def write_bundle(
     dir_mode: int = 0o755,
     file_mode: int = 0o644,
     schema_version: int = SCHEMA_VERSION,
+    family_id: str | uuid.UUID | None = None,
+    parent_job_id: str | uuid.UUID | None = None,
+    round_no: int | None = None,
+    envelope_digest: str | None = None,
+    experiment_digest: str | None = None,
+    build_provenance_rules_version: str | None = None,
+    ecosystem: str | None = None,
+    toolchain_profile: str | None = None,
+    oracle_spec_digest: str | None = None,
+    driver_digest: str | None = None,
+    intake_digest: str | None = None,
+    build_ref: Mapping[str, Any] | None = None,
+    reuse_origin: Mapping[str, Any] | None = None,
 ) -> BundleInfo:
     """Create a new bundle directory and its manifest.
 
@@ -554,16 +595,12 @@ def write_bundle(
     job_text = str(uuid.UUID(str(job_id)))
     if not isinstance(bundle_kind, str) or bundle_kind not in _BUNDLE_KINDS:
         raise BundleError("INVALID_MANIFEST", "bundle_kind is invalid")
-    if type(schema_version) is not int or schema_version not in (1, 2):
+    if type(schema_version) is not int or schema_version not in (1, 2, 3):
         raise BundleError("INVALID_MANIFEST", "evidence schema_version is invalid")
-    if schema_version == 2 and bundle_kind != "blocked":
-        # T10 only needs the v2 blocked archive path (review expiry/rejection
-        # and policy blocks). The execution/campaign writers are later tasks;
-        # refusing them here is safer than emitting a manifest missing their
-        # required identity fields.
+    if schema_version in (2, 3) and bundle_kind != "blocked":
         raise BundleError(
             "INVALID_MANIFEST",
-            "the v2 bundle writer currently supports only blocked bundles",
+            f"the v{schema_version} bundle writer currently supports only blocked bundles",
         )
     if plan_digest is not None and (
         not isinstance(plan_digest, str) or not _DIGEST.fullmatch(plan_digest)
@@ -623,7 +660,9 @@ def write_bundle(
                 "INVALID_MANIFEST", "a blocked bundle must record verdict BLOCKED"
             )
         reason_is_allowed = (
-            reason_allowed_v2
+            reason_allowed_v3
+            if schema_version == contracts.SCHEMA_VERSION_V3
+            else reason_allowed_v2
             if schema_version == contracts.SCHEMA_VERSION_V2
             else reason_allowed
         )
@@ -639,15 +678,14 @@ def write_bundle(
                 "INVALID_MANIFEST",
                 "a review requires a plan digest in a blocked bundle",
             )
-        if schema_version == contracts.SCHEMA_VERSION_V2:
-            # A v2 blocked report carries the bundle kind and the created_at
-            # the verifier binds (§8 report table, §12.2). Read them as
-            # required here too so the writer cannot emit a bundle its own
-            # strict verifier would reject.
+        if schema_version in (
+            contracts.SCHEMA_VERSION_V2,
+            contracts.SCHEMA_VERSION_V3,
+        ):
             if report.get("bundle_kind") != "blocked":
                 raise BundleError(
                     "INVALID_MANIFEST",
-                    "a v2 blocked report requires bundle_kind=blocked",
+                    f"a v{schema_version} blocked report requires bundle_kind=blocked",
                 )
             try:
                 jsonutil.require_rfc3339(
@@ -706,27 +744,32 @@ def write_bundle(
             "report.json": jsonutil.canonical_bytes(report_document) + b"\n",
             "report.md": markdown_bytes,
         }
+        max_file_bytes, max_total_bytes = _size_limits_for_version(schema_version)
         for path, (role, value) in (artifacts or {}).items():
             normalized = _normalize_file_path(path)
             if normalized in payloads:
                 raise BundleError("INVALID_MANIFEST", f"duplicate bundle file: {path}")
-            payloads[normalized] = _read_artifact(value)
+            payloads[normalized] = _read_artifact(
+                value, max_file_bytes=max_file_bytes
+            )
         if len(payloads) > MAX_FILES:
             raise BundleError("INVALID_MANIFEST", "bundle has too many files")
         for path, data in payloads.items():
             # report.json / report.md are generated here rather than read from
             # disk; they still have to obey the same evidence size cap.
-            if len(data) > MAX_FILE_BYTES:
+            if len(data) > max_file_bytes:
                 raise BundleError(
                     "FILE_TOO_LARGE", f"bundle file exceeds the size cap: {path}"
                 )
-        if sum(len(data) for data in payloads.values()) > MAX_TOTAL_BYTES:
+        if sum(len(data) for data in payloads.values()) > max_total_bytes:
             raise BundleError(
                 "FILE_TOO_LARGE", "bundle exceeds the total evidence size cap"
             )
 
         allowed_roles = (
-            _V2_ROLE_NAMES
+            _V3_ROLE_NAMES
+            if schema_version == contracts.SCHEMA_VERSION_V3
+            else _V2_ROLE_NAMES
             if schema_version == contracts.SCHEMA_VERSION_V2
             else _ROLE_NAMES
         )
@@ -776,7 +819,17 @@ def write_bundle(
                 "INVALID_MANIFEST",
                 "bundle is missing required roles: " + ", ".join(missing),
             )
-        if schema_version == contracts.SCHEMA_VERSION_V2:
+        if schema_version == contracts.SCHEMA_VERSION_V3:
+            _require_blocked_paths(listed)
+            _evidence_v3._verify_v3_layout(
+                listed,
+                bundle_kind="blocked",
+                ecosystem=ecosystem,
+                oracle_kind=None,
+                partial_execution=False,
+                err_cls=BundleError,
+            )
+        elif schema_version == contracts.SCHEMA_VERSION_V2:
             if bundle_kind == "blocked":
                 _require_blocked_paths(listed)
                 _verify_v2_layout(listed, bundle_kind)
@@ -798,7 +851,7 @@ def write_bundle(
                 payloads, plan_digest=plan_digest, report=report
             )
 
-        manifest = {
+        manifest: dict[str, Any] = {
             "schema_version": schema_version,
             "bundle_kind": bundle_kind,
             "job_id": job_text,
@@ -808,6 +861,53 @@ def write_bundle(
             "created_at": created_at or _utc_now(),
             "files": entries,
         }
+        if schema_version == contracts.SCHEMA_VERSION_V3:
+            if build_ref is not None and not isinstance(build_ref, Mapping):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    "manifest build_ref must be a JSON object",
+                )
+            if reuse_origin is not None and not isinstance(reuse_origin, Mapping):
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    "manifest reuse_origin must be a JSON object",
+                )
+            manifest.update(
+                {
+                    "family_id": _v2_uuid(family_id, "family_id", allow_none=True),
+                    "parent_job_id": _v2_uuid(
+                        parent_job_id, "parent_job_id", allow_none=True
+                    ),
+                    "round_no": round_no,
+                    "envelope_digest": envelope_digest,
+                    "experiment_digest": experiment_digest,
+                    "build_provenance_rules_version": build_provenance_rules_version,
+                    "ecosystem": ecosystem,
+                    "toolchain_profile": toolchain_profile,
+                    "oracle_spec_digest": oracle_spec_digest,
+                    "driver_digest": driver_digest,
+                    "intake_digest": intake_digest,
+                    "build_ref": (
+                        dict(build_ref) if build_ref is not None else None
+                    ),
+                    "reuse_origin": (
+                        dict(reuse_origin) if reuse_origin is not None else None
+                    ),
+                }
+            )
+            _evidence_v3.validate_v3_manifest_header(
+                manifest, err_cls=BundleError, max_files=MAX_FILES
+            )
+            _evidence_v3._verify_v3_blocked_semantics(
+                manifest=manifest,
+                job_id=job_text,
+                plan_digest=plan_digest,
+                manifest_reason=report_reason,
+                listed=listed,
+                data=payloads,
+                verify_report_markdown=_verify_report_markdown,
+                err_cls=BundleError,
+            )
         if manifest["verdict"] not in _VERDICTS:
             raise BundleError("INVALID_MANIFEST", "manifest verdict is invalid")
         manifest_bytes = canonical_manifest_bytes(manifest) + b"\n"
@@ -1231,7 +1331,10 @@ def _validate_entry(
     entry: Any,
     seen: set[str],
     role_names: frozenset[str] = _ROLE_NAMES,
+    *,
+    max_file_bytes: int | None = None,
 ) -> dict[str, Any]:
+    file_limit = MAX_FILE_BYTES if max_file_bytes is None else max_file_bytes
     if not isinstance(entry, dict):
         raise BundleError("INVALID_MANIFEST", "manifest entry must be an object")
     if set(entry) != _ENTRY_FIELDS:
@@ -1250,7 +1353,7 @@ def _validate_entry(
     if role not in role_names:
         raise BundleError("INVALID_MANIFEST", f"unknown evidence role: {role}")
     size = entry["size_bytes"]
-    if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
+    if type(size) is not int or not 0 <= size <= file_limit:
         raise BundleError("INVALID_MANIFEST", f"invalid size for {path}")
     sha = entry["sha256"]
     if not isinstance(sha, str) or not _SHA256_HEX.fullmatch(sha):
@@ -1259,56 +1362,37 @@ def _validate_entry(
 
 
 def resolve_evidence_ref(bundle_root: Path | str, ref: str) -> list[str]:
-    """Resolve a v2 ``log/build``/``log/fuzz`` reference from verified bytes.
+    """Resolve a v2/v3 structured evidence reference from verified bundle bytes.
 
-    Resolution is fail-closed and follows interface-contract-delta §11:
-
-    1. parse the reference with the frozen grammar (``contracts`` remains the
-       single parser, so ``analysis_digest`` and this resolver cannot drift);
-    2. read the bundle manifest and locate the role/path: ``build_log`` at
-       ``build/{version}/build.log`` for ``log/build``, the unique
-       ``fuzz_log`` entry for ``log/fuzz``. Only ``log/fuzz:0`` is defined
-       today (the campaign fuzz log); a non-zero selector is reserved for
-       future per-round fuzz and fails closed instead of silently resolving
-       to the campaign log;
-    3. read the file without following symlinks and require its byte count and
-       SHA-256 to equal the manifest entry;
-    4. require ``1 <= start <= end <= line_count``.
-
-    Returns the selected lines as UTF-8 text **without** their trailing line
-    terminators, in ascending order (``["line 3", "line 4"]``). A single-line
-    reference returns a one-element list; blank lines are returned as ``""``.
-
-    Raises :class:`EvidenceRefError` with a fixed ``reason_code`` for malformed
-    syntax/non-UTF-8 (``INVALID_REFERENCE``), missing or ambiguous role/path
-    (``MISSING_LOG``), digest/size mismatch (``DIGEST_MISMATCH``) and an
-    out-of-range start/end (``LINE_OUT_OF_RANGE``).
-
-    T13 handoff: the v2 report/plan semantic replay must call this resolver
-    (or a wrapper) before claiming that a report line reference is backed by
-    verified bytes. When it does, a ``log/fuzz`` reference must be resolved
-    against the campaign bundle: this resolver rejects a fuzz log carried by
-    an execution or blocked bundle (or a campaign with a non-null round), so
-    T13 cannot silently replay the wrong archive. T10 ships the API and its
-    fail-closed tests but does not wire it into the not-yet-implemented v2
-    report replay; the API must not be deleted as "dead code" before T13
-    connects it.
+    Supports ``log/build:`` and ``log/fuzz:`` on v2 and v3 bundles, and
+    additionally supports ``verify/oracle_trace#<ver>:<phase>`` and
+    ``intake/manifest#<field>`` on v3 bundles only (v2 bundles continue to
+    reject the two v3 prefixes, §11).
     """
+    v3_parsed: tuple[str, str, str | None] | None = None
+    parsed: contracts.LogEvidenceRef | None = None
     try:
-        parsed = contracts.parse_log_evidence_ref(ref)
+        v3_parsed = contracts.parse_v3_evidence_ref(ref)
     except (TypeError, ValueError) as error:
         raise EvidenceRefError("INVALID_REFERENCE", str(error)) from error
-    if parsed is None:
-        raise EvidenceRefError(
-            "INVALID_REFERENCE",
-            "only log/build and log/fuzz references can be resolved",
-        )
-    if parsed.kind == "fuzz" and parsed.selector != "0":
-        raise EvidenceRefError(
-            "INVALID_REFERENCE",
-            f"log/fuzz:{parsed.selector} is reserved for future per-round "
-            "fuzz logs and is not implemented",
-        )
+    if v3_parsed is None:
+        try:
+            parsed = contracts.parse_log_evidence_ref(ref)
+        except (TypeError, ValueError) as error:
+            raise EvidenceRefError("INVALID_REFERENCE", str(error)) from error
+        if parsed is None:
+            raise EvidenceRefError(
+                "INVALID_REFERENCE",
+                "only log/build, log/fuzz, verify/oracle_trace and "
+                "intake/manifest references can be resolved",
+            )
+        if parsed.kind == "fuzz" and parsed.selector != "0":
+            raise EvidenceRefError(
+                "INVALID_REFERENCE",
+                f"log/fuzz:{parsed.selector} is reserved for future per-round "
+                "fuzz logs and is not implemented",
+            )
+
     root = Path(bundle_root)
     if root.is_symlink():
         raise EvidenceRefError("SYMLINK", "bundle root must not be a symlink")
@@ -1318,23 +1402,30 @@ def resolve_evidence_ref(bundle_root: Path | str, ref: str) -> list[str]:
         raise EvidenceRefError(
             error.reason_code, f"the bundle manifest is not readable: {error.message}"
         ) from error
-    if manifest.get("schema_version") != contracts.SCHEMA_VERSION_V2:
+    schema_version = manifest.get("schema_version")
+    if type(schema_version) is not int or schema_version not in (
+        contracts.SCHEMA_VERSION_V2,
+        contracts.SCHEMA_VERSION_V3,
+    ):
         raise EvidenceRefError(
             "INVALID_REFERENCE",
-            "log/build and log/fuzz references require a v2 manifest",
+            "log/build and log/fuzz references require a v2 manifest (or v3)",
         )
-    if manifest.get("bundle_kind") not in _V2_BUNDLE_KINDS:
+    if v3_parsed is not None and schema_version != contracts.SCHEMA_VERSION_V3:
         raise EvidenceRefError(
             "INVALID_REFERENCE",
-            "log/build and log/fuzz references require a v2 bundle_kind",
+            "verify/oracle_trace and intake/manifest references require a v3 manifest",
         )
-    if parsed.kind == "fuzz" and (
+    bundle_kind = manifest.get("bundle_kind")
+    if not isinstance(bundle_kind, str) or bundle_kind not in _V2_BUNDLE_KINDS:
+        raise EvidenceRefError(
+            "INVALID_REFERENCE",
+            "evidence references require a v2/v3 bundle_kind",
+        )
+    if parsed is not None and parsed.kind == "fuzz" and (
         manifest.get("bundle_kind") != "campaign"
         or manifest.get("round_no") is not None
     ):
-        # §11: log/fuzz:0 is the campaign fuzz log, not any bundle that happens
-        # to carry a fuzz_log role. An execution/blocked bundle (or a campaign
-        # row with a round) cannot back a campaign line reference.
         raise EvidenceRefError(
             "INVALID_REFERENCE",
             "log/fuzz references require a campaign bundle with round_no=null",
@@ -1342,14 +1433,97 @@ def resolve_evidence_ref(bundle_root: Path | str, ref: str) -> list[str]:
     files = manifest.get("files")
     if not isinstance(files, list):
         raise EvidenceRefError("INVALID_REFERENCE", "manifest files must be a list")
+    role_names = (
+        _V3_ROLE_NAMES if schema_version == contracts.SCHEMA_VERSION_V3 else _V2_ROLE_NAMES
+    )
+    max_file_bytes, _ = _size_limits_for_version(schema_version)
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     try:
         for entry in files:
-            entries.append(_validate_entry(entry, seen, _V2_ROLE_NAMES))
+            entries.append(
+                _validate_entry(
+                    entry, seen, role_names, max_file_bytes=max_file_bytes
+                )
+            )
     except BundleError as error:
         raise EvidenceRefError("INVALID_REFERENCE", error.message) from error
 
+    if v3_parsed is not None:
+        ref_kind, selector_a, selector_b = v3_parsed
+        if ref_kind == "oracle_trace":
+            target_path = "verify/oracle_trace.json"
+            target_role = "oracle_trace"
+        else:
+            target_path = "intake/manifest.json"
+            target_role = "intake_manifest"
+        matches = [entry for entry in entries if entry["path"] == target_path]
+        if len(matches) != 1 or matches[0]["role"] != target_role:
+            raise EvidenceRefError(
+                "MISSING_LOG",
+                f"manifest has no {target_role} at {target_path}",
+            )
+        entry = matches[0]
+        try:
+            data = _read_bounded_under_root(
+                root, entry["path"], expected_size=entry["size_bytes"]
+            )
+        except BundleError as error:
+            if error.reason_code == "DIGEST_MISMATCH":
+                raise EvidenceRefError("DIGEST_MISMATCH", error.message) from error
+            raise EvidenceRefError("MISSING_LOG", error.message) from error
+        if len(data) != entry["size_bytes"] or _sha256(data) != entry["sha256"]:
+            raise EvidenceRefError(
+                "DIGEST_MISMATCH",
+                f"{entry['path']} does not match its manifest digest",
+            )
+        try:
+            doc = jsonutil.loads_strict(data)
+        except jsonutil.StrictJsonError as error:
+            raise EvidenceRefError(
+                "INVALID_REFERENCE", f"{entry['path']} is not valid JSON: {error}"
+            ) from error
+        if not isinstance(doc, dict):
+            raise EvidenceRefError(
+                "INVALID_REFERENCE", f"{entry['path']} must be a JSON object"
+            )
+        if ref_kind == "oracle_trace":
+            replays = doc.get("replays")
+            if not isinstance(replays, list):
+                raise EvidenceRefError(
+                    "INVALID_REFERENCE", "oracle_trace.json replays must be a list"
+                )
+            found = [
+                item
+                for item in replays
+                if isinstance(item, dict)
+                and item.get("version") == selector_a
+                and item.get("phase") == selector_b
+            ]
+            if len(found) != 1:
+                raise EvidenceRefError(
+                    "LINE_OUT_OF_RANGE",
+                    f"oracle_trace has no unique replay for {selector_a}:{selector_b}",
+                )
+            try:
+                return [jsonutil.canonical_bytes(found[0]).decode("utf-8")]
+            except (TypeError, ValueError) as error:
+                raise EvidenceRefError("INVALID_REFERENCE", str(error)) from error
+        # intake/manifest#<field_path>
+        cursor: Any = doc
+        for part in selector_a.split("."):
+            if not isinstance(cursor, Mapping) or part not in cursor:
+                raise EvidenceRefError(
+                    "LINE_OUT_OF_RANGE",
+                    f"intake/manifest.json has no field {selector_a!r}",
+                )
+            cursor = cursor[part]
+        try:
+            return [jsonutil.canonical_bytes(cursor).decode("utf-8")]
+        except (TypeError, ValueError) as error:
+            raise EvidenceRefError("INVALID_REFERENCE", str(error)) from error
+
+    assert parsed is not None
     if parsed.kind == "build":
         expected_path = f"build/{parsed.selector}/build.log"
         matches = [entry for entry in entries if entry["path"] == expected_path]
@@ -3445,20 +3619,51 @@ def _resolve_bundle_root(root: Path | str) -> Path:
 def verify_bundle(root: Path | str) -> BundleVerification:
     """Verify a bundle without database or network access.
 
-    The manifest's ``schema_version`` selects the verifier before any other
-    field is interpreted: v1 bundles keep the frozen v1 validator, v2 bundles
-    use the versioned validator. A manifest with an absent or non-integer
-    version still follows the historical v1 error surface.
+    The manifest's ``schema_version`` selects the verifier explicitly across
+    ``{1, 2, 3}``; unknown or non-integer versions fail closed as
+    ``INVALID_MANIFEST``.
     """
     root_path = _resolve_bundle_root(root)
     manifest, manifest_bytes = _load_manifest(root_path)
     schema_version = manifest.get("schema_version")
+    if type(schema_version) is int and schema_version == SCHEMA_VERSION:
+        return _verify_bundle_v1(root_path, manifest, manifest_bytes)
     if (
         type(schema_version) is int
         and schema_version == contracts.SCHEMA_VERSION_V2
     ):
         return _verify_bundle_v2(root_path, manifest, manifest_bytes)
-    return _verify_bundle_v1(root_path, manifest, manifest_bytes)
+    if (
+        type(schema_version) is int
+        and schema_version == contracts.SCHEMA_VERSION_V3
+    ):
+        return _verify_bundle_v3(root_path, manifest, manifest_bytes)
+    raise BundleError(
+        "INVALID_MANIFEST",
+        f"unsupported manifest schema_version: {schema_version!r}",
+    )
+
+
+def _verify_bundle_v3(
+    root_path: Path,
+    manifest: dict[str, Any],
+    manifest_bytes: bytes,
+) -> BundleVerification:
+    return _evidence_v3.verify_bundle_v3(
+        root_path=root_path,
+        manifest=manifest,
+        manifest_bytes=manifest_bytes,
+        role_names=_V3_ROLE_NAMES,
+        max_files=MAX_FILES,
+        max_file_bytes=MAX_FILE_BYTES_V3,
+        max_total_bytes=MAX_TOTAL_BYTES_V3,
+        validate_entry=_validate_entry,
+        read_listed_files=_read_listed_files,
+        verify_report_markdown=_verify_report_markdown,
+        canonical_manifest_digest=canonical_manifest_digest,
+        verification_cls=BundleVerification,
+        err_cls=BundleError,
+    )
 
 
 def _verify_bundle_v1(
@@ -3518,7 +3723,12 @@ def _verify_bundle_v1(
 def _read_listed_files(
     root_path: Path,
     listed: Mapping[str, Mapping[str, Any]],
+    *,
+    max_file_bytes: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> dict[str, bytes]:
+    file_limit = MAX_FILE_BYTES if max_file_bytes is None else max_file_bytes
+    total_limit = MAX_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
     actual: dict[str, Path] = {}
     entries_seen = 0
     files_seen = 0
@@ -3596,7 +3806,7 @@ def _read_listed_files(
     if missing:
         raise BundleError("MISSING_FILE", "bundle is missing: " + ", ".join(missing))
 
-    if sum(entry["size_bytes"] for entry in listed.values()) > MAX_TOTAL_BYTES:
+    if sum(entry["size_bytes"] for entry in listed.values()) > total_limit:
         raise BundleError(
             "FILE_TOO_LARGE", "bundle exceeds the total evidence size cap"
         )
@@ -3615,10 +3825,10 @@ def _read_listed_files(
             )
         if info.st_size != entry["size_bytes"]:
             raise BundleError("DIGEST_MISMATCH", f"size mismatch for {relative}")
-        if info.st_size > MAX_FILE_BYTES:
+        if info.st_size > file_limit:
             raise BundleError("FILE_TOO_LARGE", f"file is too large: {relative}")
         total += info.st_size
-        if total > MAX_TOTAL_BYTES:
+        if total > total_limit:
             raise BundleError(
                 "FILE_TOO_LARGE", "bundle exceeds the total evidence size cap"
             )
@@ -5629,6 +5839,12 @@ _FAMILY_INDEX_FIELDS = frozenset(
         "budget",
     }
 )
+_FAMILY_INDEX_V3_FIELDS = _FAMILY_INDEX_FIELDS | frozenset(
+    {"ecosystem", "intake_digest"}
+)
+_FAMILY_INDEX_SCHEMA_VERSIONS = frozenset(
+    {contracts.SCHEMA_VERSION_V2, contracts.SCHEMA_VERSION_V3}
+)
 _FAMILY_ROUND_FIELDS = frozenset(
     {"round_no", "job_id", "plan_digest", "state", "evidence_digest"}
 )
@@ -5709,30 +5925,46 @@ def _family_int(value: Any, label: str) -> int:
     return value
 
 
-def validate_family_index(document: Any) -> None:
-    """Validate the D43 family index (not an evidence bundle).
+def _family_index_fields_for_version(schema_version: int) -> frozenset[str]:
+    if schema_version == contracts.SCHEMA_VERSION_V3:
+        return _FAMILY_INDEX_V3_FIELDS
+    return _FAMILY_INDEX_FIELDS
 
-    The schema is closed: an unknown or missing field fails closed. A round's
-    ``state`` is the terminal job state; archived status never appears here.
+
+def validate_family_index(document: Any) -> None:
+    """Validate the D43 family index (not an evidence bundle) for v2 (9 keys) or v3 (11 keys).
+
+    The schema is closed per generation: v2 freezes its 9 keys and v3 freezes
+    11 keys (adding ``ecosystem`` and ``intake_digest``). A round's ``state``
+    is the terminal job state; archived status never appears here.
     """
     if not isinstance(document, dict):
         _family_fail("must be a JSON object")
-    if set(document) != _FAMILY_INDEX_FIELDS:
-        missing = _FAMILY_INDEX_FIELDS - set(document)
-        unknown = set(document) - _FAMILY_INDEX_FIELDS
+    schema_version = document.get("schema_version")
+    if (
+        type(schema_version) is not int
+        or schema_version not in _FAMILY_INDEX_SCHEMA_VERSIONS
+    ):
+        _family_fail("schema_version must be integer 2 or 3")
+    expected_fields = _family_index_fields_for_version(schema_version)
+    if set(document) != expected_fields:
+        missing = expected_fields - set(document)
+        unknown = set(document) - expected_fields
         detail = []
         if missing:
             detail.append("missing " + ", ".join(sorted(missing)))
         if unknown:
             detail.append("unknown " + ", ".join(sorted(unknown)))
         _family_fail("fields are invalid: " + "; ".join(detail))
-    if (
-        type(document["schema_version"]) is not int
-        or document["schema_version"] != FAMILY_INDEX_SCHEMA_VERSION
-    ):
-        _family_fail(f"schema_version must be integer {FAMILY_INDEX_SCHEMA_VERSION}")
     if document["kind"] != FAMILY_INDEX_KIND:
         _family_fail(f"kind must be {FAMILY_INDEX_KIND!r}")
+    if schema_version == contracts.SCHEMA_VERSION_V3:
+        ecosystem = document["ecosystem"]
+        if not isinstance(ecosystem, str) or ecosystem not in contracts.ECOSYSTEMS:
+            _family_fail("ecosystem must be 'c_cpp' or 'python'")
+        intake_digest = document["intake_digest"]
+        if intake_digest is not None:
+            _family_digest(intake_digest, "intake_digest")
     family_id = _family_uuid(document["family_id"], "family_id")
     if document["state"] != "COMPLETED":
         _family_fail("state must be 'COMPLETED'")
@@ -5824,8 +6056,16 @@ def build_family_index(
     rounds: Any,
     campaign: Mapping[str, Any] | None,
     budget: Mapping[str, Any],
+    schema_version: int = FAMILY_INDEX_SCHEMA_VERSION,
+    ecosystem: str | None = None,
+    intake_digest: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble and validate one D43 family index document."""
+    """Assemble and validate one D43 family index document (v2 9-key or v3 11-key)."""
+    if (
+        type(schema_version) is not int
+        or schema_version not in _FAMILY_INDEX_SCHEMA_VERSIONS
+    ):
+        _family_fail("schema_version must be integer 2 or 3")
     entries = []
     try:
         for entry in rounds:
@@ -5855,8 +6095,8 @@ def build_family_index(
                 "INVALID_MANIFEST", "family index campaign input is incomplete"
             ) from error
     budget_document = {field: budget[field] for field in _FAMILY_BUDGET_FIELDS}
-    document = {
-        "schema_version": FAMILY_INDEX_SCHEMA_VERSION,
+    document: dict[str, Any] = {
+        "schema_version": schema_version,
         "kind": FAMILY_INDEX_KIND,
         "family_id": str(family_id),
         "state": "COMPLETED",
@@ -5866,6 +6106,11 @@ def build_family_index(
         "campaign": campaign_document,
         "budget": budget_document,
     }
+    if schema_version == contracts.SCHEMA_VERSION_V3:
+        document["ecosystem"] = ecosystem
+        document["intake_digest"] = intake_digest
+    elif ecosystem is not None or intake_digest is not None:
+        _family_fail("v2 family index must not specify ecosystem or intake_digest")
     validate_family_index(document)
     return document
 
@@ -6002,11 +6247,23 @@ def finalize_family_index(
         existing = load_family_index(family_path)
         replaced = False
         if candidate_document is not None and candidate is not None:
-            mismatch = [
-                field
-                for field in _FAMILY_INDEX_FIELDS - {"created_at"}
-                if existing.document[field] != candidate_document[field]
-            ]
+            if (
+                existing.document["schema_version"]
+                != candidate_document["schema_version"]
+            ):
+                mismatch = ["schema_version"]
+            else:
+                compare_fields = (
+                    _family_index_fields_for_version(
+                        existing.document["schema_version"]
+                    )
+                    - {"created_at"}
+                )
+                mismatch = [
+                    field
+                    for field in sorted(compare_fields)
+                    if existing.document[field] != candidate_document[field]
+                ]
             if mismatch:
                 if not replace_unprotected:
                     _family_fail(
@@ -6136,6 +6393,7 @@ def export_family(
     try:
         (temporary / FAMILY_INDEX_FILENAME).write_bytes(family.data)
         (temporary / FAMILY_INDEX_FILENAME).chmod(file_mode)
+        expected_version = index["schema_version"]
         for round_no in sorted(round_sources):
             exported = export_bundle(
                 round_sources[round_no],
@@ -6144,6 +6402,13 @@ def export_family(
                 dir_mode=dir_mode,
                 file_mode=file_mode,
             )
+            if exported.manifest.get("schema_version") != expected_version:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"family export round {round_no} schema_version "
+                    f"({exported.manifest.get('schema_version')!r}) does not match "
+                    f"family index schema_version ({expected_version})",
+                )
             round_digests[round_no] = exported.manifest_digest
         if campaign_source is not None and campaign_entry is not None:
             exported = export_bundle(
@@ -6153,6 +6418,13 @@ def export_family(
                 dir_mode=dir_mode,
                 file_mode=file_mode,
             )
+            if exported.manifest.get("schema_version") != expected_version:
+                raise BundleError(
+                    "INVALID_MANIFEST",
+                    f"family export campaign schema_version "
+                    f"({exported.manifest.get('schema_version')!r}) does not match "
+                    f"family index schema_version ({expected_version})",
+                )
             campaign_digest = exported.manifest_digest
         if (temporary / FAMILY_INDEX_FILENAME).read_bytes() != family.data:
             raise BundleError("DIGEST_MISMATCH", "export rewrote the family index")

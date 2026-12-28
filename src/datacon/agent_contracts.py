@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from datacon import jsonutil
+from datacon import contracts, jsonutil
 
 FINDING_KINDS = frozenset({"fact", "hypothesis"})
 CONFIDENCE_LEVELS = frozenset({"low", "medium", "high"})
@@ -27,13 +27,13 @@ def _text(value: Any, label: str, *, maximum: int = MAX_STATEMENT) -> str:
     return text
 
 
-def _ref(value: Any) -> str:
-    text = jsonutil.require_text(value, "evidence_ref")
-    if len(text) > MAX_REF:
-        raise ContractError("evidence_ref is too long")
-    if any(character.isspace() for character in text):
-        raise ContractError("evidence_ref must not contain whitespace")
-    return text
+def _ref(value: Any, *, schema_version: int = 2) -> str:
+    try:
+        return contracts.validate_evidence_ref(
+            value, schema_version=schema_version
+        )
+    except ValueError as error:
+        raise ContractError(str(error)) from error
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ class Finding:
     evidence_refs: tuple[str, ...]
 
     @classmethod
-    def from_mapping(cls, value: Any) -> "Finding":
+    def from_mapping(cls, value: Any, *, schema_version: int = 2) -> "Finding":
         try:
             document = jsonutil.require_object(
                 value,
@@ -63,7 +63,9 @@ class Finding:
             refs = document["evidence_refs"]
             if not isinstance(refs, list):
                 raise ContractError("finding.evidence_refs must be a list")
-            evidence_refs = tuple(_ref(ref) for ref in refs)
+            evidence_refs = tuple(
+                _ref(ref, schema_version=schema_version) for ref in refs
+            )
             if not evidence_refs:
                 raise ContractError(
                     "a finding requires at least one evidence reference"
@@ -105,7 +107,10 @@ class AnalysisModel:
 
 
 def validate_findings(
-    findings: Iterable[Finding], allowed_refs: set[str] | frozenset[str]
+    findings: Iterable[Finding],
+    allowed_refs: set[str] | frozenset[str],
+    *,
+    schema_version: int = 2,
 ) -> tuple[Finding, ...]:
     """Validate model findings; only hypotheses are allowed on this port.
 
@@ -140,7 +145,7 @@ def validate_findings(
         total_chars += len(finding.statement)
         for reference in finding.evidence_refs:
             try:
-                _ref(reference)
+                _ref(reference, schema_version=schema_version)
             except ValueError as error:
                 raise ContractError(str(error)) from error
             total_chars += len(reference)

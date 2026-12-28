@@ -93,6 +93,42 @@ V2_VERDICT_REASONS = {
     "FAILED": V2_FAILED_REASONS,
 }
 
+# v0.3 terminal reason sets (interface-contract-delta §10.1). Job-level
+# codes ANALYSIS_ERROR and RUN_INCOMPLETE remain outside evidence-bundle
+# V3_FAILED_REASONS, matching the v2 contract.
+V3_REPRODUCED_REASONS = REPRODUCED_REASONS | frozenset(
+    {
+        "SANITIZER_PATCH_ANCHORED_MATCHED",
+        "EXCEPTION_DIFFERENTIAL_MATCHED",
+        "SECURITY_CANARY_TRIGGERED",
+    }
+)
+V3_NOT_REPRODUCED_REASONS = NOT_REPRODUCED_REASONS
+V3_INCONCLUSIVE_REASONS = V2_INCONCLUSIVE_REASONS
+V3_BLOCKED_REASONS = V2_BLOCKED_REASONS | frozenset(
+    {
+        "UNSUPPORTED_ECOSYSTEM",
+        "INTAKE_FAILED",
+        "UNSUPPORTED_ORACLE",
+        "DRIVER_UNAPPROVED",
+        "DRIVER_INVALID",
+        "DEPENDENCY_MISMATCH",
+    }
+)
+V3_FAILED_REASONS = V2_FAILED_REASONS | frozenset(
+    {
+        "BUILD_PATCH_REJECTED",
+        "DEPENDENCY_MISMATCH",
+    }
+)
+V3_VERDICT_REASONS = {
+    "REPRODUCED": V3_REPRODUCED_REASONS,
+    "NOT_REPRODUCED": V3_NOT_REPRODUCED_REASONS,
+    "INCONCLUSIVE": V3_INCONCLUSIVE_REASONS,
+    "BLOCKED": V3_BLOCKED_REASONS,
+    "FAILED": V3_FAILED_REASONS,
+}
+
 # Backwards-compatible names keep the v1 default. Code that validates v0.2
 # evidence must opt in through ``reason_allowed_v2`` (or
 # ``reason_allowed(..., schema_version=2)``).
@@ -110,11 +146,15 @@ REPLAY_STATUSES = frozenset(
 
 
 def _reason_table(schema_version: int) -> dict[str, frozenset[str]]:
+    if type(schema_version) is not int:
+        raise ValueError("schema_version must be integer 1, 2 or 3")
     if schema_version == 1:
         return V1_VERDICT_REASONS
     if schema_version == 2:
         return V2_VERDICT_REASONS
-    raise ValueError("schema_version must be 1 or 2")
+    if schema_version == 3:
+        return V3_VERDICT_REASONS
+    raise ValueError("schema_version must be 1, 2 or 3")
 
 
 def reason_allowed(
@@ -122,9 +162,10 @@ def reason_allowed(
 ) -> bool:
     """Return whether ``reason`` belongs to the closed set for ``verdict``.
 
-    The default is the frozen v1 table. v0.2 evidence must pass
-    ``schema_version=2`` (or use ``reason_allowed_v2``) so a v1 verifier can
-    never silently accept a v0.2-only terminal code.
+    The default is the frozen v1 table. v0.2/v0.3 evidence must pass
+    ``schema_version=2`` / ``schema_version=3`` (or use ``reason_allowed_v2`` /
+    ``reason_allowed_v3``) so an earlier verifier can never silently accept a
+    newer-generation terminal code.
     """
     allowed = _reason_table(schema_version).get(verdict)
     return allowed is not None and reason in allowed
@@ -133,6 +174,11 @@ def reason_allowed(
 def reason_allowed_v2(verdict: str, reason: str | None) -> bool:
     """Return whether ``reason`` is a v0.2 terminal reason for ``verdict``."""
     return reason_allowed(verdict, reason, schema_version=2)
+
+
+def reason_allowed_v3(verdict: str, reason: str | None) -> bool:
+    """Return whether ``reason`` is a v0.3 terminal reason for ``verdict``."""
+    return reason_allowed(verdict, reason, schema_version=3)
 
 
 def replay_status_allowed(verdict: str, status: str) -> bool:

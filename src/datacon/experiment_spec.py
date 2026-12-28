@@ -86,33 +86,128 @@ def _text(value: Any, label: str) -> str:
         raise ExperimentSpecError(str(error)) from error
 
 
-def _ref(value: Any) -> str:
+def _ref(value: Any, *, schema_version: int = 2) -> str:
     text = _plain_text(value, "evidence_ref", MAX_REF)
     if any(character.isspace() for character in text):
         raise ExperimentSpecError("evidence_ref must not contain whitespace")
-    if text.startswith(("log/build:", "log/fuzz:")):
-        # The log/ namespace follows the §11 grammar frozen in
-        # ``contracts.parse_log_evidence_ref``; v0.1-style references
-        # (``git:diff/...``, ``patch:...``) pass through verbatim.
-        try:
-            contracts.parse_log_evidence_ref(text)
-        except ValueError as error:
-            raise ExperimentSpecError(
-                f"evidence_ref {text!r} violates the frozen log reference"
-                f" grammar: {error}"
-            ) from error
-    return text
+    try:
+        return contracts.validate_evidence_ref(
+            text, schema_version=schema_version
+        )
+    except ValueError as error:
+        raise ExperimentSpecError(str(error)) from error
 
 
-def validate_evidence_ref(value: Any) -> str:
+def validate_evidence_ref(value: Any, *, schema_version: int = 2) -> str:
     """Validate one evidence reference through the frozen ExperimentSpec/contracts grammar.
 
-    Shared by ``parse_experiment_spec`` and ``b04_eval`` so B04-H evidence
-    reference validity uses the single frozen grammar (including
-    ``contracts.parse_log_evidence_ref`` for ``log/build`` and ``log/fuzz``).
+    Shared by ``parse_experiment_spec``, ``parse_experiment_spec_v3`` and
+    ``b04_eval`` so evidence reference validity uses the single frozen grammar
+    (including closed prefix validation and v3 structured prefixes).
     Raises ``ExperimentSpecError`` on any malformed reference.
     """
-    return _ref(value)
+    return _ref(value, schema_version=schema_version)
+
+
+SPEC_V3_FIELDS = (
+    "schema_version",
+    "target_symbol",
+    "target_path",
+    "target_line",
+    "input_family",
+    "mutation_constraints",
+    "oracle_spec_digest",
+    "rationale",
+    "evidence_refs",
+    "confidence",
+)
+_SPEC_V3_REQUIRED: set[str] = set(SPEC_V3_FIELDS)
+
+
+@dataclass(frozen=True)
+class ExperimentSpecV3:
+    schema_version: int
+    target_symbol: str
+    target_path: str
+    target_line: int
+    input_family: str
+    mutation_constraints: dict[str, Any]
+    oracle_spec_digest: str
+    rationale: str
+    evidence_refs: tuple[str, ...]
+    confidence: str
+
+
+def parse_experiment_spec_v3(payload: dict[str, Any]) -> ExperimentSpecV3:
+    """Parse a closed ten-field v3 ExperimentSpec (§7.2.1)."""
+    try:
+        document = jsonutil.require_object(
+            payload, required=_SPEC_V3_REQUIRED, label="ExperimentSpec"
+        )
+        schema_version = document["schema_version"]
+        if (
+            type(schema_version) is not int
+            or schema_version != contracts.SCHEMA_VERSION_V3
+        ):
+            raise ExperimentSpecError(
+                "ExperimentSpec.schema_version must be integer 3"
+            )
+        target_symbol = validate_target_symbol(
+            document["target_symbol"], "ExperimentSpec.target_symbol"
+        )
+        target_path = validate_target_path(
+            document["target_path"], "ExperimentSpec.target_path"
+        )
+        target_line = jsonutil.require_int(
+            document["target_line"],
+            "ExperimentSpec.target_line",
+            minimum=1,
+            maximum=_MAX_TARGET_LINE,
+        )
+        input_family = validate_input_family(
+            document["input_family"], "ExperimentSpec.input_family"
+        )
+        mutation_constraints = _mutation_constraints(
+            document["mutation_constraints"], "ExperimentSpec.mutation_constraints"
+        )
+        oracle_spec_digest = jsonutil.require_digest(
+            document["oracle_spec_digest"], "ExperimentSpec.oracle_spec_digest"
+        )
+        rationale = _plain_text(
+            document["rationale"], "ExperimentSpec.rationale", MAX_STATEMENT
+        )
+        refs = document["evidence_refs"]
+        if (
+            not isinstance(refs, list)
+            or not refs
+            or len(refs) > _MAX_LIST_ITEMS
+        ):
+            raise ExperimentSpecError(
+                "ExperimentSpec.evidence_refs must be a non-empty list of at"
+                f" most {_MAX_LIST_ITEMS} references"
+            )
+        evidence_refs = tuple(_ref(ref, schema_version=3) for ref in refs)
+        confidence = document["confidence"]
+        if not isinstance(confidence, str) or confidence not in CONFIDENCE_LEVELS:
+            raise ExperimentSpecError(
+                "ExperimentSpec.confidence must be low, medium or high"
+            )
+        return ExperimentSpecV3(
+            schema_version,
+            target_symbol,
+            target_path,
+            target_line,
+            input_family,
+            mutation_constraints,
+            oracle_spec_digest,
+            rationale,
+            evidence_refs,
+            confidence,
+        )
+    except ExperimentSpecError:
+        raise
+    except ValueError as error:
+        raise ExperimentSpecError(str(error)) from error
 
 
 @dataclass(frozen=True)
