@@ -241,10 +241,19 @@ class ProductionSocketFactory:
         self.read_timeout = read_timeout
         self._context_factory = context_factory
 
-    def __call__(self) -> GuardedSocket:
+    def __call__(
+        self,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+    ) -> GuardedSocket:
         return _RealGuardedSocket(
-            connect_timeout=self.connect_timeout,
-            read_timeout=self.read_timeout,
+            connect_timeout=(
+                self.connect_timeout if connect_timeout is None else connect_timeout
+            ),
+            read_timeout=(
+                self.read_timeout if read_timeout is None else read_timeout
+            ),
             context_factory=self._context_factory,
         )
 

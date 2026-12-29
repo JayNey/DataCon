@@ -38,6 +38,7 @@ from datacon.cases import (
     load_registry,
 )
 from datacon.evidence import BundleError, verify_bundle, write_bundle
+from datacon.tools import safe_http
 from datacon.tools.intel_evidence import (
     IntelDocuments,
     IntelEvidenceError,
@@ -5301,7 +5302,10 @@ def archive_blocked(
             and intake_manifest is not None
             and reason_code != "UNSUPPORTED_ECOSYSTEM"
         ):
-            norm_intake = contracts.validate_intake_manifest(intake_manifest)
+            norm_intake = contracts.validate_intake_manifest(
+                intake_manifest,
+                git_host_allowlist=safe_http.configured_git_host_allowlist(),
+            )
             intake_doc = dict(intake_manifest)
             intake_digest = jsonutil.digest_json(intake_doc)
             intake_summary = {

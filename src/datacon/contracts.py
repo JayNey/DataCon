@@ -14,7 +14,10 @@ from typing import Any
 
 from datacon import cases as case_registry
 from datacon import jsonutil
-from datacon.tools.safe_http import is_rejected_address
+from datacon.tools.safe_http import (
+    configured_git_host_allowlist,
+    is_rejected_address,
+)
 
 SCHEMA_VERSION = 1
 SCHEMA_VERSION_V2 = 2
@@ -431,9 +434,14 @@ def _validate_https_git_url(
 def validate_intake_manifest(
     value: Any,
     *,
-    git_host_allowlist: frozenset[str] = DEFAULT_GIT_HOST_ALLOWLIST,
+    git_host_allowlist: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Validate an IntakeManifest (interface-contract-delta §2)."""
+    effective_allowlist = (
+        configured_git_host_allowlist()
+        if git_host_allowlist is None
+        else git_host_allowlist
+    )
     doc = _object(
         value,
         required={
@@ -490,7 +498,7 @@ def validate_intake_manifest(
     repo_url = _validate_https_git_url(
         source["repo_url"],
         label="artifact_source.repo_url",
-        git_host_allowlist=git_host_allowlist,
+        git_host_allowlist=effective_allowlist,
     )
     vuln_commit = _git_oid(
         source["vulnerable_commit"], label="artifact_source.vulnerable_commit"
@@ -2047,7 +2055,11 @@ def _validate_request(request: Any) -> dict[str, Any]:
         raise ValueError("cve_id must match CVE-YYYY-NNNN")
 
     if version == SCHEMA_VERSION_V3:
-        target_v3 = _validate_target_v3(request["target"], cve_id)
+        target_v3 = _validate_target_v3(
+            request["target"],
+            cve_id,
+            git_host_allowlist=configured_git_host_allowlist(),
+        )
         limits_value = request["limits"] if "limits" in request else {}
         limits = _limits_v3(limits_value, require_all=False)
         return {
