@@ -41,7 +41,8 @@ ATTEMPT_STATUSES = frozenset({"started", "completed", "infra_error"})
 MAX_ATTEMPT_RESULT_BYTES = 512 * 1024
 
 
-SUPPORTED_JOB_CONTRACT_VERSIONS = (1, 2)
+SUPPORTED_JOB_CONTRACT_VERSIONS = (1, 2, 3)
+FAMILY_JOB_CONTRACT_VERSIONS = (2, 3)
 UNSUPPORTED_CONTRACT_STATUS = "unsupported_contract_version"
 
 
@@ -51,6 +52,26 @@ class StateError(RuntimeError):
 
 class UnsupportedContractVersion(StateError):
     """The job row uses a contract version unsupported by this control plane."""
+
+
+def is_family_contract(version: Any) -> bool:
+    """Return True when ``version`` is a family-scoped job contract (2 or 3)."""
+    return type(version) is int and version in FAMILY_JOB_CONTRACT_VERSIONS
+
+
+def _envelope_contract_version(envelope: Mapping[str, Any]) -> int:
+    """Return the contract version (2 or 3) of a normalized envelope."""
+    return (
+        contracts.SCHEMA_VERSION_V3
+        if envelope.get("schema_version") == contracts.SCHEMA_VERSION_V3
+        else contracts.SCHEMA_VERSION_V2
+    )
+
+
+def _allowed_admission_predicates_for(version: int) -> frozenset[str]:
+    if version == contracts.SCHEMA_VERSION_V3:
+        return frozenset({"admission-v2"})
+    return frozenset({"admission-v1"})
 
 
 def _is_supported_contract_version(
@@ -306,6 +327,7 @@ def load_job(dsn: str, job_id: UUID) -> dict[str, Any] | None:
             "SELECT job_id, request, state, stage, reason_code, last_error, "
             "state_version, generation, workflow_synced, operator_id, "
             "job_contract_version, family_id, job_kind, parent_job_id, round_no, "
+            "ecosystem, toolchain_profile, intake_digest, "
             "lease_owner, lease_expires_at, "
             "prepare_deadline_at, review_deadline_at, execute_deadline_at, "
             "approved_at, submitted_at, updated_at, verdict, verdict_reason, "
@@ -313,6 +335,68 @@ def load_job(dsn: str, job_id: UUID) -> dict[str, Any] | None:
             "FROM jobs WHERE job_id = %s",
             (job_id,),
         ).fetchone()
+
+
+def get_intake_record(dsn: str, family_id: UUID | str) -> dict[str, Any] | None:
+    """Return the immutable ``intake_records`` row for a family, if materialized."""
+    try:
+        family_uuid = uuid.UUID(str(family_id))
+    except (TypeError, ValueError) as error:
+        raise StateError("family_id must be a UUID") from error
+    with _connect(dsn) as connection:
+        row = connection.execute(
+            "SELECT intake_id, family_id, cve_id, ecosystem, intake_digest, "
+            "manifest_json, bundle_digest, created_at "
+            "FROM intake_records WHERE family_id = %s",
+            (family_uuid,),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def latest_blocked_audit_detail(
+    dsn: str, job_id: UUID | str
+) -> dict[str, Any] | None:
+    """Return the latest blocked audit event detail for a job, if any."""
+    try:
+        job_uuid = uuid.UUID(str(job_id))
+    except (TypeError, ValueError) as error:
+        raise StateError("job_id must be a UUID") from error
+    with _connect(dsn) as connection:
+        row = connection.execute(
+            "SELECT detail FROM audit_events "
+            "WHERE job_id = %s AND stage = 'blocked' "
+            "ORDER BY event_id DESC LIMIT 1",
+            (job_uuid,),
+        ).fetchone()
+    if row is None or not isinstance(row["detail"], Mapping):
+        return None
+    return dict(row["detail"])
+
+
+def latest_family_blocked_detected_ecosystem(
+    dsn: str, family_id: UUID | str
+) -> str | None:
+    """Return the latest ``detected_ecosystem`` from a family's blocked children."""
+    try:
+        family_uuid = uuid.UUID(str(family_id))
+    except (TypeError, ValueError) as error:
+        raise StateError("family_id must be a UUID") from error
+    with _connect(dsn) as connection:
+        row = connection.execute(
+            "SELECT ae.detail->>'detected_ecosystem' AS detected_ecosystem "
+            "FROM audit_events ae "
+            "JOIN jobs c ON c.job_id = ae.job_id "
+            "WHERE c.parent_job_id = %s "
+            "AND ae.stage = 'blocked' "
+            "AND ae.detail ? 'detected_ecosystem' "
+            "AND NULLIF(btrim(ae.detail->>'detected_ecosystem'), '') IS NOT NULL "
+            "ORDER BY ae.event_id DESC LIMIT 1",
+            (family_uuid,),
+        ).fetchone()
+    if row is None:
+        return None
+    value = row["detected_ecosystem"]
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def prepare_deadline_passed(dsn: str, job_id: UUID, *, generation: int) -> bool:
@@ -345,24 +429,49 @@ def claim_next(
     lease_seconds: int = LEASE_SECONDS,
     execute: bool = True,
     job_contract_version: int = 1,
+    job_contract_versions: Any = None,
     v2_worker_scope: bool = False,
 ) -> dict | None:
-    """Claim the next workable job.
+    """Claim the next workable job in ``submitted_at`` FIFO order.
 
-    ``v2_worker_scope`` (T12 B, P2 B6) narrows a v2 claim to what
-    ``workflow.run_worker`` can finish for a v2 row: execution
+    ``job_contract_versions`` (e.g. ``(2, 3)``) lets a worker claim across
+    multiple contract versions in a single FIFO query while preserving
+    ``job_contract_version`` for historical callers.
+
+    ``v2_worker_scope`` (T12 B, P2 B6) narrows a family-contract claim (v2/v3)
+    to what ``workflow.run_worker`` can finish: execution
     (READY/RUNNING/ARCHIVING), synchronization (unsynced READY/BLOCKED or
-    AWAITING_REVIEW), an expired review window and the first-plan
-    preparation (QUEUED/PREPARING guided campaign children and, T12 改9
-    增补, the fixed family's round 1). Other v2 rows in
-    QUEUED/PREPARING and any open AWAITING_REVIEW window are left untouched
-    instead of being claimed and released in a loop.
+    AWAITING_REVIEW), an expired review window, and first-plan preparation
+    (QUEUED/PREPARING guided campaign children, or fixed/targeted_repro
+    round 1).
     """
     if not isinstance(worker_id, str) or not worker_id.strip():
         raise StateError("worker_id must be non-empty")
     if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
         raise StateError("lease_seconds is invalid")
-    _require_supported_contract_version(job_contract_version)
+    if job_contract_versions is not None:
+        if isinstance(job_contract_versions, (str, bytes, Mapping)):
+            raise UnsupportedContractVersion(
+                f"unsupported job_contract_versions: {job_contract_versions!r}"
+            )
+        try:
+            raw_versions = list(job_contract_versions)
+        except TypeError as error:
+            raise UnsupportedContractVersion(
+                f"unsupported job_contract_versions: {job_contract_versions!r}"
+            ) from error
+        if not raw_versions:
+            raise UnsupportedContractVersion(
+                "job_contract_versions must be non-empty"
+            )
+        versions_list: list[int] = []
+        for candidate_version in raw_versions:
+            validated = _require_supported_contract_version(candidate_version)
+            if validated not in versions_list:
+                versions_list.append(validated)
+    else:
+        versions_list = [_require_supported_contract_version(job_contract_version)]
+    has_family_version = any(is_family_contract(v) for v in versions_list)
     execution_clause = ""
     if execute:
         execution_clause = """
@@ -372,92 +481,103 @@ def claim_next(
                OR (state IN ('RUNNING', 'ARCHIVING')
                    AND (lease_expires_at IS NULL
                         OR lease_expires_at <= clock_timestamp()))"""
-    # v2 claim gating. A family row is only claimable to synchronize a BLOCKED
-    # family; AGGREGATING/COMPLETED families must never be handed to a worker.
-    # A non-BLOCKED child may only run while its parent family is AGGREGATING,
-    # so a family rejected into BLOCKED cannot have a READY child promoted to
-    # RUNNING. BLOCKED children stay claimable even under a BLOCKED/COMPLETED
-    # family so recovery can sync them and drain the rollback gate.
+    # Family-contract (v2/v3) claim gating with same-generation parent guard.
+    # A family row is only claimable to synchronize a BLOCKED family;
+    # AGGREGATING/COMPLETED families must never be handed to a worker.
+    # A non-BLOCKED child may only run while its same-generation parent family
+    # is AGGREGATING. For targeted_repro, round 1 is human-reviewed (exempt
+    # from admissions) while round_no > 1 requires policy admissions.
     v2_parent_gate = ""
-    if job_contract_version == 2:
+    if has_family_version:
         v2_parent_gate = """
               AND (
-                  (job_kind = 'family'
-                   AND state = 'BLOCKED'
-                   AND workflow_synced = false
-                   AND NOT EXISTS (
-                       SELECT 1 FROM jobs unarchived_child
-                       WHERE unarchived_child.parent_job_id = jobs.job_id
-                         AND unarchived_child.state = 'BLOCKED'
-                         AND unarchived_child.evidence_status IS NULL
-                   ))
-                  OR (job_kind IN ('campaign', 'round')
-                      AND (
-                          state = 'BLOCKED'
-                          OR (
-                              EXISTS (
-                                  SELECT 1 FROM jobs parent_job
-                                  WHERE parent_job.job_id = jobs.parent_job_id
-                                    AND parent_job.job_contract_version = 2
-                                    AND parent_job.job_kind = 'family'
-                                    AND parent_job.state = 'AGGREGATING'
-                              )
-                              AND NOT (
-                                  state = 'READY'
-                                  AND workflow_synced = true
-                                  AND EXISTS (
-                                      SELECT 1 FROM family_envelopes pending_env
-                                      WHERE pending_env.family_id = jobs.parent_job_id
-                                        AND pending_env.status = 'pending'
+                  job_contract_version = 1
+                  OR (
+                      (job_kind = 'family'
+                       AND state = 'BLOCKED'
+                       AND workflow_synced = false
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs unarchived_child
+                           WHERE unarchived_child.parent_job_id = jobs.job_id
+                             AND unarchived_child.job_contract_version = jobs.job_contract_version
+                             AND unarchived_child.state = 'BLOCKED'
+                             AND unarchived_child.evidence_status IS NULL
+                       ))
+                      OR (job_kind IN ('campaign', 'round')
+                          AND (
+                              state = 'BLOCKED'
+                              OR (
+                                  EXISTS (
+                                      SELECT 1 FROM jobs parent_job
+                                      WHERE parent_job.job_id = jobs.parent_job_id
+                                        AND parent_job.job_contract_version = jobs.job_contract_version
+                                        AND parent_job.job_contract_version IN (2, 3)
+                                        AND parent_job.job_kind = 'family'
+                                        AND parent_job.state = 'AGGREGATING'
                                   )
-                              )
-                              AND NOT (
-                                  state = 'READY'
-                                  AND workflow_synced = true
-                                  AND job_kind = 'round'
-                                  AND (
-                                      round_no > 1
-                                      OR EXISTS (
-                                          SELECT 1 FROM jobs mode_parent
-                                          WHERE mode_parent.job_id = jobs.parent_job_id
-                                            AND COALESCE(
-                                                mode_parent.request->'exploration'->>'mode',
-                                                'fixed'
-                                            ) = 'guided'
+                                  AND NOT (
+                                      state = 'READY'
+                                      AND workflow_synced = true
+                                      AND EXISTS (
+                                          SELECT 1 FROM family_envelopes pending_env
+                                          WHERE pending_env.family_id = jobs.parent_job_id
+                                            AND pending_env.status = 'pending'
                                       )
                                   )
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM admissions a
-                                      WHERE a.parent_job_id = jobs.parent_job_id
-                                        AND a.round_no = jobs.round_no
-                                        AND a.job_id = jobs.job_id
-                                        AND a.approval_kind = 'policy'
+                                  AND NOT (
+                                      state = 'READY'
+                                      AND workflow_synced = true
+                                      AND job_kind = 'round'
+                                      AND (
+                                          round_no > 1
+                                          OR EXISTS (
+                                              SELECT 1 FROM jobs mode_parent
+                                              WHERE mode_parent.job_id = jobs.parent_job_id
+                                                AND COALESCE(
+                                                    mode_parent.request->'exploration'->>'mode',
+                                                    'fixed'
+                                                ) = 'guided'
+                                          )
+                                      )
+                                      AND NOT EXISTS (
+                                          SELECT 1 FROM admissions a
+                                          WHERE a.parent_job_id = jobs.parent_job_id
+                                            AND a.round_no = jobs.round_no
+                                            AND a.job_id = jobs.job_id
+                                            AND a.approval_kind = 'policy'
+                                      )
                                   )
                               )
-                          )
-                      ))
+                          ))
+                  )
               )"""
     v2_scope_clause = ""
-    if job_contract_version == 2 and v2_worker_scope:
+    if has_family_version and v2_worker_scope:
         v2_scope_clause = """
-              AND NOT (state IN ('QUEUED', 'PREPARING')
-                       AND job_kind IS DISTINCT FROM 'campaign'
-                       AND NOT (
-                           job_kind = 'round' AND round_no = 1
-                           AND EXISTS (
-                               SELECT 1 FROM jobs first_parent
-                               WHERE first_parent.job_id = jobs.parent_job_id
-                                 AND COALESCE(
-                                     first_parent.request->'exploration'->>'mode',
-                                     'fixed'
-                                 ) = 'fixed'
-                           )
-                       ))
-              AND NOT (
-                  state = 'AWAITING_REVIEW'
-                  AND workflow_synced = true
-                  AND (review_deadline_at IS NULL
-                       OR review_deadline_at > clock_timestamp())
+              AND (
+                  job_contract_version = 1
+                  OR (
+                      NOT (state IN ('QUEUED', 'PREPARING')
+                           AND job_kind IS DISTINCT FROM 'campaign'
+                           AND NOT (
+                               job_kind = 'round' AND round_no = 1
+                               AND EXISTS (
+                                   SELECT 1 FROM jobs first_parent
+                                   WHERE first_parent.job_id = jobs.parent_job_id
+                                     AND first_parent.job_contract_version = jobs.job_contract_version
+                                     AND COALESCE(
+                                         first_parent.request->'exploration'->>'mode',
+                                         'fixed'
+                                     ) IN ('fixed', 'targeted_repro')
+                               )
+                           ))
+                      AND NOT (
+                          state = 'AWAITING_REVIEW'
+                          AND workflow_synced = true
+                          AND (review_deadline_at IS NULL
+                               OR review_deadline_at > clock_timestamp())
+                      )
+                  )
               )"""
     with _connect(dsn) as connection:
         # A claim may run while a release is being promoted. Take the shared
@@ -473,7 +593,7 @@ def claim_next(
             f"""
             SELECT job_id, state, workflow_synced
             FROM jobs
-            WHERE job_contract_version = %s
+            WHERE job_contract_version = ANY(%s)
               AND (state = 'QUEUED'
                OR (state = 'PREPARING'
                    AND (lease_expires_at IS NULL
@@ -501,7 +621,7 @@ def claim_next(
             FOR UPDATE SKIP LOCKED
             LIMIT 1
             """,
-            (job_contract_version,),
+            (versions_list,),
         ).fetchone()
         if row is None:
             return None
@@ -565,7 +685,8 @@ def claim_next(
                       prepare_deadline_at, review_deadline_at,
                       execute_deadline_at, verdict, verdict_reason,
                       evidence_digest, evidence_path, evidence_status,
-                      evidence_error, job_kind, round_no
+                      evidence_error, job_kind, round_no,
+                      job_contract_version, family_id
             """,
             (
                 worker_id,
@@ -690,26 +811,63 @@ def _validate_later_v2_plan_in_tx(
         raise StateError(
             f"approved envelope is invalid: {error}"
         ) from error
-    if plan.get("harness_digest") != tail_envelope["harness_digest"]:
-        raise StateError(
-            "plan harness_digest does not match the approved "
-            "envelope body"
-        )
-    try:
-        tail_plan_signature = contracts.normalize_asan_signature(
-            plan["asan_signature"]
-        )
-    except (KeyError, ValueError) as error:
-        raise StateError(
-            f"plan asan_signature is invalid: {error}"
-        ) from error
-    if tail_plan_signature not in tail_envelope[
-        "accepted_signature_set"
-    ]:
-        raise StateError(
-            "plan asan_signature is outside the approved envelope "
+    plan_version = plan.get("schema_version")
+    if plan_version == contracts.SCHEMA_VERSION_V3:
+        if _envelope_contract_version(tail_envelope) != contracts.SCHEMA_VERSION_V3:
+            raise StateError(
+                "approved envelope schema_version does not match v3 plan"
+            )
+        if plan.get("driver_digest") != tail_envelope["driver_digest"]:
+            raise StateError(
+                "plan driver_digest does not match the approved envelope body"
+            )
+        if plan.get("oracle_spec_digest") != tail_envelope["oracle_spec_digest"]:
+            raise StateError(
+                "plan oracle_spec_digest does not match the approved envelope body"
+            )
+        if plan.get("ecosystem") != tail_envelope["ecosystem"]:
+            raise StateError(
+                "plan ecosystem does not match the approved envelope body"
+            )
+        if plan.get("toolchain_profile") != tail_envelope["toolchain_profile"]:
+            raise StateError(
+                "plan toolchain_profile does not match the approved envelope body"
+            )
+        plan_limits = plan.get("limits")
+        if (
+            not isinstance(plan_limits, Mapping)
+            or type(plan_limits.get("max_build_diagnose_rounds")) is not int
+            or plan_limits["max_build_diagnose_rounds"]
+            > tail_envelope["max_build_diagnose_rounds"]
+        ):
+            raise StateError(
+                "plan limits.max_build_diagnose_rounds exceeds approved envelope"
+            )
+    else:
+        if _envelope_contract_version(tail_envelope) != contracts.SCHEMA_VERSION_V2:
+            raise StateError(
+                "approved envelope schema_version does not match v2 plan"
+            )
+        if plan.get("harness_digest") != tail_envelope["harness_digest"]:
+            raise StateError(
+                "plan harness_digest does not match the approved "
+                "envelope body"
+            )
+        try:
+            tail_plan_signature = contracts.normalize_asan_signature(
+                plan["asan_signature"]
+            )
+        except (KeyError, ValueError) as error:
+            raise StateError(
+                f"plan asan_signature is invalid: {error}"
+            ) from error
+        if tail_plan_signature not in tail_envelope[
             "accepted_signature_set"
-        )
+        ]:
+            raise StateError(
+                "plan asan_signature is outside the approved envelope "
+                "accepted_signature_set"
+            )
 
 
 def freeze_plan(
@@ -759,14 +917,14 @@ def freeze_plan(
         if identity is None:
             raise StateError("job does not exist")
         _require_supported_contract_version(identity["job_contract_version"])
-        if identity["job_contract_version"] == 2:
+        if is_family_contract(identity["job_contract_version"]):
             if identity.get("job_kind") not in ("campaign", "round"):
                 raise StateError(
-                    "only a v2 campaign or round child may freeze a plan"
+                    "only a family campaign or round child may freeze a plan"
                 )
             family_id = identity.get("family_id")
             if family_id is None:
-                raise StateError("a v2 child requires a family")
+                raise StateError("a family child requires a family")
             family = connection.execute(
                 "SELECT job_id, job_kind, job_contract_version, state "
                 "FROM jobs WHERE job_id = %s FOR UPDATE",
@@ -775,10 +933,10 @@ def freeze_plan(
             if family is None:
                 raise StateError("the child family does not exist")
             if (
-                family["job_contract_version"] != 2
+                family["job_contract_version"] != identity["job_contract_version"]
                 or family["job_kind"] != "family"
             ):
-                raise StateError("the child parent is not a v2 family")
+                raise StateError("the child parent is not a matching-version family")
             if family["state"] != "AGGREGATING":
                 raise StateError(
                     f"cannot freeze a plan while the family is {family['state']}"
@@ -792,21 +950,21 @@ def freeze_plan(
                 raise PlanConflict("a different plan is already frozen")
             return True
         first_v2_plan = False
-        if job["job_contract_version"] == 2:
-            # A v2 plan carries its own identity. The database CHECK proves the
-            # job row, but it cannot prove that the plan body the worker hands
-            # us names the same family/round. Recompute the digest from the
-            # complete Plan v2 body so a caller cannot freeze an arbitrary
+        job_version = job["job_contract_version"]
+        if is_family_contract(job_version):
+            # A v2/v3 plan carries its own identity. Recompute the digest from
+            # the complete Plan body so a caller cannot freeze an arbitrary
             # document under a trusted digest string.
             if job.get("job_kind") not in ("campaign", "round"):
                 raise StateError(
-                    "only a v2 campaign or round child may freeze a plan"
+                    "only a family campaign or round child may freeze a plan"
                 )
             if not isinstance(plan, Mapping):
                 raise StateError("plan must be a JSON object")
-            if plan.get("schema_version") != 2:
+            if plan.get("schema_version") != job_version:
                 raise StateError(
-                    "a v2 job requires a plan with schema_version=2"
+                    f"a v{job_version} job requires a plan with "
+                    f"schema_version={job_version}"
                 )
             family_id_text = str(job.get("family_id"))
             if family_id_text != str(identity.get("family_id")):
@@ -830,27 +988,30 @@ def freeze_plan(
                 raise StateError("plan_digest does not match the plan body")
             exploration = _request_exploration(job.get("request")) or {}
             mode = exploration.get("mode", "fixed")
-            if mode not in ("fixed", "guided"):
+            allowed_modes = (
+                ("fixed", "guided", "targeted_repro")
+                if job_version == contracts.SCHEMA_VERSION_V3
+                else ("fixed", "guided")
+            )
+            if mode not in allowed_modes:
                 raise StateError("exploration.mode is invalid")
-            # Guided's first plan is the campaign; only fixed has a first
-            # round plan. A guided round 1 is therefore a later plan and does
-            # not open a review window or require an envelope.
+            # Guided's first plan is the campaign; fixed and targeted_repro
+            # have round 1 as their first plan. A guided round 1 is therefore
+            # a later plan and does not open a review window or require an
+            # envelope.
             first_v2_plan = job.get("job_kind") == "campaign" or (
                 job.get("job_kind") == "round"
                 and job.get("round_no") == 1
-                and mode == "fixed"
+                and mode in ("fixed", "targeted_repro")
             )
             if (
                 job.get("job_kind") == "round"
                 and job.get("round_no") == 1
-                and mode == "fixed"
+                and mode in ("fixed", "targeted_repro")
                 and plan.get("parent_approval_digest") is not None
             ):
-                # The pure plan validator cannot see the mode; the fixed
-                # first plan is the one shape that must never carry a parent
-                # approval.
                 raise StateError(
-                    "a fixed first plan must have parent_approval_digest=null"
+                    f"a {mode} first plan must have parent_approval_digest=null"
                 )
             if not first_v2_plan:
                 _validate_later_v2_plan_in_tx(connection, job, plan)
@@ -858,15 +1019,19 @@ def freeze_plan(
         if first_v2_plan:
             if envelope is None:
                 raise StateError(
-                    "a v2 first plan requires the reviewed envelope body"
+                    f"a v{job_version} first plan requires the reviewed envelope body"
                 )
             try:
                 normalized_envelope = _validate_envelope(envelope)
             except ValueError as error:
                 raise StateError(f"envelope is invalid: {error}") from error
+            if _envelope_contract_version(normalized_envelope) != job_version:
+                raise StateError(
+                    f"envelope version does not match v{job_version} job contract"
+                )
             if (
                 normalized_envelope["admission_predicate_version"]
-                not in SUPPORTED_ADMISSION_PREDICATE_VERSIONS
+                not in _allowed_admission_predicates_for(job_version)
             ):
                 raise StateError(
                     "unsupported admission_predicate_version: "
@@ -878,46 +1043,81 @@ def freeze_plan(
                 raise StateError(
                     "envelope body does not match the plan envelope_digest"
                 )
-            # The envelope is the authorization boundary, so the first plan's
-            # harness must be the one the operator reviewed. Comparing only
-            # envelope_digest binds the envelope body but not the plan field
-            # execution reads, which would let a plan name a different harness
-            # under an approved envelope digest.
-            if plan.get("harness_digest") != normalized_envelope["harness_digest"]:
-                raise StateError(
-                    "plan harness_digest does not match the reviewed envelope"
+            if job_version == contracts.SCHEMA_VERSION_V3:
+                if plan.get("driver_digest") != normalized_envelope["driver_digest"]:
+                    raise StateError(
+                        "plan driver_digest does not match the reviewed envelope"
+                    )
+                if (
+                    plan.get("oracle_spec_digest")
+                    != normalized_envelope["oracle_spec_digest"]
+                ):
+                    raise StateError(
+                        "plan oracle_spec_digest does not match the reviewed envelope"
+                    )
+                if plan.get("ecosystem") != normalized_envelope["ecosystem"]:
+                    raise StateError(
+                        "plan ecosystem does not match the reviewed envelope"
+                    )
+                if (
+                    plan.get("toolchain_profile")
+                    != normalized_envelope["toolchain_profile"]
+                ):
+                    raise StateError(
+                        "plan toolchain_profile does not match the reviewed envelope"
+                    )
+                plan_limits = plan.get("limits")
+                if (
+                    not isinstance(plan_limits, Mapping)
+                    or type(plan_limits.get("max_build_diagnose_rounds")) is not int
+                    or plan_limits["max_build_diagnose_rounds"]
+                    > normalized_envelope["max_build_diagnose_rounds"]
+                ):
+                    raise StateError(
+                        "plan limits.max_build_diagnose_rounds exceeds reviewed envelope"
+                    )
+                _assert_envelope_not_expanded(normalized_envelope, job["request"])
+                req_target = (
+                    job["request"].get("target")
+                    if isinstance(job.get("request"), Mapping)
+                    else None
                 )
-            try:
-                plan_asan_signature = contracts.normalize_asan_signature(
-                    plan["asan_signature"]
-                )
-            except (KeyError, ValueError) as error:
-                raise StateError(
-                    f"plan asan_signature is invalid: {error}"
-                ) from error
-            if plan_asan_signature not in normalized_envelope[
-                "accepted_signature_set"
-            ]:
-                raise StateError(
-                    "plan asan_signature is outside the reviewed envelope "
+                if (
+                    isinstance(req_target, Mapping)
+                    and req_target.get("mode") == "registered_case"
+                ):
+                    _assert_envelope_within_case_registry(
+                        normalized_envelope, job["request"], case_root=case_root
+                    )
+            else:
+                if plan.get("harness_digest") != normalized_envelope["harness_digest"]:
+                    raise StateError(
+                        "plan harness_digest does not match the reviewed envelope"
+                    )
+                try:
+                    plan_asan_signature = contracts.normalize_asan_signature(
+                        plan["asan_signature"]
+                    )
+                except (KeyError, ValueError) as error:
+                    raise StateError(
+                        f"plan asan_signature is invalid: {error}"
+                    ) from error
+                if plan_asan_signature not in normalized_envelope[
                     "accepted_signature_set"
+                ]:
+                    raise StateError(
+                        "plan asan_signature is outside the reviewed envelope "
+                        "accepted_signature_set"
+                    )
+                _assert_envelope_not_expanded(normalized_envelope, job["request"])
+                _assert_envelope_within_case_registry(
+                    normalized_envelope, job["request"], case_root=case_root
                 )
-            # The first envelope is an approval boundary just like a
-            # propose-envelope body: it may tighten, never widen, the request
-            # and the registered case ceilings. Without these two checks a
-            # worker could freeze the first plan with an envelope the operator
-            # never authorized.
-            _assert_envelope_not_expanded(normalized_envelope, job["request"])
-            _assert_envelope_within_case_registry(
-                normalized_envelope, job["request"], case_root=case_root
-            )
-            # Both first plans (guided campaign, fixed round 1) take their
-            # BuildSpec verbatim from the registry (delta §5 改9 增补).
-            _assert_registered_build_spec(
-                plan,
-                case_root=case_root,
-                mode="guided" if job.get("job_kind") == "campaign" else "fixed",
-            )
+                _assert_registered_build_spec(
+                    plan,
+                    case_root=case_root,
+                    mode="guided" if job.get("job_kind") == "campaign" else "fixed",
+                )
         elif envelope is not None:
             raise StateError("only the first plan may freeze an envelope")
         if job["state"] not in ("PREPARING", "AWAITING_REVIEW"):
@@ -955,7 +1155,7 @@ def freeze_plan(
             "VALUES (%s, %s, %s, %s, %s)",
             (uuid.uuid4(), job_id, plan_digest, Jsonb(plan), Jsonb(summary)),
         )
-        if job["job_contract_version"] == 2 and not first_v2_plan:
+        if is_family_contract(job["job_contract_version"]) and not first_v2_plan:
             # A later v2 plan is admitted by the T12 policy path, not by a
             # human review. It must not enter AWAITING_REVIEW or write a
             # review_deadline_at; only the frozen row is recorded here.
@@ -1026,6 +1226,7 @@ _ADMISSION_INPUT_KEYS = frozenset(
         "experiment",
         "recomputable",
         "campaign_bundle_digest",
+        "source_bundle_digest",
     }
 )
 
@@ -1090,6 +1291,23 @@ def _validate_admission_inputs(admission_inputs: Any) -> dict[str, Any]:
             )
         except ValueError as error:
             raise StateError(str(error)) from error
+    raw_source_digest = admission_inputs.get("source_bundle_digest")
+    source_bundle_digest: str | None = None
+    if raw_source_digest is not None:
+        try:
+            source_bundle_digest = jsonutil.require_digest(
+                raw_source_digest, "admission_inputs.source_bundle_digest"
+            )
+        except ValueError as error:
+            raise StateError(str(error)) from error
+    if (
+        campaign_bundle_digest is not None
+        and source_bundle_digest is not None
+        and campaign_bundle_digest != source_bundle_digest
+    ):
+        raise StateError(
+            "admission_inputs.campaign_bundle_digest and source_bundle_digest disagree"
+        )
     normalized = {
         "envelope": normalized_envelope,
         "seed_digest": seed_digest,
@@ -1097,6 +1315,8 @@ def _validate_admission_inputs(admission_inputs: Any) -> dict[str, Any]:
         "recomputable": recomputable,
         "campaign_bundle_digest": campaign_bundle_digest,
     }
+    if "source_bundle_digest" in admission_inputs:
+        normalized["source_bundle_digest"] = source_bundle_digest
     try:
         encoded = jsonutil.canonical_bytes(normalized)
     except (TypeError, ValueError) as error:
@@ -1147,8 +1367,8 @@ def create_round_child(
         raise StateError("round_no must be a positive integer")
     if not isinstance(plan, Mapping):
         raise StateError("plan must be a JSON object")
-    if plan.get("schema_version") != 2:
-        raise StateError("a round child requires a plan with schema_version=2")
+    if not is_family_contract(plan.get("schema_version")):
+        raise StateError("a round child requires a plan with schema_version in (2, 3)")
     if (
         plan.get("family_id") != str(family_id)
         or plan.get("parent_job_id") != str(family_id)
@@ -1174,8 +1394,15 @@ def create_round_child(
         if family is None:
             raise StateError("the family does not exist")
         _require_supported_contract_version(family["job_contract_version"])
-        if family["job_contract_version"] != 2 or family["job_kind"] != "family":
-            raise StateError("family_id is not a v2 family")
+        if (
+            not is_family_contract(family["job_contract_version"])
+            or family["job_kind"] != "family"
+        ):
+            raise StateError("family_id is not a v2/v3 family")
+        if plan.get("schema_version") != family["job_contract_version"]:
+            raise StateError(
+                "plan schema_version does not match family job_contract_version"
+            )
         existing = connection.execute(
             "SELECT j.job_id, j.state, p.plan_digest, p.summary FROM jobs j "
             "LEFT JOIN plans p ON p.job_id = j.job_id "
@@ -1209,7 +1436,8 @@ def create_round_child(
                 "state": existing["state"],
                 "created": False,
             }
-        if _family_mode(family["request"]) != "guided":
+        mode = _family_mode(family["request"])
+        if mode not in ("guided", "targeted_repro"):
             raise StateError("fixed families do not derive later rounds")
         if family["state"] != "AGGREGATING":
             raise StateError(
@@ -1240,16 +1468,34 @@ def create_round_child(
                 "the family already has a non-terminal child; children run "
                 "serially"
             )
-        campaigns = connection.execute(
-            "SELECT state FROM jobs "
-            "WHERE parent_job_id = %s AND job_kind = 'campaign'",
-            (family_id,),
-        ).fetchall()
-        if len(campaigns) != 1 or campaigns[0]["state"] != "COMPLETED":
-            raise StateError(
-                "guided family requires a single COMPLETED campaign child "
-                "before deriving a round"
-            )
+        if mode == "guided":
+            campaigns = connection.execute(
+                "SELECT state FROM jobs "
+                "WHERE parent_job_id = %s AND job_kind = 'campaign'",
+                (family_id,),
+            ).fetchall()
+            if len(campaigns) != 1 or campaigns[0]["state"] != "COMPLETED":
+                raise StateError(
+                    "guided family requires a single COMPLETED campaign child "
+                    "before deriving a round"
+                )
+        else:
+            # targeted_repro requires round 1 in INCONCLUSIVE + archived
+            # without requiring any campaign child (§7.3).
+            round1 = connection.execute(
+                "SELECT state, evidence_status FROM jobs "
+                "WHERE parent_job_id = %s AND job_kind = 'round' AND round_no = 1",
+                (family_id,),
+            ).fetchone()
+            if (
+                round1 is None
+                or round1["state"] != "INCONCLUSIVE"
+                or round1["evidence_status"] != "archived"
+            ):
+                raise StateError(
+                    "targeted_repro family requires an archived INCONCLUSIVE "
+                    "round 1 before deriving a later round"
+                )
         max_round = connection.execute(
             "SELECT COALESCE(MAX(round_no), 0) AS max_round FROM jobs "
             "WHERE parent_job_id = %s AND job_kind = 'round'",
@@ -1267,9 +1513,16 @@ def create_round_child(
             "INSERT INTO jobs (job_id, request, state, stage, "
             "job_contract_version, family_id, job_kind, parent_job_id, "
             "round_no, workflow_synced) "
-            "VALUES (%s, %s, 'READY', 'admission', 2, %s, 'round', %s, %s, "
+            "VALUES (%s, %s, 'READY', 'admission', %s, %s, 'round', %s, %s, "
             "true)",
-            (job_id, Jsonb(family["request"]), family_id, family_id, round_no),
+            (
+                job_id,
+                Jsonb(family["request"]),
+                family["job_contract_version"],
+                family_id,
+                family_id,
+                round_no,
+            ),
         )
         round_summary: dict[str, Any] = {}
         if normalized_inputs is not None:
@@ -1334,11 +1587,12 @@ def check_round_derivation(
             _require_supported_contract_version(family["job_contract_version"])
         if (
             family is None
-            or family["job_contract_version"] != 2
+            or not is_family_contract(family["job_contract_version"])
             or family["job_kind"] != "family"
         ):
-            raise StateError("family_id is not a v2 family")
-        if _family_mode(family["request"]) != "guided":
+            raise StateError("family_id is not a v2/v3 family")
+        mode = _family_mode(family["request"])
+        if mode not in ("guided", "targeted_repro"):
             return BudgetDecision(
                 False, None, 0, sub_reason="FIXED_FAMILY_NO_DERIVATION"
             )
@@ -1370,15 +1624,30 @@ def check_round_derivation(
             return BudgetDecision(
                 False, None, 0, sub_reason="CHILD_NOT_TERMINAL"
             )
-        campaigns = connection.execute(
-            "SELECT state FROM jobs "
-            "WHERE parent_job_id = %s AND job_kind = 'campaign'",
-            (family_id,),
-        ).fetchall()
-        if len(campaigns) != 1 or campaigns[0]["state"] != "COMPLETED":
-            return BudgetDecision(
-                False, None, 0, sub_reason="CAMPAIGN_NOT_COMPLETED"
-            )
+        if mode == "guided":
+            campaigns = connection.execute(
+                "SELECT state FROM jobs "
+                "WHERE parent_job_id = %s AND job_kind = 'campaign'",
+                (family_id,),
+            ).fetchall()
+            if len(campaigns) != 1 or campaigns[0]["state"] != "COMPLETED":
+                return BudgetDecision(
+                    False, None, 0, sub_reason="CAMPAIGN_NOT_COMPLETED"
+                )
+        else:
+            round1 = connection.execute(
+                "SELECT state, evidence_status FROM jobs "
+                "WHERE parent_job_id = %s AND job_kind = 'round' AND round_no = 1",
+                (family_id,),
+            ).fetchone()
+            if (
+                round1 is None
+                or round1["state"] != "INCONCLUSIVE"
+                or round1["evidence_status"] != "archived"
+            ):
+                return BudgetDecision(
+                    False, None, 0, sub_reason="ROUND1_NOT_ARCHIVED_INCONCLUSIVE"
+                )
         max_round = connection.execute(
             "SELECT COALESCE(MAX(round_no), 0) AS max_round FROM jobs "
             "WHERE parent_job_id = %s AND job_kind = 'round'",
@@ -1427,7 +1696,7 @@ def unadmitted_round_children(
         rows = connection.execute(
             "SELECT j.job_id, j.family_id, j.round_no, p.plan, p.summary "
             "FROM jobs j JOIN plans p ON p.job_id = j.job_id "
-            "WHERE j.job_contract_version = 2 AND j.job_kind = 'round' "
+            "WHERE j.job_contract_version IN (2, 3) AND j.job_kind = 'round' "
             "AND j.state = 'READY' AND j.stage = 'admission' "
             "AND j.generation = 0 AND j.lease_owner IS NULL "
             "AND j.updated_at <= clock_timestamp() - make_interval(secs => %s) "
@@ -1453,10 +1722,12 @@ def unarchived_blocked_families(dsn: str) -> list[dict[str, Any]]:
             for row in connection.execute(
                 "SELECT f.job_id, f.generation, f.reason_code, f.last_error "
                 "FROM jobs f "
-                "WHERE f.job_contract_version = 2 AND f.job_kind = 'family' "
+                "WHERE f.job_contract_version IN (2, 3) AND f.job_kind = 'family' "
                 "AND f.state = 'BLOCKED' AND f.evidence_status IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM jobs c "
-                "WHERE c.parent_job_id = f.job_id AND c.state = 'BLOCKED' "
+                "WHERE c.parent_job_id = f.job_id "
+                "AND c.job_contract_version = f.job_contract_version "
+                "AND c.state = 'BLOCKED' "
                 "AND c.evidence_status IS NULL) "
                 "ORDER BY f.submitted_at, f.job_id"
             ).fetchall()
@@ -1482,7 +1753,7 @@ def settle_archived_blocked_family(dsn: str, job_id: UUID) -> bool:
             "UPDATE jobs SET workflow_synced = true, lease_owner = NULL, "
             "lease_expires_at = NULL, state_version = state_version + 1, "
             "updated_at = clock_timestamp() "
-            "WHERE job_id = %s AND job_contract_version = 2 "
+            "WHERE job_id = %s AND job_contract_version IN (2, 3) "
             "AND job_kind = 'family' AND state = 'BLOCKED' "
             "AND evidence_status = 'archived' AND workflow_synced = false "
             "AND (lease_expires_at IS NULL "
@@ -1517,12 +1788,14 @@ def unarchived_blocked_campaign_children(dsn: str) -> list[dict[str, Any]]:
         rows = connection.execute(
             "SELECT job_id, family_id, reason_code, last_error, generation "
             "FROM jobs "
-            "WHERE job_contract_version = 2 "
+            "WHERE job_contract_version IN (2, 3) "
             "AND (job_kind = 'campaign' OR ("
             "job_kind = 'round' AND round_no = 1 "
             "AND NOT EXISTS (SELECT 1 FROM plans p WHERE p.job_id = jobs.job_id) "
             "AND EXISTS (SELECT 1 FROM jobs f WHERE f.job_id = jobs.parent_job_id "
-            "AND COALESCE(f.request->'exploration'->>'mode', 'fixed') = 'fixed'))) "
+            "AND f.job_contract_version = jobs.job_contract_version "
+            "AND COALESCE(f.request->'exploration'->>'mode', 'fixed') "
+            "IN ('fixed', 'targeted_repro')))) "
             "AND state = 'BLOCKED' AND evidence_status IS NULL "
             "AND (lease_expires_at IS NULL "
             "OR lease_expires_at <= clock_timestamp()) "
@@ -1544,7 +1817,7 @@ def unarchived_blocked_round_children(dsn: str) -> list[dict[str, Any]]:
             "SELECT j.job_id, j.family_id, j.round_no, j.reason_code, "
             "j.last_error, j.generation "
             "FROM jobs j "
-            "WHERE j.job_contract_version = 2 AND j.job_kind = 'round' "
+            "WHERE j.job_contract_version IN (2, 3) AND j.job_kind = 'round' "
             "AND j.state = 'BLOCKED' AND j.evidence_status IS NULL "
             "AND (j.lease_expires_at IS NULL "
             "OR j.lease_expires_at <= clock_timestamp()) "
@@ -1579,7 +1852,7 @@ def recover_uncharged_attempts(
     query = (
         "SELECT a.job_id, a.step_key, a.attempt_no, a.generation "
         "FROM attempts a JOIN jobs j ON j.job_id = a.job_id "
-        "WHERE j.job_contract_version = 2 "
+        "WHERE j.job_contract_version IN (2, 3) "
         "AND j.job_kind IN ('campaign', 'round') "
         "AND a.stage = 'execute' AND a.status = 'started' "
         "AND a.result ? 'budget' "
@@ -1857,7 +2130,7 @@ def round_needs_admission_recovery(dsn: str, job_id: UUID | str) -> bool:
         with connection.transaction():
             row = connection.execute(
                 "SELECT job_id FROM jobs "
-                "WHERE job_id = %s AND job_contract_version = 2 "
+                "WHERE job_id = %s AND job_contract_version IN (2, 3) "
                 "AND job_kind = 'round' AND state = 'READY' "
                 "AND stage = 'admission' AND generation = 0 "
                 "AND lease_owner IS NULL FOR KEY SHARE",
@@ -1908,7 +2181,7 @@ def block_round_child(
                 "reason_code = %s, last_error = %s, "
                 "state_version = state_version + 1, "
                 "updated_at = clock_timestamp() "
-                "WHERE job_id = %s AND job_contract_version = 2 "
+                "WHERE job_id = %s AND job_contract_version IN (2, 3) "
                 "AND job_kind = 'round' AND state = 'READY' "
                 "AND stage = 'admission' "
                 "AND generation = 0 AND lease_owner IS NULL "
@@ -2321,19 +2594,15 @@ def begin_execution(dsn: str, job_id: UUID, *, generation: int) -> bool:
             raise StateError("job does not exist")
         _require_supported_contract_version(identity["job_contract_version"])
         is_v2_child = (
-            identity["job_contract_version"] == 2
+            is_family_contract(identity["job_contract_version"])
             and identity["job_kind"] in ("campaign", "round")
         )
         family_id: UUID | None = None
         if is_v2_child:
             family_id = identity["family_id"]
             if family_id is None:
-                raise StateError("a v2 child requires a family")
+                raise StateError("a family child requires a family")
             # Follow the global lock order jobs(family) -> jobs(child).
-            # FOR KEY SHARE conflicts with FOR UPDATE held by propose_envelope
-            # and record_review, serializing child promotion against pending
-            # envelopes and family rejection while allowing concurrent v2
-            # children and budget charges to proceed without deadlocks.
             family = connection.execute(
                 "SELECT job_id, job_kind, job_contract_version, state, "
                 "COALESCE(request->'exploration'->>'mode', 'fixed') "
@@ -2344,10 +2613,10 @@ def begin_execution(dsn: str, job_id: UUID, *, generation: int) -> bool:
             if family is None:
                 raise StateError("the child family does not exist")
             if (
-                family["job_contract_version"] != 2
+                family["job_contract_version"] != identity["job_contract_version"]
                 or family["job_kind"] != "family"
             ):
-                raise StateError("the child parent is not a v2 family")
+                raise StateError("the child parent is not a matching-version family")
         job = _locked_job(connection, job_id, generation=generation)
         if job["state"] == "RUNNING":
             # A child that is already RUNNING keeps its idempotent re-entry even
@@ -2472,7 +2741,7 @@ def assert_archive_fence(dsn: str, job_id: UUID, *, generation: int) -> bool:
         row = connection.execute(
             "UPDATE jobs SET lease_expires_at = GREATEST("
             "lease_expires_at, clock_timestamp() + interval '60 seconds') "
-            "WHERE job_id = %s AND job_contract_version IN (1, 2) "
+            "WHERE job_id = %s AND job_contract_version IN (1, 2, 3) "
             "AND generation = %s "
             "AND state IN ('RUNNING', 'ARCHIVING') "
             "AND lease_expires_at IS NOT NULL "
@@ -2567,8 +2836,8 @@ def finish_execution(
         # locked row (not on caller input) keeps a v1 worker from writing a
         # state its own control plane cannot read.
         if state == "COMPLETED":
-            if job["job_contract_version"] != 2:
-                raise StateError("COMPLETED is only valid for a v2 job")
+            if not is_family_contract(job["job_contract_version"]):
+                raise StateError("COMPLETED is only valid for a v2/v3 job")
             # TODO(T11): the spec wording is "child job (including campaign
             # child) lands COMPLETED" (README invariant / tasks.md T10-T11),
             # while this implementation deliberately narrows it to the
@@ -2710,8 +2979,10 @@ def _complete_family_in_tx(
     if job is None:
         raise StateError("family job does not exist")
     _require_supported_contract_version(job["job_contract_version"])
-    if job["job_kind"] != "family" or job["job_contract_version"] != 2:
-        raise StateError("job is not a v2 family")
+    if job["job_kind"] != "family" or not is_family_contract(
+        job["job_contract_version"]
+    ):
+        raise StateError("job is not a v2/v3 family")
     if job["state"] == "COMPLETED":
         if (
             job["evidence_path"] == evidence_path
@@ -3102,7 +3373,7 @@ def _assert_envelope_within_case_registry(
             )
 
     signatures = ceilings.get("accepted_signature_set")
-    if signatures is not None:
+    if signatures is not None and "accepted_signature_set" in envelope:
         try:
             allowed_signatures = _envelope_signature_set(signatures)
         except ValueError as error:
@@ -3151,9 +3422,13 @@ def _assert_envelope_not_expanded(
         original_families: set[str] = set()
     else:
         original_mode = exploration.get("mode", "fixed")
-        if original_mode == "fixed" and envelope["mode"] == "guided":
+        if original_mode == "fixed" and envelope["mode"] in ("guided", "targeted_repro"):
             raise StateError(
-                "a fixed family cannot be re-opened as a guided envelope"
+                f"a fixed family cannot be re-opened as a {envelope['mode']} envelope"
+            )
+        if original_mode == "targeted_repro" and envelope["mode"] == "guided":
+            raise StateError(
+                "a targeted_repro family cannot be widened to a guided envelope"
             )
         # Missing request ceilings are treated conservatively as their fixed
         # defaults rather than as "unlimited": an absent ceiling cannot widen.
@@ -3163,7 +3438,11 @@ def _assert_envelope_not_expanded(
         ceiling_defaults = {
             "max_rounds": 1,
             "max_total_seconds": (
-                _request_execute_seconds(request) if original_mode == "fixed" else 0
+                _request_execute_seconds(request)
+                if original_mode == "fixed"
+                else min(_request_execute_seconds(request), 900)
+                if original_mode == "targeted_repro"
+                else 0
             ),
             "max_fuzz_seconds": 0,
         }
@@ -3223,10 +3502,23 @@ def _assert_envelope_not_expanded(
             f"{envelope['mutation_limits']['max_input_bytes']} exceeds the "
             f"request ceiling {original_max_input_bytes}"
         )
+    if _envelope_contract_version(envelope) == contracts.SCHEMA_VERSION_V3:
+        req_limits = request.get("limits") if isinstance(request, Mapping) else None
+        if isinstance(req_limits, Mapping) and "max_build_diagnose_rounds" in req_limits:
+            req_diag = req_limits["max_build_diagnose_rounds"]
+            if type(req_diag) is not int:
+                req_diag = 0
+        else:
+            req_diag = contracts.V3_LIMITS_DEFAULT["max_build_diagnose_rounds"]
+        if envelope["max_build_diagnose_rounds"] > req_diag:
+            raise StateError(
+                f"envelope.max_build_diagnose_rounds {envelope['max_build_diagnose_rounds']} "
+                f"exceeds the request ceiling {req_diag}"
+            )
 
 
 _ADMISSION_BINDING_UNSET = object()
-SUPPORTED_ADMISSION_PREDICATE_VERSIONS = frozenset({"admission-v1"})
+SUPPORTED_ADMISSION_PREDICATE_VERSIONS = frozenset({"admission-v1", "admission-v2"})
 _TERMINAL_JOB_STATES = frozenset(
     {
         "COMPLETED",
@@ -3258,9 +3550,10 @@ def propose_envelope(
         normalized = _validate_envelope(envelope)
     except ValueError as error:
         raise StateError(str(error)) from error
+    env_version = _envelope_contract_version(normalized)
     if (
         normalized["admission_predicate_version"]
-        not in SUPPORTED_ADMISSION_PREDICATE_VERSIONS
+        not in _allowed_admission_predicates_for(env_version)
     ):
         raise StateError(
             "unsupported admission_predicate_version: "
@@ -3288,8 +3581,12 @@ def propose_envelope(
         _require_supported_contract_version(job["job_contract_version"])
         if job["job_kind"] != "family":
             raise StateError("target job is not a family")
-        if job["job_contract_version"] != 2:
-            raise StateError("target family is not on the v2 job contract")
+        if not is_family_contract(job["job_contract_version"]):
+            raise StateError("target family is not on a v2/v3 job contract")
+        if env_version != job["job_contract_version"]:
+            raise StateError(
+                "proposed envelope version does not match family job_contract_version"
+            )
         if job["state"] != "AGGREGATING":
             raise StateError(
                 f"family is {job['state']}, not AGGREGATING"
@@ -3309,7 +3606,53 @@ def propose_envelope(
             )
 
         _assert_envelope_not_expanded(normalized, job["request"])
-        _assert_envelope_within_case_registry(normalized, job["request"])
+        if job["job_contract_version"] == contracts.SCHEMA_VERSION_V3:
+            # v3: forbid changing immutable family anchors (driver_digest,
+            # oracle_spec_digest, ecosystem, toolchain_profile) on re-approval (§7.1/§7.3).
+            tail = _family_approval_chain_tail(connection, family_id)
+            if tail is None:
+                raise StateError(
+                    "cannot verify immutable v3 envelope fields without prior "
+                    "approved envelope"
+                )
+            prior_env_row = connection.execute(
+                "SELECT envelope_json FROM family_envelopes "
+                "WHERE family_id = %s AND envelope_digest = %s",
+                (family_id, tail[1]),
+            ).fetchone()
+            if prior_env_row is None or not isinstance(
+                prior_env_row["envelope_json"], Mapping
+            ):
+                raise StateError(
+                    "cannot verify immutable v3 envelope fields without prior "
+                    "approved envelope"
+                )
+            prior_env = prior_env_row["envelope_json"]
+            for immutable_field in (
+                "driver_digest",
+                "oracle_spec_digest",
+                "ecosystem",
+                "toolchain_profile",
+            ):
+                if normalized[immutable_field] != prior_env.get(
+                    immutable_field
+                ):
+                    raise StateError(
+                        f"v3 propose-envelope cannot change {immutable_field} "
+                        "without starting a new family"
+                    )
+            req_target = (
+                job["request"].get("target")
+                if isinstance(job.get("request"), Mapping)
+                else None
+            )
+            if (
+                isinstance(req_target, Mapping)
+                and req_target.get("mode") == "registered_case"
+            ):
+                _assert_envelope_within_case_registry(normalized, job["request"])
+        else:
+            _assert_envelope_within_case_registry(normalized, job["request"])
 
         # Follow the global lock order jobs(family) -> jobs(child) ->
         # budget_ledger(family). Share-locking READY/RUNNING/ARCHIVING
@@ -3669,6 +4012,7 @@ def policy_admit_round(
     experiment: Mapping[str, Any] | None = None,
     recomputable: bool = True,
     campaign_bundle_digest: str | None = None,
+    source_bundle_digest: str | None = None,
     admission_id: UUID | str | None = None,
     existing_rounds: Any = (),
     approved_envelope_digest: str | None = None,
@@ -3678,6 +4022,11 @@ def policy_admit_round(
     plan_experiment_digest: Any = _ADMISSION_BINDING_UNSET,
     plan_harness_digest: Any = _ADMISSION_BINDING_UNSET,
     plan_asan_signature: Any = _ADMISSION_BINDING_UNSET,
+    plan_driver_digest: Any = _ADMISSION_BINDING_UNSET,
+    plan_oracle_spec_digest: Any = _ADMISSION_BINDING_UNSET,
+    plan_ecosystem: Any = _ADMISSION_BINDING_UNSET,
+    plan_toolchain_profile: Any = _ADMISSION_BINDING_UNSET,
+    plan_limits: Any = _ADMISSION_BINDING_UNSET,
     ledger_remaining_total_seconds: int | None = None,
 ) -> AdmissionOutcome:
     """Decide one policy round and emit exactly one admission audit event.
@@ -3782,6 +4131,8 @@ def policy_admit_round(
             )
         except ValueError as error:
             raise StateError(str(error)) from error
+    env_version = _envelope_contract_version(normalized_envelope)
+    is_v3_env = env_version == contracts.SCHEMA_VERSION_V3
     plan_harness_checked = (
         plan_harness_digest is not _ADMISSION_BINDING_UNSET
     )
@@ -3804,22 +4155,55 @@ def policy_admit_round(
             raise StateError(
                 f"plan_asan_signature is invalid: {error}"
             ) from error
+    plan_driver_checked = plan_driver_digest is not _ADMISSION_BINDING_UNSET
+    if plan_driver_checked:
+        try:
+            plan_driver_digest = jsonutil.require_digest(
+                plan_driver_digest, "plan_driver_digest"
+            )
+        except ValueError as error:
+            raise StateError(str(error)) from error
+    plan_oracle_checked = (
+        plan_oracle_spec_digest is not _ADMISSION_BINDING_UNSET
+    )
+    if plan_oracle_checked:
+        try:
+            plan_oracle_spec_digest = jsonutil.require_digest(
+                plan_oracle_spec_digest, "plan_oracle_spec_digest"
+            )
+        except ValueError as error:
+            raise StateError(str(error)) from error
+    plan_ecosystem_checked = plan_ecosystem is not _ADMISSION_BINDING_UNSET
+    plan_toolchain_checked = (
+        plan_toolchain_profile is not _ADMISSION_BINDING_UNSET
+    )
+    plan_limits_checked = plan_limits is not _ADMISSION_BINDING_UNSET
     if store is not None:
         # A store-backed decision persists an admission, so it must carry the
-        # full frozen-plan/approval binding. Optional kwargs are only safe for
-        # the pure offline recomputation path; a future caller must not be able
-        # to silently drop the approval-chain or plan checks.
+        # full frozen-plan/approval binding.
         missing_bindings = []
         if approved_envelope_digest is None:
             missing_bindings.append("approved_envelope_digest")
-        for name, value in (
+        required_store_bindings: tuple[tuple[str, Any], ...] = (
             ("plan_parent_approval_digest", plan_parent_approval_digest),
             ("plan_envelope_digest", plan_envelope_digest),
             ("plan_seed_digest", plan_seed_digest),
             ("plan_experiment_digest", plan_experiment_digest),
-            ("plan_harness_digest", plan_harness_digest),
-            ("plan_asan_signature", plan_asan_signature),
-        ):
+        )
+        if is_v3_env:
+            required_store_bindings += (
+                ("plan_driver_digest", plan_driver_digest),
+                ("plan_oracle_spec_digest", plan_oracle_spec_digest),
+                ("plan_ecosystem", plan_ecosystem),
+                ("plan_toolchain_profile", plan_toolchain_profile),
+                ("plan_limits", plan_limits),
+            )
+        else:
+            required_store_bindings += (
+                ("plan_harness_digest", plan_harness_digest),
+                ("plan_asan_signature", plan_asan_signature),
+            )
+        for name, value in required_store_bindings:
             if value is _ADMISSION_BINDING_UNSET:
                 missing_bindings.append(name)
         if missing_bindings:
@@ -3834,10 +4218,31 @@ def policy_admit_round(
             )
         except ValueError as error:
             raise StateError(str(error)) from error
+    if source_bundle_digest is not None:
+        try:
+            source_bundle_digest = jsonutil.require_digest(
+                source_bundle_digest, "source_bundle_digest"
+            )
+        except ValueError as error:
+            raise StateError(str(error)) from error
+    if (
+        campaign_bundle_digest is not None
+        and source_bundle_digest is not None
+        and campaign_bundle_digest != source_bundle_digest
+    ):
+        raise StateError(
+            "campaign_bundle_digest and source_bundle_digest disagree"
+        )
+    effective_bundle_digest = (
+        source_bundle_digest
+        if source_bundle_digest is not None
+        else campaign_bundle_digest
+    )
 
     experiment_digest: str | None = None
     experiment_expected_signature: dict[str, Any] | None = None
     experiment_signature_error: str | None = None
+    experiment_oracle_spec_digest: str | None = None
     if experiment is not None:
         if not isinstance(experiment, Mapping):
             raise StateError("experiment must be a JSON object")
@@ -3847,19 +4252,33 @@ def policy_admit_round(
             raise StateError(
                 f"experiment must be canonical JSON: {error}"
             ) from error
-        if "expected_signature" not in experiment:
-            experiment_signature_error = (
-                "ExperimentSpec is missing required field(s): expected_signature"
-            )
-        else:
-            try:
-                experiment_expected_signature = (
-                    contracts.normalize_asan_signature(
-                        experiment["expected_signature"]
-                    )
+        if is_v3_env:
+            if "oracle_spec_digest" not in experiment:
+                experiment_signature_error = (
+                    "ExperimentSpec is missing required field(s): oracle_spec_digest"
                 )
-            except ValueError as error:
-                experiment_signature_error = str(error)
+            else:
+                try:
+                    experiment_oracle_spec_digest = jsonutil.require_digest(
+                        experiment["oracle_spec_digest"],
+                        "experiment.oracle_spec_digest",
+                    )
+                except ValueError as error:
+                    experiment_signature_error = str(error)
+        else:
+            if "expected_signature" not in experiment:
+                experiment_signature_error = (
+                    "ExperimentSpec is missing required field(s): expected_signature"
+                )
+            else:
+                try:
+                    experiment_expected_signature = (
+                        contracts.normalize_asan_signature(
+                            experiment["expected_signature"]
+                        )
+                    )
+                except ValueError as error:
+                    experiment_signature_error = str(error)
 
     if not callable(clock):
         raise StateError("clock must be callable")
@@ -3987,16 +4406,80 @@ def policy_admit_round(
         reason_code = "ADMISSION_DENIED"
         sub_reason = "PLAN_ENVELOPE_MISMATCH"
     elif (
-        plan_harness_checked
+        not is_v3_env
+        and plan_harness_checked
         and plan_harness_digest != normalized_envelope["harness_digest"]
     ):
         reason_code = "HARNESS_REJECTED"
         sub_reason = "PLAN_HARNESS_MISMATCH"
-    elif plan_asan_signature_checked and experiment_signature_error is not None:
+    elif (
+        is_v3_env
+        and plan_driver_checked
+        and plan_driver_digest != normalized_envelope["driver_digest"]
+    ):
+        reason_code = "DRIVER_UNAPPROVED"
+        sub_reason = "PLAN_DRIVER_MISMATCH"
+    elif (
+        is_v3_env
+        and plan_oracle_checked
+        and plan_oracle_spec_digest != normalized_envelope["oracle_spec_digest"]
+    ):
+        reason_code = "ENVELOPE_VIOLATION"
+        sub_reason = "PLAN_ORACLE_SPEC_MISMATCH"
+    elif (
+        is_v3_env
+        and plan_oracle_checked
+        and experiment_signature_error is not None
+    ):
         reason_code = "ENVELOPE_VIOLATION"
         sub_reason = experiment_signature_error
     elif (
-        plan_asan_signature_checked
+        is_v3_env
+        and plan_oracle_checked
+        and experiment is not None
+        and plan_oracle_spec_digest != experiment_oracle_spec_digest
+    ):
+        reason_code = "ENVELOPE_VIOLATION"
+        sub_reason = "EXPERIMENT_ORACLE_SPEC_MISMATCH"
+    elif (
+        is_v3_env
+        and plan_ecosystem_checked
+        and plan_ecosystem != normalized_envelope["ecosystem"]
+    ):
+        reason_code = "ENVELOPE_VIOLATION"
+        sub_reason = "PLAN_ECOSYSTEM_MISMATCH"
+    elif (
+        is_v3_env
+        and plan_toolchain_checked
+        and plan_toolchain_profile != normalized_envelope["toolchain_profile"]
+    ):
+        reason_code = "ENVELOPE_VIOLATION"
+        sub_reason = "PLAN_TOOLCHAIN_PROFILE_MISMATCH"
+    elif (
+        is_v3_env
+        and plan_limits_checked
+        and (
+            not isinstance(plan_limits, Mapping)
+            or type(plan_limits.get("max_build_diagnose_rounds")) is not int
+            or plan_limits["max_build_diagnose_rounds"]
+            > normalized_envelope["max_build_diagnose_rounds"]
+            or type(plan_limits.get("memory_mib")) is not int
+            or type(plan_limits.get("scratch_mib")) is not int
+            or plan_limits["memory_mib"] - plan_limits["scratch_mib"] < 512
+        )
+    ):
+        reason_code = "ENVELOPE_VIOLATION"
+        sub_reason = "PLAN_LIMITS_VIOLATION"
+    elif (
+        not is_v3_env
+        and plan_asan_signature_checked
+        and experiment_signature_error is not None
+    ):
+        reason_code = "ENVELOPE_VIOLATION"
+        sub_reason = experiment_signature_error
+    elif (
+        not is_v3_env
+        and plan_asan_signature_checked
         and plan_asan_signature
         not in normalized_envelope["accepted_signature_set"]
     ):
@@ -4006,7 +4489,8 @@ def policy_admit_round(
         reason_code = "ENVELOPE_VIOLATION"
         sub_reason = "PLAN_SIGNATURE_NOT_ACCEPTED"
     elif (
-        plan_asan_signature_checked
+        not is_v3_env
+        and plan_asan_signature_checked
         and experiment is not None
         and plan_asan_signature != experiment_expected_signature
     ):
@@ -4021,7 +4505,7 @@ def policy_admit_round(
     ):
         reason_code = "ADMISSION_DENIED"
         sub_reason = "PLAN_EXPERIMENT_MISMATCH"
-    elif predicate_version not in SUPPORTED_ADMISSION_PREDICATE_VERSIONS:
+    elif predicate_version not in _allowed_admission_predicates_for(env_version):
         reason_code = "ADMISSION_DENIED"
         sub_reason = "UNSUPPORTED_PREDICATE_VERSION"
     elif type(round_no) is not int or round_no < 1:
@@ -4036,17 +4520,17 @@ def policy_admit_round(
     elif available_total < 1:
         reason_code = BUDGET_EXHAUSTED
         sub_reason = BUDGET_EXHAUSTED
-    elif not recomputable and campaign_bundle_digest is None:
+    elif not recomputable and effective_bundle_digest is None:
         reason_code = "ADMISSION_DENIED"
         sub_reason = "SUPPORTING_BUNDLE_MISSING"
     elif (
-        plan_asan_signature_checked
+        (plan_asan_signature_checked or plan_oracle_checked)
         and experiment is None
         and (not plan_experiment_checked or plan_experiment_digest is None)
         and recomputable
     ):
         # Without an ExperimentSpec the only admissible explanation is a
-        # non-recomputable decision backed by the campaign bundle (checked
+        # non-recomputable decision backed by the source bundle (checked
         # above). A recomputable round cannot omit both bindings.
         reason_code = "ADMISSION_DENIED"
         sub_reason = "EXPERIMENT_OR_BUNDLE_REQUIRED"
@@ -4061,7 +4545,7 @@ def policy_admit_round(
                 sub_reason = str(error)
 
     if reason_code is None and not recomputable:
-        supporting_bundle_digest = campaign_bundle_digest
+        supporting_bundle_digest = effective_bundle_digest
 
     detail: dict[str, Any] = {
         "job_id": job_id,
@@ -4096,7 +4580,7 @@ def policy_admit_round(
         detail["actual_asan_signature"] = plan_asan_signature
     elif sub_reason == "EXPERIMENT_OR_BUNDLE_REQUIRED":
         detail["recomputable"] = recomputable
-        detail["supporting_bundle_digest"] = campaign_bundle_digest
+        detail["supporting_bundle_digest"] = effective_bundle_digest
     elif sub_reason == "PLAN_SEED_MISMATCH":
         detail["expected_seed_digest"] = plan_seed_digest
         detail["actual_seed_digest"] = seed_digest
@@ -4225,6 +4709,7 @@ def record_admission(
     experiment: Mapping[str, Any] | None = None,
     recomputable: bool = True,
     campaign_bundle_digest: str | None = None,
+    source_bundle_digest: str | None = None,
 ) -> AdmissionOutcome:
     """Persist one policy-admission decision with a three-path outcome.
 
@@ -4260,6 +4745,26 @@ def record_admission(
             )
         except ValueError as error:
             raise StateError(str(error)) from error
+    if source_bundle_digest is not None:
+        try:
+            source_bundle_digest = jsonutil.require_digest(
+                source_bundle_digest, "source_bundle_digest"
+            )
+        except ValueError as error:
+            raise StateError(str(error)) from error
+    if (
+        campaign_bundle_digest is not None
+        and source_bundle_digest is not None
+        and campaign_bundle_digest != source_bundle_digest
+    ):
+        raise StateError(
+            "campaign_bundle_digest and source_bundle_digest disagree"
+        )
+    effective_bundle_digest = (
+        source_bundle_digest
+        if source_bundle_digest is not None
+        else campaign_bundle_digest
+    )
     experiment_digest: str | None = None
     if experiment is not None:
         if not isinstance(experiment, Mapping):
@@ -4293,9 +4798,11 @@ def record_admission(
     )
 
     supporting_bundle_digest = (
-        None if recomputable else campaign_bundle_digest
+        None if recomputable else effective_bundle_digest
     )
     predicate_version = normalized_envelope["admission_predicate_version"]
+    env_version = _envelope_contract_version(normalized_envelope)
+    is_v3_env = env_version == contracts.SCHEMA_VERSION_V3
 
     with _connect(dsn) as connection:
         with connection.transaction():
@@ -4308,10 +4815,10 @@ def record_admission(
                 raise StateError("admission family does not exist")
             _require_supported_contract_version(family["job_contract_version"])
             if (
-                family["job_contract_version"] != 2
+                not is_family_contract(family["job_contract_version"])
                 or family["job_kind"] != "family"
             ):
-                raise StateError("admission target is not a v2 family")
+                raise StateError("admission target is not a v2/v3 family")
             round_job = connection.execute(
                 "SELECT job_id, job_kind, job_contract_version, family_id, "
                 "parent_job_id, round_no, state FROM jobs WHERE job_id = %s "
@@ -4324,11 +4831,15 @@ def record_admission(
                 round_job["job_contract_version"]
             )
             if (
-                round_job["job_contract_version"] != 2
+                round_job["job_contract_version"] != family["job_contract_version"]
                 or round_job["job_kind"] != "round"
             ):
                 raise StateError(
-                    "admission job_id must reference a v2 round child"
+                    "admission job_id must reference a matching-version round child"
+                )
+            if env_version != family["job_contract_version"]:
+                raise StateError(
+                    "admission envelope version does not match family job_contract_version"
                 )
             if (
                 round_job["family_id"] != family_id
@@ -4432,43 +4943,90 @@ def record_admission(
                     )
                 except ValueError as error:
                     raise StateError(str(error)) from error
-            try:
-                plan_harness_digest = jsonutil.require_digest(
-                    plan_body["harness_digest"], "plan.harness_digest"
-                )
-            except (KeyError, ValueError) as error:
-                raise StateError(
-                    "admission plan requires harness_digest"
-                ) from error
-            try:
-                plan_asan_signature = contracts.normalize_asan_signature(
-                    plan_body["asan_signature"]
-                )
-            except (KeyError, ValueError) as error:
-                raise StateError(
-                    "admission plan requires a valid asan_signature"
-                ) from error
-            plan_signature_in_envelope = (
-                plan_asan_signature
-                in normalized_envelope["accepted_signature_set"]
-            )
+            plan_harness_digest: Any = _ADMISSION_BINDING_UNSET
+            plan_asan_signature: Any = _ADMISSION_BINDING_UNSET
+            plan_driver_digest: Any = _ADMISSION_BINDING_UNSET
+            plan_oracle_spec_digest: Any = _ADMISSION_BINDING_UNSET
+            plan_ecosystem: Any = _ADMISSION_BINDING_UNSET
+            plan_toolchain_profile: Any = _ADMISSION_BINDING_UNSET
+            plan_limits: Any = _ADMISSION_BINDING_UNSET
+            plan_signature_in_envelope = True
             plan_signature_matches_experiment = True
             experiment_signature_valid = True
             experiment_expected_signature = None
-            if experiment is not None:
+            if is_v3_env:
                 try:
-                    experiment_expected_signature = (
-                        contracts.normalize_asan_signature(
-                            experiment["expected_signature"]
+                    plan_driver_digest = jsonutil.require_digest(
+                        plan_body["driver_digest"], "plan.driver_digest"
+                    )
+                except (KeyError, ValueError) as error:
+                    raise StateError(
+                        "admission v3 plan requires driver_digest"
+                    ) from error
+                try:
+                    plan_oracle_spec_digest = jsonutil.require_digest(
+                        plan_body["oracle_spec_digest"],
+                        "plan.oracle_spec_digest",
+                    )
+                except (KeyError, ValueError) as error:
+                    raise StateError(
+                        "admission v3 plan requires oracle_spec_digest"
+                    ) from error
+                plan_ecosystem = plan_body.get("ecosystem")
+                plan_toolchain_profile = plan_body.get("toolchain_profile")
+                plan_limits = plan_body.get("limits")
+                plan_signature_in_envelope = (
+                    plan_oracle_spec_digest
+                    == normalized_envelope["oracle_spec_digest"]
+                )
+                if experiment is not None:
+                    try:
+                        exp_oracle_digest = jsonutil.require_digest(
+                            experiment["oracle_spec_digest"],
+                            "experiment.oracle_spec_digest",
                         )
+                    except (KeyError, ValueError):
+                        plan_signature_matches_experiment = False
+                        experiment_signature_valid = False
+                    else:
+                        plan_signature_matches_experiment = (
+                            plan_oracle_spec_digest == exp_oracle_digest
+                        )
+            else:
+                try:
+                    plan_harness_digest = jsonutil.require_digest(
+                        plan_body["harness_digest"], "plan.harness_digest"
                     )
-                except (KeyError, ValueError):
-                    plan_signature_matches_experiment = False
-                    experiment_signature_valid = False
-                else:
-                    plan_signature_matches_experiment = (
-                        plan_asan_signature == experiment_expected_signature
+                except (KeyError, ValueError) as error:
+                    raise StateError(
+                        "admission plan requires harness_digest"
+                    ) from error
+                try:
+                    plan_asan_signature = contracts.normalize_asan_signature(
+                        plan_body["asan_signature"]
                     )
+                except (KeyError, ValueError) as error:
+                    raise StateError(
+                        "admission plan requires a valid asan_signature"
+                    ) from error
+                plan_signature_in_envelope = (
+                    plan_asan_signature
+                    in normalized_envelope["accepted_signature_set"]
+                )
+                if experiment is not None:
+                    try:
+                        experiment_expected_signature = (
+                            contracts.normalize_asan_signature(
+                                experiment["expected_signature"]
+                            )
+                        )
+                    except (KeyError, ValueError):
+                        plan_signature_matches_experiment = False
+                        experiment_signature_valid = False
+                    else:
+                        plan_signature_matches_experiment = (
+                            plan_asan_signature == experiment_expected_signature
+                        )
             existing = connection.execute(
                 "SELECT admission_id, job_id, parent_job_id, round_no, "
                 "approval_kind, envelope_digest, parent_approval_digest, "
@@ -4551,13 +5109,33 @@ def record_admission(
                         and plan_approval_row["envelope_digest"]
                         == envelope_digest
                     )
+                driver_or_harness_ok = (
+                    plan_driver_digest == normalized_envelope["driver_digest"]
+                    if is_v3_env
+                    else plan_harness_digest
+                    == normalized_envelope["harness_digest"]
+                )
+                v3_plan_bindings_ok = not is_v3_env or (
+                    plan_ecosystem == normalized_envelope["ecosystem"]
+                    and plan_toolchain_profile
+                    == normalized_envelope["toolchain_profile"]
+                    and isinstance(plan_limits, Mapping)
+                    and type(plan_limits.get("max_build_diagnose_rounds"))
+                    is int
+                    and plan_limits["max_build_diagnose_rounds"]
+                    <= normalized_envelope["max_build_diagnose_rounds"]
+                    and type(plan_limits.get("memory_mib")) is int
+                    and type(plan_limits.get("scratch_mib")) is int
+                    and plan_limits["memory_mib"] - plan_limits["scratch_mib"]
+                    >= 512
+                )
                 same_inputs = (
                     experiment_violation is None
                     and str(existing["job_id"]) == str(job_id)
                     and existing["envelope_digest"] == envelope_digest
                     and plan_envelope_digest == envelope_digest
-                    and plan_harness_digest
-                    == normalized_envelope["harness_digest"]
+                    and driver_or_harness_ok
+                    and v3_plan_bindings_ok
                     and plan_signature_in_envelope
                     and plan_signature_matches_experiment
                     and plan_seed_digest == seed_digest
@@ -4597,24 +5175,47 @@ def record_admission(
                 # ADMISSION_DENIED/ROUND_ALREADY_ADMITTED, not a raw error that
                 # would leave the conflict unaudited.
                 harness_mismatch = (
-                    experiment_violation is None
+                    not is_v3_env
+                    and experiment_violation is None
                     and envelope_is_bound
                     and plan_harness_digest
                     != normalized_envelope["harness_digest"]
                 )
+                driver_mismatch = (
+                    is_v3_env
+                    and experiment_violation is None
+                    and envelope_is_bound
+                    and plan_driver_digest
+                    != normalized_envelope["driver_digest"]
+                )
                 if harness_mismatch:
                     denied_reason_code = "HARNESS_REJECTED"
                     denied_sub_reason = "PLAN_HARNESS_MISMATCH"
+                elif driver_mismatch:
+                    denied_reason_code = "DRIVER_UNAPPROVED"
+                    denied_sub_reason = "PLAN_DRIVER_MISMATCH"
                 elif not plan_signature_in_envelope:
                     denied_reason_code = "ENVELOPE_VIOLATION"
-                    denied_sub_reason = "PLAN_SIGNATURE_NOT_ACCEPTED"
+                    denied_sub_reason = (
+                        "PLAN_ORACLE_SPEC_MISMATCH"
+                        if is_v3_env
+                        else "PLAN_SIGNATURE_NOT_ACCEPTED"
+                    )
                 elif (
                     experiment is not None
                     and experiment_signature_valid
                     and not plan_signature_matches_experiment
                 ):
-                    denied_reason_code = "ADMISSION_DENIED"
-                    denied_sub_reason = "PLAN_SIGNATURE_MISMATCH"
+                    denied_reason_code = (
+                        "ENVELOPE_VIOLATION"
+                        if is_v3_env
+                        else "ADMISSION_DENIED"
+                    )
+                    denied_sub_reason = (
+                        "EXPERIMENT_ORACLE_SPEC_MISMATCH"
+                        if is_v3_env
+                        else "PLAN_SIGNATURE_MISMATCH"
+                    )
                 else:
                     denied_reason_code = (
                         "ENVELOPE_VIOLATION"
@@ -4774,6 +5375,7 @@ def record_admission(
                 experiment=experiment,
                 recomputable=recomputable,
                 campaign_bundle_digest=campaign_bundle_digest,
+                source_bundle_digest=source_bundle_digest,
                 approved_envelope_digest=approved_envelope_digest,
                 plan_parent_approval_digest=plan_parent_approval_digest,
                 plan_envelope_digest=plan_envelope_digest,
@@ -4781,6 +5383,11 @@ def record_admission(
                 plan_experiment_digest=plan_experiment_digest,
                 plan_harness_digest=plan_harness_digest,
                 plan_asan_signature=plan_asan_signature,
+                plan_driver_digest=plan_driver_digest,
+                plan_oracle_spec_digest=plan_oracle_spec_digest,
+                plan_ecosystem=plan_ecosystem,
+                plan_toolchain_profile=plan_toolchain_profile,
+                plan_limits=plan_limits,
                 ledger_remaining_total_seconds=ledger_remaining_total,
             )
 
@@ -5348,8 +5955,11 @@ def _initialize_budget_ledger_in_tx(
     if target is None:
         raise StateError("budget ledger family does not exist")
     _require_supported_contract_version(target["job_contract_version"])
-    if target["job_contract_version"] != 2 or target["job_kind"] != "family":
-        raise StateError("budget ledger target must be a v2 family job")
+    if (
+        not is_family_contract(target["job_contract_version"])
+        or target["job_kind"] != "family"
+    ):
+        raise StateError("budget ledger target must be a v3 or v2 family job")
 
     row = connection.execute(
         "INSERT INTO budget_ledger "
@@ -5625,9 +6235,17 @@ def charge_step_budget(
             _require_supported_contract_version(
                 job_row["job_contract_version"]
             )
-            if job_row["job_contract_version"] != 2:
+            if not is_family_contract(job_row["job_contract_version"]):
                 raise StateError(
-                    "budget charge job must be on the v2 job contract"
+                    "budget charge job must be on a v2/v3 job contract"
+                )
+            if (
+                family_row is not None
+                and family_row["job_contract_version"]
+                != job_row["job_contract_version"]
+            ):
+                raise StateError(
+                    "budget charge job contract version does not match family"
                 )
             if job_row["family_id"] != family_id:
                 raise StateError(
@@ -6168,13 +6786,29 @@ def _record_family_review(
                 f"approved family envelope is invalid: {error}"
             ) from error
         plan_body = plan["plan"] if isinstance(plan["plan"], Mapping) else {}
-        if (
-            plan_body.get("harness_digest")
-            != normalized_pending_envelope["harness_digest"]
-        ):
-            raise StateError(
-                "first plan harness_digest does not match the approved envelope"
-            )
+        if _envelope_contract_version(normalized_pending_envelope) == contracts.SCHEMA_VERSION_V3:
+            if (
+                plan_body.get("driver_digest")
+                != normalized_pending_envelope["driver_digest"]
+            ):
+                raise StateError(
+                    "first plan driver_digest does not match the approved envelope"
+                )
+            if (
+                plan_body.get("oracle_spec_digest")
+                != normalized_pending_envelope["oracle_spec_digest"]
+            ):
+                raise StateError(
+                    "first plan oracle_spec_digest does not match the approved envelope"
+                )
+        else:
+            if (
+                plan_body.get("harness_digest")
+                != normalized_pending_envelope["harness_digest"]
+            ):
+                raise StateError(
+                    "first plan harness_digest does not match the approved envelope"
+                )
         # reviews is a first-round record only; a changed-envelope re-approval
         # appends to family_approvals and must not rewrite it.
         if first_round:
@@ -6380,7 +7014,9 @@ def record_review(
         # A v2 review is family-scoped: the target is the family row and the
         # envelope/approval ledger below is the only review record. A v2 child
         # is never a review entrypoint, so it still fails closed.
-        if job["job_kind"] == "family" and job["job_contract_version"] == 2:
+        if job["job_kind"] == "family" and is_family_contract(
+            job["job_contract_version"]
+        ):
             return _record_family_review(
                 connection,
                 job_id,
@@ -6392,7 +7028,7 @@ def record_review(
                 pending_blocked=pending_blocked,
             )
         if job["job_contract_version"] != 1:
-            raise StateError("v2 review target must be a family job")
+            raise StateError("family-contract review target must be a family job")
         plan = connection.execute(
             "SELECT plan_digest FROM plans WHERE job_id = %s", (job_id,)
         ).fetchone()
@@ -6656,7 +7292,7 @@ def expire_review(dsn: str, job_id: UUID, generation: int) -> bool:
         family_id: UUID | None = None
         family: dict[str, Any] | None = None
         if (
-            identity["job_contract_version"] == 2
+            is_family_contract(identity["job_contract_version"])
             and identity["job_kind"] in ("campaign", "round")
             and identity["family_id"] is not None
         ):
@@ -6802,7 +7438,7 @@ def expire_pending_envelopes(dsn: str) -> int:
             "WHERE fa.family_id = fe.family_id) "
             "AND j.state = 'AGGREGATING' "
             "AND j.job_kind = 'family' "
-            "AND j.job_contract_version = 2 "
+            "AND j.job_contract_version IN (2, 3) "
             "ORDER BY fe.review_deadline_at, fe.envelope_id"
         ).fetchall()
         for candidate in candidates:
@@ -6909,9 +7545,10 @@ class FamilyTerminalWithoutIndex(StateError):
 
 def _family_children(connection, family_id: UUID) -> list[dict[str, Any]]:
     return connection.execute(
-        "SELECT j.job_id, j.job_kind, j.round_no, j.state, j.verdict, "
-        "j.reason_code, j.evidence_status, j.evidence_path, j.evidence_digest, "
-        "j.workflow_synced, p.plan_digest "
+        "SELECT j.job_id, j.job_contract_version, j.job_kind, j.round_no, "
+        "j.state, j.verdict, j.reason_code, j.evidence_status, "
+        "j.evidence_path, j.evidence_digest, j.workflow_synced, "
+        "p.plan_digest, p.summary AS plan_summary "
         "FROM jobs j LEFT JOIN plans p ON p.job_id = j.job_id "
         "WHERE j.parent_job_id = %s "
         "ORDER BY j.round_no NULLS FIRST, j.submitted_at, j.job_id",
@@ -6979,26 +7616,35 @@ def _family_child_is_indexable(child: Mapping[str, Any]) -> bool:
     )
 
 
-def _family_terminal_state(child: Mapping[str, Any]) -> tuple[str, str]:
+def _family_terminal_state(
+    child: Mapping[str, Any], *, contract_version: int | None = None
+) -> tuple[str, str]:
     """Map an unindexable terminal child onto a drainable family terminal.
 
-    The family reason code is the child's registered code when it is valid for
-    the target terminal, otherwise a registered fallback. No new reason_code
-    or migration is introduced.
+    Dispatches by contract version: v3 uses ``V3_BLOCKED_REASONS`` and
+    ``V3_FAILED_REASONS | {"ANALYSIS_ERROR", "RUN_INCOMPLETE"}`` (the two
+    job-level failure codes remain outside evidence-bundle ``V3_FAILED_REASONS``).
     """
+    version = (
+        contract_version
+        if contract_version is not None
+        else child.get("job_contract_version", 2)
+    )
     if child["state"] == "BLOCKED":
         family_state = "BLOCKED"
-        allowed = verdict.V2_BLOCKED_REASONS
+        allowed = (
+            verdict.V3_BLOCKED_REASONS
+            if version == contracts.SCHEMA_VERSION_V3
+            else verdict.V2_BLOCKED_REASONS
+        )
         fallback = "INVALID_STATE"
     else:
         family_state = "FAILED"
-        # ANALYSIS_ERROR is the existing job reason of a failed preparation:
-        # security-design-delta.md (model outlet: "当前分析标记为
-        # ANALYSIS_ERROR") and the v1 prepare node's FAILED/ANALYSIS_ERROR
-        # (workflow.py). A family whose first plan could not be analysed ends
-        # with it; no bundle carries it, so the evidence reason sets and the
-        # §10 top-level codes are unchanged (interface-contract-delta §10).
-        allowed = verdict.V2_FAILED_REASONS | {"ANALYSIS_ERROR"}
+        allowed = (
+            verdict.V3_FAILED_REASONS | {"ANALYSIS_ERROR", "RUN_INCOMPLETE"}
+            if version == contracts.SCHEMA_VERSION_V3
+            else verdict.V2_FAILED_REASONS | {"ANALYSIS_ERROR"}
+        )
         fallback = "EVIDENCE_WRITE_FAILED"
     reason = child["reason_code"]
     if not isinstance(reason, str) or reason not in allowed:
@@ -7031,12 +7677,23 @@ def _family_transition_decision_at(
 
     ``audit_events`` is the only source of the family-level decision: no
     evidence file is read, so the archive gate stays a pure database query.
-    The match is exact (JSON containment on both keys), so a decision made at
-    an earlier point is never adopted later. An event without
-    ``after_round_no`` never matches: this entry shipped together with that
-    field, so no production row lacks it and such a row is simply invalid.
-    The family row lock serializes writers, so a point holds at most one row.
+    For ``targeted_repro`` (``campaign_job_id is None``), matches JSON ``null``
+    strictly via ``detail->'campaign_job_id' = 'null'::jsonb`` rather than
+    converting ``None`` to ``"None"``.
     """
+    if campaign_job_id is None:
+        return connection.execute(
+            "SELECT event_id, detail, created_at FROM audit_events "
+            "WHERE job_id = %s AND event_type = %s "
+            "AND detail->'campaign_job_id' = 'null'::jsonb "
+            "AND detail @> %s "
+            "ORDER BY event_id LIMIT 1",
+            (
+                family_id,
+                FAMILY_TRANSITION_EVENT,
+                Jsonb({"after_round_no": after_round_no}),
+            ),
+        ).fetchone()
     return connection.execute(
         "SELECT event_id, detail, created_at FROM audit_events "
         "WHERE job_id = %s AND event_type = %s AND detail @> %s "
@@ -7055,17 +7712,34 @@ def _family_transition_decision_at(
 
 
 _POLICY_DENIED_ROUND_REASONS = frozenset(
-    {"ENVELOPE_VIOLATION", "ADMISSION_DENIED", "HARNESS_REJECTED"}
+    {
+        "ENVELOPE_VIOLATION",
+        "ADMISSION_DENIED",
+        "HARNESS_REJECTED",
+        "DRIVER_UNAPPROVED",
+    }
 )
 
 
 def _is_policy_denied_round(
-    child: Mapping[str, Any], admitted_job_ids: set[str]
+    child: Mapping[str, Any],
+    admitted_job_ids: set[str],
+    request: Any = None,
 ) -> bool:
-    """Return True if a round child was rejected at policy admission before running."""
+    """Return True if a round child was rejected at policy admission before running.
+
+    Human-reviewed first rounds (``mode != "guided"`` and ``round_no == 1``)
+    are explicitly excluded so a blocked ``fixed`` or ``targeted_repro`` first
+    round immediately converges the family rather than waiting forever (§7.3).
+    """
+    if child.get("job_kind") != "round":
+        return False
+    if request is not None:
+        mode = _family_mode(request)
+        if mode != "guided" and child.get("round_no") == 1:
+            return False
     return (
-        child["job_kind"] == "round"
-        and child["state"] == "BLOCKED"
+        child["state"] == "BLOCKED"
         and child["reason_code"] in _POLICY_DENIED_ROUND_REASONS
         and str(child["job_id"]) not in admitted_job_ids
     )
@@ -7077,6 +7751,8 @@ def _family_archive_disposition(
     request: Any,
     children: list[dict[str, Any]],
     ledger: Mapping[str, Any] | None,
+    *,
+    contract_version: int | None = None,
 ) -> tuple[Any, ...]:
     """Decide whether a family may archive, must wait, or ends without index.
 
@@ -7085,10 +7761,9 @@ def _family_archive_disposition(
     a current-point ``no_next_round`` decision was recorded (with at least one
     non-policy-denied round when rounds exist). ``terminal`` fires when a child
     can never enter ``family.json`` (failed or plan-less blocked evidence),
-    when the last round is FAILED or a non-policy BLOCKED terminal, or when
-    every round was policy-denied and no further legal round capacity remains
-    (§10: ``可继续其他合法轮次或终态 BLOCKED``). ``wait`` keeps the family
-    AGGREGATING so further legal rounds may be derived.
+    when the last round is FAILED or a non-policy BLOCKED terminal (including
+    human-reviewed ``targeted_repro`` round 1), or when every round was
+    policy-denied and no further legal round capacity remains.
     """
     rounds = sorted(
         (
@@ -7101,6 +7776,7 @@ def _family_archive_disposition(
     rounds_used = max((child["round_no"] for child in rounds), default=0)
     last = rounds[-1] if rounds else None
     admitted_job_ids = _family_admitted_job_ids(connection, family_id)
+    mode = _family_mode(request)
 
     unindexable = next(
         (
@@ -7111,17 +7787,21 @@ def _family_archive_disposition(
         None,
     )
     if unindexable is not None:
-        family_state, reason = _family_terminal_state(unindexable)
+        family_state, reason = _family_terminal_state(
+            unindexable, contract_version=contract_version
+        )
         return ("terminal", family_state, reason)
     last_policy_denied = last is not None and _is_policy_denied_round(
-        last, admitted_job_ids
+        last, admitted_job_ids, request
     )
     if (
         last is not None
         and last["state"] in ("BLOCKED", "FAILED")
         and not last_policy_denied
     ):
-        family_state, reason = _family_terminal_state(last)
+        family_state, reason = _family_terminal_state(
+            last, contract_version=contract_version
+        )
         return ("terminal", family_state, reason)
 
     max_rounds = _effective_family_max_rounds(connection, family_id, request)
@@ -7139,15 +7819,23 @@ def _family_archive_disposition(
         and len(campaigns) == 1
         and campaigns[0]["state"] in ("BLOCKED", "FAILED")
     ):
-        # T12 B: a campaign that was blocked (for example HARNESS_REJECTED or
-        # a corpus POLICY_DENIED) or failed can never seed a round, so the
-        # family cannot make progress: end it with the campaign's reason.
-        family_state, reason = _family_terminal_state(campaigns[0])
+        family_state, reason = _family_terminal_state(
+            campaigns[0], contract_version=contract_version
+        )
         return ("terminal", family_state, reason)
     no_next_round = False
     if len(campaigns) == 1:
         decision = _family_transition_decision_at(
             connection, family_id, campaigns[0]["job_id"], rounds_used
+        )
+        if (
+            decision is not None
+            and decision["detail"].get("decision") == "no_next_round"
+        ):
+            no_next_round = True
+    elif mode == "targeted_repro" and rounds_used >= 1:
+        decision = _family_transition_decision_at(
+            connection, family_id, None, rounds_used
         )
         if (
             decision is not None
@@ -7165,11 +7853,13 @@ def _family_archive_disposition(
             last_policy_denied
             and last is not None
             and all(
-                _is_policy_denied_round(round_child, admitted_job_ids)
+                _is_policy_denied_round(round_child, admitted_job_ids, request)
                 for round_child in rounds
             )
         ):
-            family_state, reason = _family_terminal_state(last)
+            family_state, reason = _family_terminal_state(
+                last, contract_version=contract_version
+            )
             return ("terminal", family_state, reason)
         return ("archive",)
     return ("wait",)
@@ -7286,6 +7976,47 @@ def _family_status(connection, row: Mapping[str, Any]) -> dict[str, Any]:
     evidence_view = _family_evidence_view(row)
     if evidence_view is not None:
         payload["evidence"] = evidence_view
+    # v3 pending first-plan view: expose sanitized summary (including
+    # driver_source ONLY while the first child is AWAITING_REVIEW), while
+    # always hiding _HIDDEN_PLAN_SUMMARY_KEYS (§7.2 / §9.2).
+    if row.get("job_contract_version") == contracts.SCHEMA_VERSION_V3:
+        mode = _family_mode(request)
+        first_child = next(
+            (
+                child
+                for child in children
+                if (
+                    child["job_kind"] == "campaign"
+                    if mode == "guided"
+                    else (
+                        child["job_kind"] == "round"
+                        and child["round_no"] == 1
+                    )
+                )
+            ),
+            None,
+        )
+        if (
+            row["state"] == "AGGREGATING"
+            and first_child is not None
+            and first_child["state"] == "AWAITING_REVIEW"
+            and first_child.get("plan_digest") is not None
+        ):
+            raw_summary = first_child.get("plan_summary")
+            public_summary = (
+                {
+                    key: value
+                    for key, value in raw_summary.items()
+                    if key not in _HIDDEN_PLAN_SUMMARY_KEYS
+                }
+                if isinstance(raw_summary, Mapping)
+                else raw_summary
+            )
+            payload["pending_plan"] = {
+                "job_id": str(first_child["job_id"]),
+                "plan_digest": first_child["plan_digest"],
+                "summary": public_summary,
+            }
     return payload
 
 
@@ -7365,7 +8096,7 @@ def _family_has_uncharged_attempts(connection, family_id: UUID) -> bool:
         "SELECT 1 FROM attempts a "
         "JOIN jobs c ON c.job_id = a.job_id "
         "WHERE c.parent_job_id = %s "
-        "AND c.job_contract_version = 2 "
+        "AND c.job_contract_version IN (2, 3) "
         "AND c.job_kind IN ('campaign', 'round') "
         "AND a.stage = 'execute' AND a.status = 'started' "
         "AND a.result ? 'budget' "
@@ -7422,7 +8153,8 @@ def archive_family(
             with connection.transaction():
                 job = connection.execute(
                     "SELECT job_id, state, job_kind, job_contract_version, "
-                    "evidence_path, evidence_digest, evidence_status, request "
+                    "evidence_path, evidence_digest, evidence_status, request, "
+                    "ecosystem, toolchain_profile, intake_digest "
                     "FROM jobs WHERE job_id = %s FOR UPDATE",
                     (family_id,),
                 ).fetchone()
@@ -7433,9 +8165,9 @@ def archive_family(
                 )
                 if (
                     job["job_kind"] != "family"
-                    or job["job_contract_version"] != 2
+                    or not is_family_contract(job["job_contract_version"])
                 ):
-                    raise StateError("job is not a v2 family")
+                    raise StateError("job is not a v2/v3 family")
                 if job["state"] == "COMPLETED":
                     evidence_path = job["evidence_path"]
                     evidence_digest = job["evidence_digest"]
@@ -7515,6 +8247,7 @@ def archive_family(
                     job["request"],
                     children,
                     ledger,
+                    contract_version=job["job_contract_version"],
                 )
                 if disposition[0] == "wait":
                     raise FamilyNotTerminated(
@@ -7564,14 +8297,58 @@ def archive_family(
                 if approval is None:
                     raise StateError("family has no approval chain")
 
-                document = evidence.build_family_index(
-                    family_id=family_id,
-                    created_at=_family_archive_timestamp(now, db_now),
-                    family_approval_digest=approval[0],
-                    rounds=rounds,
-                    campaign=campaign,
-                    budget=budget_summary(ledger, charges),
-                )
+                if job["job_contract_version"] == contracts.SCHEMA_VERSION_V3:
+                    v3_ecosystem = job.get("ecosystem")
+                    v3_intake_digest = job.get("intake_digest")
+                    if v3_ecosystem is None or v3_intake_digest is None:
+                        intake_row = connection.execute(
+                            "SELECT ecosystem, intake_digest "
+                            "FROM intake_records WHERE family_id = %s",
+                            (family_id,),
+                        ).fetchone()
+                        if intake_row is not None:
+                            if v3_ecosystem is None:
+                                v3_ecosystem = intake_row["ecosystem"]
+                            if v3_intake_digest is None:
+                                v3_intake_digest = intake_row["intake_digest"]
+                    if (
+                        v3_ecosystem is None or v3_intake_digest is None
+                    ) and children:
+                        first_plan_row = connection.execute(
+                            "SELECT plan FROM plans WHERE job_id = %s",
+                            (children[0]["job_id"],),
+                        ).fetchone()
+                        if first_plan_row is not None and isinstance(
+                            first_plan_row["plan"], Mapping
+                        ):
+                            if v3_ecosystem is None:
+                                v3_ecosystem = first_plan_row["plan"].get(
+                                    "ecosystem"
+                                )
+                            if v3_intake_digest is None:
+                                v3_intake_digest = first_plan_row["plan"].get(
+                                    "intake_digest"
+                                )
+                    document = evidence.build_family_index(
+                        family_id=family_id,
+                        created_at=_family_archive_timestamp(now, db_now),
+                        family_approval_digest=approval[0],
+                        rounds=rounds,
+                        campaign=campaign,
+                        budget=budget_summary(ledger, charges),
+                        schema_version=contracts.SCHEMA_VERSION_V3,
+                        ecosystem=v3_ecosystem,
+                        intake_digest=v3_intake_digest,
+                    )
+                else:
+                    document = evidence.build_family_index(
+                        family_id=family_id,
+                        created_at=_family_archive_timestamp(now, db_now),
+                        family_approval_digest=approval[0],
+                        rounds=rounds,
+                        campaign=campaign,
+                        budget=budget_summary(ledger, charges),
+                    )
                 # Track whether this call actually wrote bytes. A crash-
                 # recovery retry that reuses the existing index must keep its
                 # bytes/created_at even if the pointer commit then fails, so
@@ -7641,10 +8418,11 @@ def record_family_archive_failure(
             if family is None:
                 raise StateError("family job does not exist")
             _require_supported_contract_version(
-                family["job_contract_version"], allowed=(2,)
+                family["job_contract_version"],
+                allowed=FAMILY_JOB_CONTRACT_VERSIONS,
             )
             if family["job_kind"] != "family":
-                raise StateError("job is not a v2 family")
+                raise StateError("job is not a v2/v3 family")
             connection.execute(
                 "INSERT INTO audit_events "
                 "(job_id, stage, attempt_no, event_type, reason_code, detail, "
@@ -7700,7 +8478,7 @@ def _converge_family_without_index(
             if (
                 family is None
                 or family["job_kind"] != "family"
-                or family["job_contract_version"] != 2
+                or not is_family_contract(family["job_contract_version"])
                 or family["state"] != "AGGREGATING"
             ):
                 return False
@@ -7733,16 +8511,35 @@ def _converge_family_without_index(
             ).fetchone()
             if updated is None:
                 return False
+            audit_detail: dict[str, Any] = {
+                "state": family_state,
+                "message": _truncate(message),
+            }
+            if reason_code == "UNSUPPORTED_ECOSYSTEM":
+                detected_row = connection.execute(
+                    "SELECT ae.detail->>'detected_ecosystem' AS detected_ecosystem "
+                    "FROM audit_events ae "
+                    "JOIN jobs c ON c.job_id = ae.job_id "
+                    "WHERE c.parent_job_id = %s "
+                    "AND ae.stage = 'blocked' "
+                    "AND ae.detail ? 'detected_ecosystem' "
+                    "AND NULLIF(btrim(ae.detail->>'detected_ecosystem'), '') IS NOT NULL "
+                    "ORDER BY ae.event_id DESC LIMIT 1",
+                    (family_id,),
+                ).fetchone()
+                if detected_row is not None and isinstance(
+                    detected_row["detected_ecosystem"], str
+                ):
+                    audit_detail["detected_ecosystem"] = detected_row[
+                        "detected_ecosystem"
+                    ]
             _audit(
                 connection,
                 family_id,
                 "family_terminal_without_index",
                 stage=stage,
                 reason_code=reason_code,
-                detail={
-                    "state": family_state,
-                    "message": _truncate(message),
-                },
+                detail=audit_detail,
             )
             return True
 
@@ -7767,7 +8564,7 @@ def converge_families_detailed(
             row["job_id"]
             for row in connection.execute(
                 "SELECT f.job_id FROM jobs f "
-                "WHERE f.job_contract_version = 2 AND f.job_kind = 'family' "
+                "WHERE f.job_contract_version IN (2, 3) AND f.job_kind = 'family' "
                 "AND f.state = 'AGGREGATING' "
                 "AND EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = f.job_id) "
                 "AND NOT EXISTS ("
@@ -7781,7 +8578,8 @@ def converge_families_detailed(
                 "AND NOT EXISTS ("
                 "SELECT 1 FROM attempts a JOIN jobs c ON c.job_id = a.job_id "
                 "WHERE c.parent_job_id = f.job_id "
-                "AND c.job_contract_version = 2 "
+                "AND c.job_contract_version = f.job_contract_version "
+                "AND c.job_contract_version IN (2, 3) "
                 "AND c.job_kind IN ('campaign', 'round') "
                 "AND a.stage = 'execute' AND a.status = 'started' "
                 "AND a.result ? 'budget' "
@@ -7845,7 +8643,7 @@ def converge_families(
 
 
 def _transition_decision_detail(
-    campaign_job_id: UUID,
+    campaign_job_id: UUID | None,
     after_round_no: Any,
     decision: Any,
     reason_code: Any,
@@ -7856,9 +8654,15 @@ def _transition_decision_detail(
 
     Every field is checked for exact type and range; any combination not
     listed in the contract is refused before the database is touched.
+    ``campaign_job_id=None`` is permitted only for ``targeted_repro`` at
+    ``after_round_no >= 1`` and is written as JSON ``null`` (never ``"None"``).
     """
     if type(after_round_no) is not int or after_round_no < 0:
         raise StateError("after_round_no must be a non-negative integer")
+    if campaign_job_id is None and after_round_no == 0:
+        raise StateError(
+            "campaign_job_id=None is only valid for after_round_no >= 1"
+        )
     if decision not in FAMILY_TRANSITION_DECISIONS:
         raise StateError(
             "decision must be 'next_round' or 'no_next_round'"
@@ -7894,7 +8698,9 @@ def _transition_decision_detail(
         if next_round_no != after_round_no + 1:
             raise StateError("next_round requires next_round_no = after_round_no + 1")
     return {
-        "campaign_job_id": str(campaign_job_id),
+        "campaign_job_id": (
+            None if campaign_job_id is None else str(campaign_job_id)
+        ),
         "after_round_no": after_round_no,
         "decision": decision,
         "candidate_seed_count": candidate_seed_count,
@@ -7924,13 +8730,18 @@ def _transition_decision_record(
 
 
 def _check_transition_point(
-    connection, family_id: UUID, after_round_no: int
+    connection,
+    family_id: UUID,
+    after_round_no: int,
+    *,
+    request: Any = None,
 ) -> None:
     """Require the family to stand exactly at the requested decision point.
 
     ``after_round_no=0`` is the campaign point: no round child exists yet.
     ``after_round_no=k`` is the point after round k: the highest round is k
-    and it ended ``INCONCLUSIVE`` (no conclusion); no later round exists.
+    and it ended ``INCONCLUSIVE`` or policy-denied (never human-reviewed
+    ``targeted_repro`` round 1); no later round exists.
     """
     rounds = connection.execute(
         "SELECT job_id, job_kind, round_no, state, reason_code FROM jobs "
@@ -7951,7 +8762,7 @@ def _check_transition_point(
         )
     admitted_job_ids = _family_admitted_job_ids(connection, family_id)
     if rounds[0]["state"] != "INCONCLUSIVE" and not _is_policy_denied_round(
-        rounds[0], admitted_job_ids
+        rounds[0], admitted_job_ids, request
     ):
         raise StateError(
             f"round {after_round_no} must be INCONCLUSIVE or policy-denied "
@@ -7960,7 +8771,11 @@ def _check_transition_point(
 
 
 def family_transition_decision(
-    dsn: str, family_id: UUID, *, campaign_job_id: UUID, after_round_no: int
+    dsn: str,
+    family_id: UUID,
+    *,
+    campaign_job_id: UUID | None,
+    after_round_no: int,
 ) -> dict[str, Any] | None:
     """Return the decision already recorded at one point, or None (read-only)."""
     with _connect(dsn) as connection:
@@ -7971,11 +8786,11 @@ def family_transition_decision(
 
 
 def family_transition_inputs(dsn: str, family_id: UUID) -> dict[str, Any] | None:
-    """Read what the runtime needs to decide a guided family transition.
+    """Read what the runtime needs to decide a guided or targeted_repro transition.
 
-    Returns None unless ``family_id`` is a v2 guided family. The snapshot is
-    lock-free and advisory: every write it leads to (decision, child,
-    admission) re-validates under the family lock.
+    Returns None unless ``family_id`` is a v2/v3 guided or targeted_repro
+    family. For ``targeted_repro`` (no campaign), also returns ``round1_plan``
+    and ``round1_summary`` so callers have round 1's plan and build metadata.
     """
     with _connect(dsn) as connection:
         family = connection.execute(
@@ -7985,9 +8800,9 @@ def family_transition_inputs(dsn: str, family_id: UUID) -> dict[str, Any] | None
         ).fetchone()
         if (
             family is None
-            or family["job_contract_version"] != 2
+            or not is_family_contract(family["job_contract_version"])
             or family["job_kind"] != "family"
-            or _family_mode(family["request"]) != "guided"
+            or _family_mode(family["request"]) not in ("guided", "targeted_repro")
         ):
             return None
         children = [dict(row) for row in _family_children(connection, family_id)]
@@ -8011,6 +8826,24 @@ def family_transition_inputs(dsn: str, family_id: UUID) -> dict[str, Any] | None
             ).fetchone()
             campaign_plan = None if row is None else row["plan"]
             campaign_summary = None if row is None else row["summary"]
+        round1_plan = None
+        round1_summary = None
+        if not campaigns:
+            round1_child = next(
+                (
+                    child
+                    for child in children
+                    if child["job_kind"] == "round" and child["round_no"] == 1
+                ),
+                None,
+            )
+            if round1_child is not None:
+                row = connection.execute(
+                    "SELECT plan, summary FROM plans WHERE job_id = %s",
+                    (round1_child["job_id"],),
+                ).fetchone()
+                round1_plan = None if row is None else row["plan"]
+                round1_summary = None if row is None else row["summary"]
         pending = connection.execute(
             "SELECT 1 FROM family_envelopes WHERE family_id = %s "
             "AND status = 'pending' LIMIT 1",
@@ -8023,6 +8856,8 @@ def family_transition_inputs(dsn: str, family_id: UUID) -> dict[str, Any] | None
         "campaigns": campaigns,
         "campaign_plan": campaign_plan,
         "campaign_summary": campaign_summary,
+        "round1_plan": round1_plan,
+        "round1_summary": round1_summary,
         "approval_tail": None if tail is None else {
             "approval_digest": tail[0],
             "envelope_digest": tail[1],
@@ -8034,14 +8869,23 @@ def family_transition_inputs(dsn: str, family_id: UUID) -> dict[str, Any] | None
 
 
 def guided_aggregating_families(dsn: str) -> list[UUID]:
-    """List v2 guided families still AGGREGATING (transition sweep input)."""
+    """List v2/v3 guided and targeted_repro families still AGGREGATING."""
     with _connect(dsn) as connection:
         rows = connection.execute(
-            "SELECT job_id FROM jobs WHERE job_contract_version = 2 "
+            "SELECT job_id FROM jobs WHERE job_contract_version IN (2, 3) "
             "AND job_kind = 'family' AND state = 'AGGREGATING' "
-            "AND COALESCE(request->'exploration'->>'mode', 'fixed') = 'guided' "
+            "AND ("
+            "(COALESCE(request->'exploration'->>'mode', 'fixed') = 'guided' "
             "AND EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = jobs.job_id "
-            "AND c.job_kind = 'campaign' AND c.state = 'COMPLETED') "
+            "AND c.job_contract_version = jobs.job_contract_version "
+            "AND c.job_kind = 'campaign' AND c.state = 'COMPLETED')) "
+            "OR "
+            "(COALESCE(request->'exploration'->>'mode', 'fixed') = 'targeted_repro' "
+            "AND EXISTS (SELECT 1 FROM jobs r WHERE r.parent_job_id = jobs.job_id "
+            "AND r.job_contract_version = jobs.job_contract_version "
+            "AND r.job_kind = 'round' AND r.round_no = 1 "
+            "AND r.state = 'INCONCLUSIVE' AND r.evidence_status = 'archived'))"
+            ") "
             "ORDER BY submitted_at, job_id"
         ).fetchall()
     return [row["job_id"] for row in rows]
@@ -8051,7 +8895,7 @@ def record_family_transition_decision(
     dsn: str,
     family_id: UUID,
     *,
-    campaign_job_id: UUID,
+    campaign_job_id: UUID | None,
     after_round_no: int,
     decision: str,
     reason_code: str | None = None,
@@ -8060,41 +8904,21 @@ def record_family_transition_decision(
 ) -> dict[str, Any]:
     """Record one family-level transition decision at one decision point.
 
-    P2's runtime calls this once per decision point of a guided family:
-
-    * after the campaign child archived (``after_round_no=0``, edge #23/#24);
-    * after round ``k`` archived ``INCONCLUSIVE`` and the family does not
-      simply continue by budget/round rules (``after_round_no=k``, edge #26).
-
-    ``no_next_round`` requires ``candidate_seed_count=0`` and the point's
-    sub-code (``NO_CANDIDATE_SEED`` at 0, ``NO_REMAINING_SEEDS`` at k>=1) and
-    forbids ``next_round_no``. ``next_round`` forbids ``reason_code`` and
-    requires ``candidate_seed_count>=1`` and ``next_round_no=after_round_no+1``
-    within the effective ``max_rounds``.
-
-    Only the family row is locked. Exactly one ``family_transition_decided``
-    audit event is written with ``job_id=family_id``, ``stage='transition'``,
-    a NULL audit ``reason_code`` column and ``detail={campaign_job_id,
-    after_round_no, decision, candidate_seed_count, next_round_no,
-    reason_code}``. The event time is the database ``clock_timestamp()``;
-    ``created_at`` is returned as an RFC 3339 UTC string.
-
-    Idempotency is checked first, keyed by ``(campaign_job_id,
-    after_round_no)``: an identical detail returns the original record without
-    writing, even after the family reached a terminal state (that answer says
-    nothing about whether it will archive again); any other detail at the same
-    point raises ``StateError``. Decisions at different points coexist. It
-    never creates a child, writes ``family.json`` or touches the budget.
+    In ``guided`` mode ``campaign_job_id`` is the completed campaign's UUID.
+    In ``targeted_repro`` mode ``campaign_job_id`` may be ``None`` for
+    ``after_round_no >= 1`` (stored as JSON ``null`` in ``audit_events.detail``).
     """
     try:
         family_id = UUID(str(family_id))
-        campaign_job_id = UUID(str(campaign_job_id))
+        parsed_campaign_id: UUID | None = (
+            None if campaign_job_id is None else UUID(str(campaign_job_id))
+        )
     except (TypeError, ValueError) as error:
         raise StateError(
             "family_id and campaign_job_id must be UUIDs"
         ) from error
     detail = _transition_decision_detail(
-        campaign_job_id,
+        parsed_campaign_id,
         after_round_no,
         decision,
         reason_code,
@@ -8115,11 +8939,11 @@ def record_family_transition_decision(
             )
             if (
                 family["job_kind"] != "family"
-                or family["job_contract_version"] != 2
+                or not is_family_contract(family["job_contract_version"])
             ):
-                raise StateError("job is not a v2 family")
+                raise StateError("job is not a v2/v3 family")
             existing = _family_transition_decision_at(
-                connection, family_id, campaign_job_id, after_round_no
+                connection, family_id, parsed_campaign_id, after_round_no
             )
             if existing is not None:
                 if existing["detail"] != detail:
@@ -8133,19 +8957,26 @@ def record_family_transition_decision(
                     "cannot record a transition decision while the family "
                     f"is {family['state']}"
                 )
-            campaign = connection.execute(
-                "SELECT state FROM jobs WHERE job_id = %s "
-                "AND parent_job_id = %s AND job_kind = 'campaign'",
-                (campaign_job_id, family_id),
-            ).fetchone()
-            if campaign is None:
-                raise StateError(
-                    "campaign_job_id is not a campaign child of this family"
-                )
-            if campaign["state"] != "COMPLETED":
-                raise StateError(
-                    "campaign must be COMPLETED before the family decides"
-                )
+            mode = _family_mode(family["request"])
+            if parsed_campaign_id is None:
+                if mode != "targeted_repro":
+                    raise StateError(
+                        "campaign_job_id=None is only permitted for targeted_repro families"
+                    )
+            else:
+                campaign = connection.execute(
+                    "SELECT state FROM jobs WHERE job_id = %s "
+                    "AND parent_job_id = %s AND job_kind = 'campaign'",
+                    (parsed_campaign_id, family_id),
+                ).fetchone()
+                if campaign is None:
+                    raise StateError(
+                        "campaign_job_id is not a campaign child of this family"
+                    )
+                if campaign["state"] != "COMPLETED":
+                    raise StateError(
+                        "campaign must be COMPLETED before the family decides"
+                    )
             pending_envelope = connection.execute(
                 "SELECT 1 FROM family_envelopes "
                 "WHERE family_id = %s AND status = 'pending' LIMIT 1",
@@ -8153,7 +8984,9 @@ def record_family_transition_decision(
             ).fetchone()
             if pending_envelope is not None:
                 raise StateError("family has a pending envelope")
-            _check_transition_point(connection, family_id, after_round_no)
+            _check_transition_point(
+                connection, family_id, after_round_no, request=family["request"]
+            )
             if decision == "next_round":
                 max_rounds = _effective_family_max_rounds(
                     connection, family_id, family["request"]
@@ -8192,8 +9025,10 @@ def family_export_sources(dsn: str, family_id: UUID) -> dict[str, Any]:
         if job is None:
             raise StateError("family job does not exist")
         _require_supported_contract_version(job["job_contract_version"])
-        if job["job_kind"] != "family" or job["job_contract_version"] != 2:
-            raise StateError("job is not a v2 family")
+        if job["job_kind"] != "family" or not is_family_contract(
+            job["job_contract_version"]
+        ):
+            raise StateError("job is not a v2/v3 family")
         if (
             job["evidence_status"] != "archived"
             or not job["evidence_path"]
@@ -8248,6 +9083,7 @@ _STATUS_ROW_QUERY = """
                    j.verdict, j.verdict_reason, j.evidence_digest, j.evidence_path,
                    j.evidence_status, j.evidence_error,
                    j.job_contract_version, j.job_kind, j.family_id, j.request,
+                   j.ecosystem, j.toolchain_profile, j.intake_digest,
                    p.plan_digest, p.summary, p.plan, p.created_at AS plan_created_at,
                    r.decision, r.reviewer_id, r.plan_digest AS review_plan_digest,
                    r.decided_at
@@ -8259,7 +9095,15 @@ _STATUS_ROW_QUERY = """
 
 
 _HIDDEN_PLAN_SUMMARY_KEYS = frozenset(
-    {"admission_inputs", "model_audit", "intel_collection"}
+    {
+        "admission_inputs",
+        "model_audit",
+        "intel_collection",
+        "driver_draft_audit",
+    }
+)
+_CHILD_HIDDEN_PLAN_SUMMARY_KEYS = _HIDDEN_PLAN_SUMMARY_KEYS | frozenset(
+    {"driver_source"}
 )
 
 
@@ -8274,7 +9118,7 @@ def _job_status_payload(row: Mapping[str, Any]) -> dict[str, Any]:
             {
                 key: value
                 for key, value in raw_summary.items()
-                if key not in _HIDDEN_PLAN_SUMMARY_KEYS
+                if key not in _CHILD_HIDDEN_PLAN_SUMMARY_KEYS
             }
             if isinstance(raw_summary, Mapping)
             else raw_summary
