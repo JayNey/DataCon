@@ -16,6 +16,7 @@ import uuid
 
 from datacon import build_patch, build_provenance, contracts, jsonutil
 from datacon.asan import has_asan_diagnostic, parse_asan, signature_matches
+from datacon.tools import safe_http
 from datacon.tools.intel_evidence import IntelEvidenceError, verify_intel_documents
 from datacon.tools.model_outlet import (
     MODEL_AUDIT_FIELDS,
@@ -828,7 +829,10 @@ def _verify_v3_intake_and_intel(
             )
         intake_doc = _parse_json(data, "intake/manifest.json", err_cls)
         try:
-            norm_intake = contracts.validate_intake_manifest(intake_doc)
+            norm_intake = contracts.validate_intake_manifest(
+                intake_doc,
+                git_host_allowlist=safe_http.configured_git_host_allowlist(),
+            )
         except ValueError as error:
             raise err_cls("INVALID_MANIFEST", f"intake/manifest.json is invalid: {error}") from error
         computed_intake_digest = _digest_json(intake_doc, "intake/manifest.json", err_cls)
@@ -1575,7 +1579,10 @@ def _verify_v3_blocked_semantics(
     if has_intake:
         intake_doc = _parse_json(data, "intake/manifest.json", err_cls)
         try:
-            norm_intake = contracts.validate_intake_manifest(intake_doc)
+            norm_intake = contracts.validate_intake_manifest(
+                intake_doc,
+                git_host_allowlist=safe_http.configured_git_host_allowlist(),
+            )
         except ValueError as error:
             raise err_cls("INVALID_MANIFEST", f"intake/manifest.json is invalid: {error}") from error
         intake_digest = _digest_json(intake_doc, "intake/manifest.json", err_cls)

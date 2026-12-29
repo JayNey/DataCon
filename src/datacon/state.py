@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import threading
 import uuid
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from uuid import UUID
 
 import psycopg
@@ -121,6 +121,20 @@ class StaleGeneration(StateError):
 
 class PlanConflict(StateError):
     """A different plan was already frozen for this job."""
+
+
+class IntakeConflict(StateError):
+    """A different intake record was already materialized for this family."""
+
+
+PREPARE_CHECKPOINT_STEPS = frozenset(
+    {
+        "prepare:intake_advisory",
+        "prepare:intake_git",
+        "prepare:intake_deps",
+        "prepare:driver_prepare",
+    }
+)
 
 
 class RegistryMaterialError(StateError):
@@ -353,6 +367,336 @@ def get_intake_record(dsn: str, family_id: UUID | str) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def record_intake(
+    dsn: str,
+    family_id: UUID | str,
+    *,
+    manifest: Mapping[str, Any],
+    bundle_digest: str,
+    job_id: UUID | str | None = None,
+    generation: int | None = None,
+    git_host_allowlist: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Idempotently persist one validated ``IntakeManifest`` per family (UNIQUE(family_id)).
+
+    Rejects unsupported ecosystems before touching the database via
+    ``contracts.validate_intake_manifest``. On idempotent re-entry with an
+    identical ``(intake_digest, bundle_digest)``, reuses the stored record and
+    ensures ``jobs.ecosystem`` and ``jobs.intake_digest`` are backfilled; on
+    divergence raises ``IntakeConflict``. Follows the global ``family -> child``
+    lock order when ``job_id`` is supplied.
+    """
+    try:
+        family_uuid = uuid.UUID(str(family_id))
+    except (TypeError, ValueError) as error:
+        raise StateError("family_id must be a UUID") from error
+    child_uuid: UUID | None = None
+    if job_id is not None:
+        try:
+            child_uuid = uuid.UUID(str(job_id))
+        except (TypeError, ValueError) as error:
+            raise StateError("job_id must be a UUID") from error
+    try:
+        normalized = contracts.validate_intake_manifest(
+            manifest, git_host_allowlist=git_host_allowlist
+        )
+    except ValueError as error:
+        raise StateError(f"invalid IntakeManifest: {error}") from error
+    if not jsonutil.is_digest(bundle_digest):
+        raise StateError("bundle_digest must be a sha256 digest")
+    if normalized["artifact_source"]["bundle_digest"] != bundle_digest:
+        raise StateError(
+            "bundle_digest does not match manifest.artifact_source.bundle_digest"
+        )
+    intake_digest = jsonutil.digest_json(normalized)
+
+    with _connect(dsn) as connection:
+        family_row = connection.execute(
+            "SELECT job_id, job_contract_version, job_kind "
+            "FROM jobs WHERE job_id = %s FOR UPDATE",
+            (family_uuid,),
+        ).fetchone()
+        if family_row is None:
+            raise StateError("family job does not exist")
+        if (
+            family_row["job_contract_version"] != contracts.SCHEMA_VERSION_V3
+            or family_row["job_kind"] != "family"
+        ):
+            raise StateError("intake_records requires a v3 family job")
+
+        if child_uuid is not None:
+            child_row = connection.execute(
+                "SELECT job_id, family_id, parent_job_id, job_kind, state, "
+                "generation, lease_expires_at, job_contract_version "
+                "FROM jobs WHERE job_id = %s FOR UPDATE",
+                (child_uuid,),
+            ).fetchone()
+            if child_row is None:
+                raise StateError("child job does not exist")
+            if (
+                child_row["job_kind"] not in ("campaign", "round")
+                or child_row["family_id"] != family_uuid
+                or child_row["parent_job_id"] != family_uuid
+            ):
+                raise StateError(
+                    "job_id must reference a campaign or round child of the given family"
+                )
+            if generation is not None:
+                db_now = connection.execute(
+                    "SELECT clock_timestamp() AS db_now"
+                ).fetchone()["db_now"]
+                if (
+                    child_row["state"] != "PREPARING"
+                    or child_row["generation"] != generation
+                    or child_row["lease_expires_at"] is None
+                    or child_row["lease_expires_at"] <= db_now
+                ):
+                    raise StaleGeneration(
+                        "execution generation, state or lease is no longer current"
+                    )
+
+        existing = connection.execute(
+            "SELECT intake_id, family_id, cve_id, ecosystem, intake_digest, "
+            "manifest_json, bundle_digest, created_at "
+            "FROM intake_records WHERE family_id = %s",
+            (family_uuid,),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["intake_digest"] != intake_digest
+                or existing["bundle_digest"] != bundle_digest
+            ):
+                raise IntakeConflict(
+                    "a different intake record is already stored for this family"
+                )
+            connection.execute(
+                "UPDATE jobs SET ecosystem = %s, intake_digest = %s, "
+                "updated_at = clock_timestamp() WHERE family_id = %s",
+                (normalized["ecosystem"], intake_digest, family_uuid),
+            )
+            return dict(existing)
+
+        inserted = connection.execute(
+            "INSERT INTO intake_records "
+            "(intake_id, family_id, cve_id, ecosystem, intake_digest, "
+            "manifest_json, bundle_digest) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+            "RETURNING intake_id, family_id, cve_id, ecosystem, intake_digest, "
+            "manifest_json, bundle_digest, created_at",
+            (
+                uuid.uuid4(),
+                family_uuid,
+                normalized["cve_id"],
+                normalized["ecosystem"],
+                intake_digest,
+                Jsonb(normalized),
+                bundle_digest,
+            ),
+        ).fetchone()
+        connection.execute(
+            "UPDATE jobs SET ecosystem = %s, intake_digest = %s, "
+            "updated_at = clock_timestamp() WHERE family_id = %s",
+            (normalized["ecosystem"], intake_digest, family_uuid),
+        )
+        return dict(inserted)
+
+
+def completed_prepare_checkpoint(
+    dsn: str, job_id: UUID | str, *, step_key: str
+) -> dict[str, Any] | None:
+    """Return the latest completed prepare-stage checkpoint payload for ``step_key``."""
+    try:
+        job_uuid = uuid.UUID(str(job_id))
+    except (TypeError, ValueError) as error:
+        raise StateError("job_id must be a UUID") from error
+    if not isinstance(step_key, str) or not step_key.strip():
+        raise StateError("step_key must be non-empty")
+    with _connect(dsn) as connection:
+        row = connection.execute(
+            "SELECT result FROM attempts "
+            "WHERE job_id = %s AND stage = 'prepare' AND step_key = %s "
+            "AND status = 'completed' "
+            "ORDER BY generation DESC, attempt_no DESC LIMIT 1",
+            (job_uuid, step_key),
+        ).fetchone()
+    if row is None or not isinstance(row["result"], Mapping):
+        return None
+    return dict(row["result"])
+
+
+def record_prepare_checkpoint(
+    dsn: str,
+    job_id: UUID | str,
+    *,
+    step_key: str,
+    attempt_no: int,
+    generation: int,
+    input_digest: str | None,
+    status: str,
+    result: dict[str, Any] | list[Any] | None = None,
+) -> bool:
+    """Persist one prepare-phase step checkpoint into ``attempts(stage='prepare')``."""
+    try:
+        job_uuid = uuid.UUID(str(job_id))
+    except (TypeError, ValueError) as error:
+        raise StateError("job_id must be a UUID") from error
+    return record_attempt(
+        dsn,
+        job_uuid,
+        stage="prepare",
+        step_key=step_key,
+        attempt_no=attempt_no,
+        generation=generation,
+        input_digest=input_digest,
+        status=status,
+        result=result,
+    )
+
+
+def renew_prepare_lease(
+    dsn: str,
+    job_id: UUID | str,
+    *,
+    generation: int,
+    lease_seconds: int = LEASE_SECONDS,
+) -> Any:
+    """Extend a live ``PREPARING`` lease with generation fencing and deadline cap (§7.4).
+
+    Executes the exact §7.4 SQL requiring both ``lease_expires_at > clock_timestamp()``
+    and ``prepare_deadline_at IS NOT NULL AND prepare_deadline_at > clock_timestamp()``,
+    capping ``lease_expires_at`` at ``LEAST(now + lease_seconds, prepare_deadline_at)``.
+    Returns the new ``lease_expires_at`` or ``None`` when 0 rows matched (stale
+    generation, non-PREPARING state, expired lease, or expired/null deadline).
+    """
+    try:
+        job_uuid = uuid.UUID(str(job_id))
+    except (TypeError, ValueError) as error:
+        raise StateError("job_id must be a UUID") from error
+    if type(generation) is not int:
+        raise StateError("generation must be an integer")
+    if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86400:
+        raise StateError("lease_seconds must be an integer between 1 and 86400")
+    with _connect(dsn) as connection:
+        row = connection.execute(
+            "UPDATE jobs "
+            "SET lease_expires_at = LEAST("
+            "    clock_timestamp() + make_interval(secs => %s), "
+            "    prepare_deadline_at"
+            "), "
+            "    updated_at = clock_timestamp() "
+            "WHERE job_id = %s "
+            "  AND generation = %s "
+            "  AND state = 'PREPARING' "
+            "  AND lease_expires_at IS NOT NULL "
+            "  AND lease_expires_at > clock_timestamp() "
+            "  AND prepare_deadline_at IS NOT NULL "
+            "  AND prepare_deadline_at > clock_timestamp() "
+            "RETURNING lease_expires_at",
+            (lease_seconds, job_uuid, generation),
+        ).fetchone()
+    if row is None:
+        return None
+    return row["lease_expires_at"]
+
+
+class PrepareLeaseHeartbeat:
+    """Background generation-fenced lease renewal heartbeat for ``PREPARING`` work (§7.4).
+
+    Stops immediately and sets ``lost_event`` as soon as ``renew_prepare_lease``
+    returns 0 rows (stale generation, expired lease, or expired/null deadline),
+    preventing self-revocation and infinite renewal.
+    """
+
+    def __init__(
+        self,
+        dsn: str,
+        job_id: UUID | str,
+        *,
+        generation: int,
+        lease_seconds: int = LEASE_SECONDS,
+        interval_seconds: float | None = None,
+        on_lost: Callable[[], None] | None = None,
+    ) -> None:
+        self._dsn = dsn
+        self._job_id = uuid.UUID(str(job_id))
+        self._generation = generation
+        self._lease_seconds = lease_seconds
+        self._interval_seconds = (
+            max(0.5, min(lease_seconds / 3.0, 30.0))
+            if interval_seconds is None
+            else max(0.01, float(interval_seconds))
+        )
+        self._on_lost = on_lost
+        self._stop_event = threading.Event()
+        self.lost_event = threading.Event()
+        self._lock = threading.Lock()
+        self._renewals = 0
+        self._last_lease_expires_at: Any = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_lost(self) -> bool:
+        return self.lost_event.is_set()
+
+    @property
+    def renewals(self) -> int:
+        with self._lock:
+            return self._renewals
+
+    @property
+    def last_lease_expires_at(self) -> Any:
+        with self._lock:
+            return self._last_lease_expires_at
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self._interval_seconds):
+            try:
+                renewed = renew_prepare_lease(
+                    self._dsn,
+                    self._job_id,
+                    generation=self._generation,
+                    lease_seconds=self._lease_seconds,
+                )
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                # Transient connection blip; let the next tick re-check fencing.
+                continue
+            except Exception:  # noqa: BLE001 - fail closed on unexpected state error
+                renewed = None
+            if renewed is None:
+                self.lost_event.set()
+                if self._on_lost is not None:
+                    try:
+                        self._on_lost()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+            with self._lock:
+                self._renewals += 1
+                self._last_lease_expires_at = renewed
+
+    def start(self) -> "PrepareLeaseHeartbeat":
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run,
+                name=f"datacon-prepare-hb-{self._job_id}",
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(2.0, self._interval_seconds * 4.0))
+            self._thread = None
+
+    def __enter__(self) -> "PrepareLeaseHeartbeat":
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+
 def latest_blocked_audit_detail(
     dsn: str, job_id: UUID | str
 ) -> dict[str, Any] | None:
@@ -365,6 +709,7 @@ def latest_blocked_audit_detail(
         row = connection.execute(
             "SELECT detail FROM audit_events "
             "WHERE job_id = %s AND stage = 'blocked' "
+            "AND event_type <> 'blocked_evidence_archived' "
             "ORDER BY event_id DESC LIMIT 1",
             (job_uuid,),
         ).fetchone()
@@ -420,6 +765,26 @@ def prepare_deadline_passed(dsn: str, job_id: UUID, *, generation: int) -> bool:
         if row["generation"] != generation:
             raise StaleGeneration("execution generation is no longer current")
         return row["passed"]
+
+
+def prepare_remaining_seconds(
+    dsn: str, job_id: UUID, *, generation: int
+) -> float | None:
+    """Return remaining seconds until ``prepare_deadline_at`` using DB clock, or None."""
+    with _connect(dsn) as connection:
+        row = connection.execute(
+            "SELECT generation, job_contract_version, "
+            "EXTRACT(EPOCH FROM (prepare_deadline_at - clock_timestamp())) AS remaining "
+            "FROM jobs WHERE job_id = %s",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise StateError("job does not exist")
+        _require_supported_contract_version(row["job_contract_version"])
+        if row["generation"] != generation:
+            raise StaleGeneration("execution generation is no longer current")
+        rem = row["remaining"]
+        return float(rem) if rem is not None else None
 
 
 def claim_next(

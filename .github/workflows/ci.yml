@@ -193,6 +193,13 @@ jobs:
           docker image inspect \
             silkeh/clang:19-bookworm@sha256:f5ce959d91f059acf5a4b3f1c19f46713c4b2881c7d7cd1d5143ca1d1412277f \
             --format '{{.Id}}' >/dev/null
+          # Pre-pull the pinned Dockerfile Python base image so the T17c live
+          # sandbox Docker test always has Python 3.12 stdlib (http.server, ssl)
+          # available without relying on silkeh/clang shipping Python.
+          docker pull python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+          docker image inspect \
+            python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 \
+            --format '{{.Id}}' >/dev/null
       - name: Build wheel and verify packaged case data
         shell: bash
         run: |

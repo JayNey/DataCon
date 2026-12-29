@@ -75,6 +75,9 @@ from datacon.orchestration import (
     build_v2_graph as build_v2_graph,
     run_idempotent as run_idempotent,
 )
+from datacon.tools import intake as intake_tool
+from datacon.tools import net_adapter
+from datacon.tools import safe_http
 from datacon.tools.source import TransientSourceToolError
 
 logger = logging.getLogger(__name__)
@@ -1709,11 +1712,12 @@ def _prepare_v2_first_plan(
     case_root: str | None,
     run_root: str | None,
     transport_config: RuntimeTransportConfig | None = None,
+    lease_seconds: int = state_store.LEASE_SECONDS,
 ) -> dict[str, Any]:
-    """Freeze a v2 family's first plan and its envelope; never raises.
+    """Freeze a v2/v3 family's first plan and its envelope; never raises.
 
-    The first plan is the guided campaign or the fixed round 1 (§9.1); both
-    take this one path (T12 改9 增补).
+    The first plan is the guided campaign or the fixed/targeted_repro round 1
+    (§9.1); both take this one path (T12 改9 增补 / T17c).
 
     Aligned with the v1 prepare node: the prepare deadline is checked before
     each analysis attempt, analysis attempts are recorded and capped at
@@ -1732,6 +1736,7 @@ def _prepare_v2_first_plan(
             case_root=case_root,
             run_root=run_root,
             transport_config=transport_config,
+            lease_seconds=lease_seconds,
         )
     except state_store.StaleGeneration:
         return _prepare_result(dsn, job_id, "stale")
@@ -1818,6 +1823,12 @@ def _prepare_terminal(
     try:
         if state == "BLOCKED":
             # One archive, with the worker's run_root (no orphan bundle).
+            detected_eco = (
+                audit_detail.get("detected_ecosystem")
+                if isinstance(audit_detail, Mapping)
+                and isinstance(audit_detail.get("detected_ecosystem"), str)
+                else None
+            )
             execution.record_blocked(
                 dsn,
                 job_id,
@@ -1825,6 +1836,7 @@ def _prepare_terminal(
                 message=message,
                 generation=generation,
                 run_root=run_root,
+                detected_ecosystem=detected_eco,
             )
         state_store.finalize_workflow(dsn, job_id, generation)
         _converge_after_prepare_block(dsn, run_root=run_root)
@@ -1835,6 +1847,167 @@ def _prepare_terminal(
     return _prepare_result(dsn, job_id, state.lower())
 
 
+def _configured_git_host_allowlist() -> tuple[str, ...]:
+    return tuple(sorted(safe_http.configured_git_host_allowlist()))
+
+
+def run_cve_auto_intake(
+    dsn: str,
+    *,
+    job_id: UUID,
+    family_id: UUID,
+    generation: int,
+    request: Mapping[str, Any],
+    run_root: str | None = None,
+    lease_seconds: int = state_store.LEASE_SECONDS,
+    resolver: safe_http.Resolver | None = None,
+    socket_factory: safe_http.SocketFactory | None = None,
+    git_host_allowlist: tuple[str, ...] | None = None,
+    advisory_host_allowlist: tuple[str, ...] = intake_tool.DEFAULT_ADVISORY_HOST_ALLOWLIST,
+    provider_urls: Mapping[str, str] | None = None,
+    host_license_fetcher: Any = None,
+    heartbeat_interval_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Run ``cve_auto`` intake with prepare checkpoints, lease heartbeat & idempotent persistence.
+
+    Reuses an existing ``intake_records`` row for ``family_id`` without hitting
+    the network. Otherwise wraps advisory fetch and pure-Python Git Smart HTTP v2
+    materialization in ``state.PrepareLeaseHeartbeat`` (propagating
+    ``heartbeat.lost_event`` and remaining ``prepare_deadline_at`` budget to
+    abort in-flight work promptly) and records/reuses step checkpoints in
+    ``attempts(stage='prepare')`` (``prepare:intake_advisory`` and
+    ``prepare:intake_git``).
+    """
+    existing = state_store.get_intake_record(dsn, family_id)
+    if existing is not None:
+        return existing
+    remaining_prepare = state_store.prepare_remaining_seconds(
+        dsn, job_id, generation=generation
+    )
+    if remaining_prepare is not None and remaining_prepare <= 0:
+        raise intake_tool.IntakeBlocked(
+            "DEADLINE_EXCEEDED",
+            None,
+            "preparation deadline passed before intake started",
+        )
+
+    allowed_git_hosts = (
+        safe_http.normalize_git_host_allowlist(git_host_allowlist)
+        if git_host_allowlist is not None
+        else _configured_git_host_allowlist()
+    )
+    eff_resolver = (
+        resolver if resolver is not None else net_adapter.ProductionResolver()
+    )
+    eff_factory = (
+        socket_factory
+        if socket_factory is not None
+        else net_adapter.ProductionSocketFactory()
+    )
+    from pathlib import Path
+
+    base_run_root = (
+        Path(run_root)
+        if run_root is not None
+        else Path(os.getenv("DATACON_RUN_ROOT", ".datacon/runs"))
+    )
+    destination_bundle = (
+        base_run_root / "families" / str(family_id) / "intake" / "source-repo.bundle"
+    )
+    request_digest = jsonutil.digest_json(dict(request))
+    advisory_checkpoint = state_store.completed_prepare_checkpoint(
+        dsn, job_id, step_key="prepare:intake_advisory"
+    )
+    git_checkpoint = state_store.completed_prepare_checkpoint(
+        dsn, job_id, step_key="prepare:intake_git"
+    )
+
+    def _on_advisory_complete(payload: Mapping[str, Any]) -> None:
+        stored = state_store.record_prepare_checkpoint(
+            dsn,
+            job_id,
+            step_key="prepare:intake_advisory",
+            attempt_no=1,
+            generation=generation,
+            input_digest=request_digest,
+            status="completed",
+            result=dict(payload),
+        )
+        if not stored:
+            raise state_store.StaleGeneration(
+                "worker lease lost while recording prepare:intake_advisory checkpoint"
+            )
+
+    def _on_git_complete(payload: Mapping[str, Any]) -> None:
+        stored = state_store.record_prepare_checkpoint(
+            dsn,
+            job_id,
+            step_key="prepare:intake_git",
+            attempt_no=1,
+            generation=generation,
+            input_digest=request_digest,
+            status="completed",
+            result=dict(payload),
+        )
+        if not stored:
+            raise state_store.StaleGeneration(
+                "worker lease lost while recording prepare:intake_git checkpoint"
+            )
+
+    def _raise_if_heartbeat_lost() -> None:
+        if state_store.prepare_deadline_passed(dsn, job_id, generation=generation):
+            raise intake_tool.IntakeBlocked(
+                "DEADLINE_EXCEEDED",
+                None,
+                "preparation deadline passed during intake materialization",
+            )
+        raise state_store.StaleGeneration(
+            "prepare lease was lost during intake materialization"
+        )
+
+    with state_store.PrepareLeaseHeartbeat(
+        dsn,
+        job_id,
+        generation=generation,
+        lease_seconds=lease_seconds,
+        interval_seconds=heartbeat_interval_seconds,
+    ) as heartbeat:
+        try:
+            outcome = intake_tool.materialize_intake(
+                request,
+                destination_bundle=destination_bundle,
+                bundle_root=base_run_root,
+                resolver=eff_resolver,
+                socket_factory=eff_factory,
+                git_host_allowlist=allowed_git_hosts,
+                advisory_host_allowlist=advisory_host_allowlist,
+                provider_urls=provider_urls,
+                host_license_fetcher=host_license_fetcher,
+                total_timeout=remaining_prepare,
+                cancel_event=heartbeat.lost_event,
+                advisory_checkpoint=advisory_checkpoint,
+                git_checkpoint=git_checkpoint,
+                on_advisory_complete=_on_advisory_complete,
+                on_git_complete=_on_git_complete,
+            )
+        except intake_tool.IntakeBlocked:
+            if heartbeat.is_lost:
+                _raise_if_heartbeat_lost()
+            raise
+        if heartbeat.is_lost:
+            _raise_if_heartbeat_lost()
+
+    return state_store.record_intake(
+        dsn,
+        family_id,
+        manifest=outcome.manifest,
+        bundle_digest=outcome.manifest["artifact_source"]["bundle_digest"],
+        job_id=job_id,
+        generation=generation,
+        git_host_allowlist=frozenset(allowed_git_hosts),
+    )
+
+
 def _prepare_v2_first_plan_steps(
     dsn: str,
     job_id: UUID,
@@ -1843,6 +2016,7 @@ def _prepare_v2_first_plan_steps(
     case_root: str | None,
     run_root: str | None,
     transport_config: RuntimeTransportConfig | None = None,
+    lease_seconds: int = state_store.LEASE_SECONDS,
 ) -> dict[str, Any]:
     job = state_store.load_job(dsn, job_id)
     if job is None:
@@ -1860,6 +2034,48 @@ def _prepare_v2_first_plan_steps(
             message=message,
             run_root=run_root,
             **kwargs,
+        )
+
+    # T17c: v3 cve_auto intake materialization with prepare lease heartbeat
+    req = job.get("request")
+    if (
+        job.get("job_contract_version") == contracts.SCHEMA_VERSION_V3
+        and isinstance(req, Mapping)
+        and isinstance(req.get("target"), Mapping)
+        and req["target"].get("mode") == "cve_auto"
+    ):
+        family_id = job.get("family_id")
+        if family_id is None:
+            return _terminal("FAILED", "ANALYSIS_ERROR", "v3 cve_auto child has no family_id")
+        try:
+            run_cve_auto_intake(
+                dsn,
+                job_id=job_id,
+                family_id=family_id,
+                generation=generation,
+                request=req,
+                run_root=run_root,
+                lease_seconds=lease_seconds,
+            )
+        except intake_tool.IntakeBlocked as error:
+            detail: dict[str, Any] = {}
+            if error.sub_reason:
+                detail["sub_reason"] = error.sub_reason
+            if error.detected_ecosystem:
+                detail["detected_ecosystem"] = error.detected_ecosystem
+            return _terminal(
+                "BLOCKED",
+                error.reason_code,
+                error.message,
+                audit_detail=detail or None,
+            )
+        except state_store.IntakeConflict as error:
+            return _terminal("BLOCKED", "SOURCE_CONFLICT", str(error))
+        return _terminal(
+            "BLOCKED",
+            "MATERIAL_MISSING",
+            "intake materialized; no driver_prepare provider available",
+            audit_detail={"sub_reason": "NO_DRIVER_AVAILABLE"},
         )
 
     def _awaiting() -> dict[str, Any]:
@@ -2376,6 +2592,7 @@ def run_worker(
                         case_root=case_root,
                         run_root=run_root,
                         transport_config=effective_transport,
+                        lease_seconds=lease_seconds,
                     )
                 elif claimed["state"] in ("RUNNING", "ARCHIVING"):
                     result = _run_execution_claim(
