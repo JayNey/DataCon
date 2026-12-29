@@ -115,6 +115,12 @@ ROLLBACK_COMPATIBLE_MIGRATIONS: Mapping[str, str] = MappingProxyType(
         "013_v2_child_insert_parent_state_guard.sql": (
             "sha256:cb8319f42175bc3150b62a3902e10cbebd26b58987180978286c26a34b62c637"
         ),
+        # 014 relaxes contract checks and parent/demotion guards to IN (2, 3),
+        # adds nullable v3 columns on jobs, and adds the intake_records table.
+        # v0.2.1+ images keep working transparently across it (interface §7.4).
+        "014_v3_contract_and_intake.sql": (
+            "sha256:be65fd013662d0cb789d014ef21b77626d5b30c9c8c7542f41f7a9de90971dbb"
+        ),
     }
 )
 _CVE_ID = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")

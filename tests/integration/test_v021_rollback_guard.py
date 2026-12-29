@@ -1,12 +1,13 @@
-"""T17-pre (v0.2.1): rollback guard against post-014 v3 rows (TC-10, TC-17).
+"""T17-pre rollback guard against unsupported future contract rows (TC-10, TC-17).
 
-Simulates a PostgreSQL schema that has been upgraded to migration 014 (allowing
-``job_contract_version = 3``) and then rolled back to the ``v0.2.1`` control
-plane. Verifies that every write/transition/claim/execution/submit entry point
-explicitly rejects ``job_contract_version NOT IN (1, 2)`` without modifying row
-state, ``status()`` returns a read-only ``unsupported_contract_version`` view
-on both family and child branches, and ``_ACTIVE_SLOT_SQL`` counts all
-non-terminal / unsynced-BLOCKED v3 rows as active drain slots.
+Originally landed in ``v0.2.1`` to guard against ``job_contract_version = 3``
+rows; on ``v0.3+`` (after T17a enables contract version 3), the same guard
+protects against unsupported future versions (``NOT IN (1, 2, 3)``, simulated
+here as version 4). Verifies that every write/transition/claim/execution/submit
+entry point explicitly rejects unsupported contract versions without modifying
+row state, ``status()`` returns a read-only ``unsupported_contract_version``
+view on both family and child branches, and ``_ACTIVE_SLOT_SQL`` counts all
+non-terminal / unsynced-BLOCKED future-version rows as active drain slots.
 """
 
 from __future__ import annotations
@@ -28,14 +29,17 @@ _DUMMY_DIGEST_2 = "sha256:" + "b" * 64
 _DUMMY_DIGEST_3 = "sha256:" + "c" * 64
 
 
+_UNSUPPORTED_VERSION = 4
+
+
 def _v3_request(*, mode: str = "targeted_repro") -> dict:
     return {
-        "schema_version": 3,
+        "schema_version": _UNSUPPORTED_VERSION,
         "cve_id": "CVE-2099-0003",
         "target": {
             "mode": "cve_auto",
             "kind": "source",
-            "goal": "synthetic v3 rollback guard test",
+            "goal": "synthetic unsupported-version rollback guard test",
         },
         "limits": dict(contracts.DEFAULT_LIMITS),
         "exploration": {
@@ -118,12 +122,12 @@ def _valid_v2_round_plan(family_id: UUID, round_no: int) -> dict:
 
 
 def _simulate_014_schema(connection) -> None:
-    """Relax 010-013 constraints inside the isolated test schema to mirror 014."""
+    """Relax 014 constraints inside the isolated test schema to allow version 4."""
     connection.execute(
         """
         ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_job_contract_version_check;
         ALTER TABLE jobs ADD CONSTRAINT jobs_job_contract_version_check
-            CHECK (job_contract_version IN (1, 2, 3));
+            CHECK (job_contract_version IN (1, 2, 3, 4));
 
         ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_identity_check;
         ALTER TABLE jobs ADD CONSTRAINT jobs_identity_check
@@ -132,7 +136,7 @@ def _simulate_014_schema(connection) -> None:
                  AND family_id IS NULL AND job_kind IS NULL
                  AND parent_job_id IS NULL AND round_no IS NULL)
                 OR
-                (job_contract_version IN (2, 3) AND (
+                (job_contract_version IN (2, 3, 4) AND (
                     (job_kind = 'family' AND parent_job_id IS NULL
                      AND round_no IS NULL AND family_id = job_id)
                     OR
@@ -168,7 +172,7 @@ def _simulate_014_schema(connection) -> None:
                 RAISE EXCEPTION 'jobs_parent_job_id_must_reference_v2_family'
                     USING ERRCODE = '23514';
             END IF;
-            IF parent_version NOT IN (2, 3)
+            IF parent_version NOT IN (2, 3, 4)
                OR NEW.job_contract_version IS DISTINCT FROM parent_version
                OR parent_kind IS DISTINCT FROM 'family' THEN
                 RAISE EXCEPTION 'jobs_parent_job_id_must_reference_v2_family'
@@ -192,7 +196,7 @@ def _simulate_014_schema(connection) -> None:
         LANGUAGE plpgsql
         AS $$
         BEGIN
-            IF OLD.job_contract_version IN (2, 3) AND OLD.job_kind = 'family' THEN
+            IF OLD.job_contract_version IN (2, 3, 4) AND OLD.job_kind = 'family' THEN
                 IF NEW.job_contract_version IS DISTINCT FROM OLD.job_contract_version
                    OR NEW.job_kind IS DISTINCT FROM 'family' THEN
                     IF EXISTS (
@@ -227,7 +231,7 @@ def _insert_v3_family(
         "(job_id, request, state, stage, reason_code, workflow_synced, "
         "job_contract_version, family_id, job_kind, parent_job_id, round_no, "
         "evidence_status, evidence_path, evidence_digest) "
-        "VALUES (%s, %s, %s, %s, %s, %s, 3, %s, 'family', NULL, NULL, %s, %s, %s)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'family', NULL, NULL, %s, %s, %s)",
         (
             family_id,
             Jsonb(_v3_request()),
@@ -235,6 +239,7 @@ def _insert_v3_family(
             stage,
             reason_code,
             workflow_synced,
+            _UNSUPPORTED_VERSION,
             family_id,
             evidence_status,
             evidence_path,
@@ -277,7 +282,7 @@ def _insert_v3_child(
         "clock_timestamp() + interval '10 minutes', "
         "CASE WHEN %s THEN clock_timestamp() - interval '1 minute' ELSE NULL END, "
         "clock_timestamp() + interval '10 minutes', "
-        "3, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             job_id,
             Jsonb(_v3_request()),
@@ -286,9 +291,10 @@ def _insert_v3_child(
             reason_code,
             workflow_synced,
             generation,
-            "worker-v3" if active_lease else None,
+            "worker-v4" if active_lease else None,
             active_lease,
             expired_review,
+            _UNSUPPORTED_VERSION,
             family_id,
             job_kind,
             family_id,
@@ -438,7 +444,7 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
             dsn,
             v3_preparing,
             generation=1,
-            plan={"schema_version": 3},
+            plan={"schema_version": _UNSUPPORTED_VERSION},
             plan_digest=_DUMMY_DIGEST,
             summary={},
         )
@@ -498,7 +504,7 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
             uuid4(),
             v3_blocked_unsynced,
             _DUMMY_DIGEST,
-            Jsonb({"schema_version": 3, "family_id": str(agg_family)}),
+            Jsonb({"schema_version": _UNSUPPORTED_VERSION, "family_id": str(agg_family)}),
             Jsonb({}),
         ),
     )
@@ -583,7 +589,7 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
         job_contract_version=True,  # type: ignore[arg-type]
     )
     assert digest_bool is None and path_bool is None
-    assert err_bool is not None and "job_contract_version must be 1 or 2" in err_bool
+    assert err_bool is not None and "job_contract_version must be 1, 2 or 3" in err_bool
 
     # ------------------------------------------------------------------
     # 4. All other state.py write / transition / fence / claim entrypoints.
@@ -632,17 +638,21 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
         state.expire_review(dsn, v3_awaiting, generation=1)
     assert _row_snapshot(conn, v3_awaiting) == before_awaiting
 
-    # claim_next never claims any v3 row under version 1 or 2, and rejects 3 / bool.
+    # claim_next never claims any v4 row under versions 1, 2 or 3, and rejects 4 / bool.
     assert state.claim_next(dsn, "worker-v1", job_contract_version=1) is None
     assert state.claim_next(dsn, "worker-v2", job_contract_version=2) is None
+    assert state.claim_next(dsn, "worker-v3", job_contract_version=3) is None
     assert (
         state.claim_next(
-            dsn, "worker-v2", job_contract_version=2, v2_worker_scope=True
+            dsn,
+            "worker-family",
+            job_contract_versions=(2, 3),
+            v2_worker_scope=True,
         )
         is None
     )
     with pytest.raises(state.UnsupportedContractVersion):
-        state.claim_next(dsn, "worker-v3", job_contract_version=3)
+        state.claim_next(dsn, "worker-v4", job_contract_version=_UNSUPPORTED_VERSION)
     with pytest.raises(state.UnsupportedContractVersion):
         state.claim_next(dsn, "worker-bool", job_contract_version=True)  # type: ignore[arg-type]
     assert _row_snapshot(conn, v3_queued)["state"] == "QUEUED"
@@ -721,7 +731,7 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
     conn.execute(
         "INSERT INTO plans (plan_id, job_id, plan_digest, plan, summary) "
         "VALUES (%s, %s, %s, %s, %s)",
-        (uuid4(), v1_blocked_id, _DUMMY_DIGEST_2, Jsonb({"schema_version": 3}), Jsonb({})),
+        (uuid4(), v1_blocked_id, _DUMMY_DIGEST_2, Jsonb({"schema_version": _UNSUPPORTED_VERSION}), Jsonb({})),
     )
     before_v1_blocked = _row_snapshot(conn, v1_blocked_id)
     with pytest.raises(state.UnsupportedContractVersion):
@@ -814,7 +824,7 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
         "(envelope_id, family_id, envelope_digest, envelope_json, status, "
         "review_deadline_at) "
         "VALUES (%s, %s, %s, %s, 'pending', clock_timestamp() - interval '1 minute')",
-        (v3_env_id, agg_family, _DUMMY_DIGEST_3, Jsonb({"schema_version": 3})),
+        (v3_env_id, agg_family, _DUMMY_DIGEST_3, Jsonb({"schema_version": _UNSUPPORTED_VERSION})),
     )
     v3_attempt_id = uuid4()
     conn.execute(
@@ -865,12 +875,12 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
     fake_v3_ctx = SimpleNamespace(
         job={
             "job_id": v3_running,
-            "job_contract_version": 3,
+            "job_contract_version": _UNSUPPORTED_VERSION,
             "job_kind": "round",
             "family_id": agg_family,
             "request": _v3_request(),
         },
-        plan={"schema_version": 3},
+        plan={"schema_version": _UNSUPPORTED_VERSION},
         job_id_text=str(v3_running),
         plan_digest=_DUMMY_DIGEST,
     )
@@ -891,10 +901,10 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
         )
 
     # ------------------------------------------------------------------
-    # 6. store.submit rejects schema_version = 3, unknown, None, bool, str, missing.
+    # 6. store.submit rejects schema_version = 4, unknown, None, bool, str, missing.
     # ------------------------------------------------------------------
     jobs_count_before = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
-    for bad_version in (3, 99, None, True, "2"):
+    for bad_version in (_UNSUPPORTED_VERSION, 99, None, True, "2"):
         bad_req = _v3_request()
         bad_req["schema_version"] = bad_version
         with pytest.raises(contracts.InvalidRequest):
@@ -917,21 +927,21 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
     assert family_status["job_id"] == str(agg_family)
     assert family_status["state"] == "AGGREGATING"
     assert family_status["stage"] == "family"
-    assert family_status["job_contract_version"] == 3
+    assert family_status["job_contract_version"] == _UNSUPPORTED_VERSION
     assert "rounds" not in family_status
     assert "budget" not in family_status
 
     completed_family_status = state.status(dsn, completed_family)
     assert completed_family_status is not None
     assert completed_family_status["status"] == "unsupported_contract_version"
-    assert completed_family_status["job_contract_version"] == 3
+    assert completed_family_status["job_contract_version"] == _UNSUPPORTED_VERSION
     assert completed_family_status["state"] == "COMPLETED"
 
     blocked_child_status = state.status(dsn, v3_blocked_synced)
     assert blocked_child_status is not None
     assert blocked_child_status["status"] == "unsupported_contract_version"
     assert blocked_child_status["state"] == "BLOCKED"
-    assert blocked_child_status["job_contract_version"] == 3
+    assert blocked_child_status["job_contract_version"] == _UNSUPPORTED_VERSION
 
     child_status = state.status(dsn, v3_running)
     assert child_status is not None
@@ -940,7 +950,7 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
     assert child_status["job_id"] == str(v3_running)
     assert child_status["state"] == "RUNNING"
     assert child_status["stage"] == "execute"
-    assert child_status["job_contract_version"] == 3
+    assert child_status["job_contract_version"] == _UNSUPPORTED_VERSION
     assert "pending_plan" not in child_status
 
     # CLI end-to-end: status exits 0 with read-only unsupported view; review exits 3.
@@ -952,7 +962,7 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
     cli_status_payload = json.loads(capsys.readouterr().out)
     assert cli_status_payload["status"] == "unsupported_contract_version"
     assert cli_status_payload["read_only"] is True
-    assert cli_status_payload["job_contract_version"] == 3
+    assert cli_status_payload["job_contract_version"] == _UNSUPPORTED_VERSION
 
     review_exit = cli.main(
         [
@@ -973,8 +983,8 @@ def test_v021_control_plane_rejects_v3_rows_and_counts_active_slots(
     with state._connect(dsn) as ro_conn:
         fam_row = ro_conn.execute(state._STATUS_ROW_QUERY, (agg_family,)).fetchone()
         child_row = ro_conn.execute(state._STATUS_ROW_QUERY, (v3_running,)).fetchone()
-        assert fam_row is not None and fam_row["job_contract_version"] == 3
-        assert child_row is not None and child_row["job_contract_version"] == 3
+        assert fam_row is not None and fam_row["job_contract_version"] == _UNSUPPORTED_VERSION
+        assert child_row is not None and child_row["job_contract_version"] == _UNSUPPORTED_VERSION
         direct_family = state._family_status(ro_conn, fam_row)
         direct_child = state._job_status_payload(child_row)
         assert direct_family["status"] == "unsupported_contract_version"

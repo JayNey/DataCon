@@ -22,8 +22,10 @@ def initial_state(request: dict) -> tuple[str, str | None]:
     return "QUEUED", None
 
 
-def _require_normalized_v2(request: dict) -> None:
-    """Refuse a v2 request that is not exactly ``contracts.parse_request``'s output.
+def _require_normalized_family_request(
+    request: dict, *, schema_version: int
+) -> None:
+    """Refuse a v2/v3 request that is not exactly ``contracts.parse_request``'s output.
 
     The CLI and release paths always submit a parsed request; a direct Python
     caller must too. Re-validating with the contract's own parser (rather than
@@ -36,26 +38,38 @@ def _require_normalized_v2(request: dict) -> None:
         normalized = contracts.parse_request(json.dumps(request, allow_nan=False))
     except (TypeError, ValueError) as error:
         raise contracts.InvalidRequest(
-            f"store.submit requires a valid v2 request: {error}"
+            f"store.submit requires a valid v{schema_version} request: {error}"
         ) from error
     if normalized != request:
         raise contracts.InvalidRequest(
-            "store.submit requires a normalized v2 request "
+            f"store.submit requires a normalized v{schema_version} request "
             "(the output of contracts.parse_request)"
         )
 
 
-def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> dict:
-    """Insert the v2 family row and return its identity and initial state.
+def _require_normalized_v2(request: dict) -> None:
+    _require_normalized_family_request(
+        request, schema_version=contracts.SCHEMA_VERSION_V2
+    )
 
-    A v2 submit creates one family job and, in the same transaction, its
-    QUEUED first child (a guided campaign or a fixed round 1); the first plan
-    is frozen later by the worker's v2 prepare entry, so this path must not
-    depend on ``initial_state`` nor write a plan. Binary targets remain structurally valid but outside the MVP scope;
-    they get the same family identity, archived as BLOCKED like a v1 submit.
-    The request must already be normalized (``_require_normalized_v2``).
+
+def _submit_family(
+    dsn: str,
+    request: dict,
+    *,
+    schema_version: int,
+    operator_id: str | None = None,
+) -> dict:
+    """Insert a v2 or v3 family row and its QUEUED first child in one transaction.
+
+    A family submit creates one family job and, in the same transaction, its
+    QUEUED first child (``guided`` -> ``campaign``, ``fixed``/``targeted_repro``
+    -> ``round 1``); the first plan is frozen later by the worker's prepare
+    entry, so this path must not depend on ``initial_state`` nor write a plan.
+    Binary targets remain structurally valid but outside the MVP scope; they
+    get the same family identity, archived as BLOCKED like a v1 submit.
     """
-    _require_normalized_v2(request)
+    _require_normalized_family_request(request, schema_version=schema_version)
     family_id = uuid4()
     binary = request["target"]["kind"] == "binary"
     job_state = "BLOCKED" if binary else "AGGREGATING"
@@ -80,7 +94,7 @@ def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> di
                 reason_code,
                 operator_id,
                 True,
-                2,
+                schema_version,
                 family_id,
                 "family",
                 None,
@@ -90,22 +104,19 @@ def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> di
         exploration = request.get("exploration")
         guided = isinstance(exploration, dict) and exploration.get("mode") == "guided"
         if not binary:
-            # T12 (改9 增补): the family's first child is queued with the
-            # family, in the same transaction, so the worker's v2 prepare
-            # entry can freeze the first plan and envelope for the human
-            # review (§9.1: a guided family reviews its campaign, a fixed
-            # family -- exploration omitted or mode=fixed -- its round 1).
+            # guided -> campaign; fixed / targeted_repro -> round 1 (QUEUED).
             job_kind, round_no = ("campaign", None) if guided else ("round", 1)
             connection.execute(
                 "INSERT INTO jobs "
                 "(job_id, request, state, reason_code, operator_id, "
                 "workflow_synced, job_contract_version, family_id, job_kind, "
                 "parent_job_id, round_no) "
-                "VALUES (%s, %s, 'QUEUED', NULL, %s, false, 2, %s, %s, %s, %s)",
+                "VALUES (%s, %s, 'QUEUED', NULL, %s, false, %s, %s, %s, %s, %s)",
                 (
                     uuid4(),
                     Jsonb(request),
                     operator_id,
+                    schema_version,
                     family_id,
                     job_kind,
                     family_id,
@@ -138,6 +149,15 @@ def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> di
     return {"job_id": str(family_id), "state": job_state}
 
 
+def _submit_v2(dsn: str, request: dict, *, operator_id: str | None = None) -> dict:
+    return _submit_family(
+        dsn,
+        request,
+        schema_version=contracts.SCHEMA_VERSION_V2,
+        operator_id=operator_id,
+    )
+
+
 def submit(dsn: str, request: dict, *, operator_id: str | None = None) -> dict:
     """Insert one job and return its identity and initial state."""
     if not isinstance(request, dict):
@@ -146,13 +166,22 @@ def submit(dsn: str, request: dict, *, operator_id: str | None = None) -> dict:
     if type(schema_version) is not int or schema_version not in (
         contracts.SCHEMA_VERSION,
         contracts.SCHEMA_VERSION_V2,
+        contracts.SCHEMA_VERSION_V3,
     ):
         raise contracts.InvalidRequest(
             f"unsupported schema_version: {schema_version!r}; "
-            "supported versions are 1 and 2"
+            "supported versions are 1, 2 and 3"
         )
-    if schema_version == contracts.SCHEMA_VERSION_V2:
-        return _submit_v2(dsn, request, operator_id=operator_id)
+    if schema_version in (
+        contracts.SCHEMA_VERSION_V2,
+        contracts.SCHEMA_VERSION_V3,
+    ):
+        return _submit_family(
+            dsn,
+            request,
+            schema_version=schema_version,
+            operator_id=operator_id,
+        )
     job_id = uuid4()
     job_state, reason_code = initial_state(request)
     with psycopg.connect(dsn, connect_timeout=5) as connection:

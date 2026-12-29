@@ -129,8 +129,20 @@ def _claimed_generation(graph_state: SupervisorState) -> int:
 # blocked evidence bundle (no plan/review is available yet). PLAN_MISMATCH and
 # ANALYSIS_ERROR are deliberately excluded: the former is not the execution
 # terminal and the latter is an internal failure, not a business block.
+# Covers v1/v2 and all v3 prepare-time business BLOCKED reason codes (§7.3).
 _BLOCKED_EVIDENCE_REASONS = frozenset(
-    {"MATERIAL_MISSING", "SOURCE_CONFLICT", "DEADLINE_EXCEEDED"}
+    {
+        "MATERIAL_MISSING",
+        "SOURCE_CONFLICT",
+        "DEADLINE_EXCEEDED",
+        "POLICY_DENIED",
+        "UNSUPPORTED_ECOSYSTEM",
+        "INTAKE_FAILED",
+        "UNSUPPORTED_ORACLE",
+        "DRIVER_INVALID",
+        "DRIVER_UNAPPROVED",
+        "DEPENDENCY_MISMATCH",
+    }
 )
 
 
@@ -711,9 +723,7 @@ def build_graph(
 # round is closed as ADMISSION_DENIED with the precise sub_reason on the
 # round_admission_denied audit. A failed or crashed admission also fails
 # closed as ADMISSION_DENIED: no admission was granted.
-_DENIED_ROUND_BLOCK_REASONS = frozenset(
-    {"ADMISSION_DENIED", "ENVELOPE_VIOLATION", "HARNESS_REJECTED"}
-)
+_DENIED_ROUND_BLOCK_REASONS = state_store._POLICY_DENIED_ROUND_REASONS
 
 
 def _block_derived_round(
@@ -784,6 +794,7 @@ def _admit_derived_round(
             experiment=admission_inputs.get("experiment"),
             recomputable=admission_inputs.get("recomputable", True),
             campaign_bundle_digest=admission_inputs.get("campaign_bundle_digest"),
+            source_bundle_digest=admission_inputs.get("source_bundle_digest"),
         )
     except psycopg.Error:
         # S5: do not permanently block a round on a transient database failure;
@@ -866,6 +877,7 @@ def derive_and_admit_round(
     experiment: dict[str, Any] | None = None,
     recomputable: bool = True,
     campaign_bundle_digest: str | None = None,
+    source_bundle_digest: str | None = None,
     intel_collection: Mapping[str, Any] | None = None,
     run_root: str | None = None,
 ) -> dict[str, Any]:
@@ -895,13 +907,15 @@ def derive_and_admit_round(
             "reason_code": gate.reason_code,
             "sub_reason": gate.sub_reason,
         }
-    admission_inputs = {
+    admission_inputs: dict[str, Any] = {
         "envelope": envelope,
         "seed_digest": seed_digest,
         "experiment": experiment,
         "recomputable": recomputable,
         "campaign_bundle_digest": campaign_bundle_digest,
     }
+    if source_bundle_digest is not None:
+        admission_inputs["source_bundle_digest"] = source_bundle_digest
     child = state_store.create_round_child(
         dsn,
         family_id=family_id,
@@ -1023,9 +1037,6 @@ def recover_unarchived_blocked_rounds(
 
 _TERMINAL_CHILD_STATES = frozenset(
     {"COMPLETED", "REPRODUCED", "NOT_REPRODUCED", "INCONCLUSIVE", "BLOCKED", "FAILED"}
-)
-_POLICY_DENIED_REASONS = frozenset(
-    {"ENVELOPE_VIOLATION", "ADMISSION_DENIED", "HARNESS_REJECTED"}
 )
 
 
@@ -1186,14 +1197,11 @@ def _round_plan(
 
 def _transition_point(
     snapshot: Mapping[str, Any],
-) -> tuple[int, Mapping[str, Any]] | None:
-    """Return ``(after_round_no, campaign)`` when the family stands at a point."""
-    campaigns = snapshot["campaigns"]
-    if len(campaigns) != 1:
-        return None
-    campaign = campaigns[0]
-    if campaign["state"] != "COMPLETED" or campaign["evidence_status"] != "archived":
-        return None
+) -> tuple[int, Mapping[str, Any] | None] | None:
+    """Return ``(after_round_no, campaign_or_none)`` when the family stands at a point."""
+    family = snapshot["family"]
+    request = family.get("request")
+    mode = state_store._family_mode(request)
     children = snapshot["children"]
     if any(
         child["state"] not in _TERMINAL_CHILD_STATES
@@ -1206,13 +1214,28 @@ def _transition_point(
         (child for child in children if child["job_kind"] == "round"),
         key=lambda child: child["round_no"],
     )
+    if mode == "targeted_repro":
+        if not rounds:
+            return None
+        last = rounds[-1]
+        policy_denied = state_store._is_policy_denied_round(
+            last, snapshot["admitted_job_ids"], request
+        )
+        if last["state"] != "INCONCLUSIVE" and not policy_denied:
+            return None
+        return int(last["round_no"]), None
+
+    campaigns = snapshot["campaigns"]
+    if len(campaigns) != 1:
+        return None
+    campaign = campaigns[0]
+    if campaign["state"] != "COMPLETED" or campaign["evidence_status"] != "archived":
+        return None
     if not rounds:
         return 0, campaign
     last = rounds[-1]
-    policy_denied = (
-        last["state"] == "BLOCKED"
-        and last["reason_code"] in _POLICY_DENIED_REASONS
-        and str(last["job_id"]) not in snapshot["admitted_job_ids"]
+    policy_denied = state_store._is_policy_denied_round(
+        last, snapshot["admitted_job_ids"], request
     )
     if last["state"] != "INCONCLUSIVE" and not policy_denied:
         # A verdict, a failure or a non-policy block: convergence decides.
@@ -1264,6 +1287,8 @@ def advance_family_transition(
     if point is None:
         return None
     after_round_no, campaign = point
+    if campaign is None:
+        return None
     campaign_id = UUID(str(campaign["job_id"]))
     seeds = campaign_candidate_seeds(campaign)
     if seeds is None:
@@ -1589,11 +1614,18 @@ def _first_plan_kind(job: Mapping[str, Any]) -> _FirstPlanKind:
                 "round 1 request exploration is not an object, so it is not a "
                 "fixed first plan"
             )
-        if mode != "fixed":
+        is_v3_job = job.get("job_contract_version") == contracts.SCHEMA_VERSION_V3
+        allowed_first_modes = (
+            ("fixed", "targeted_repro") if is_v3_job else ("fixed",)
+        )
+        if mode not in allowed_first_modes:
+            expected_label = "fixed/targeted_repro" if is_v3_job else "fixed"
             raise state_store.StateError(
-                f"round 1 of a {mode!r} family is not a fixed first plan"
+                f"round 1 of a {mode!r} family is not a {expected_label} first plan"
             )
-        return _FirstPlanKind("fixed round 1", V2_FIXED_PREPARE_STEP, _fixed_round_draft)
+        return _FirstPlanKind(
+            f"{mode} round 1", V2_FIXED_PREPARE_STEP, _fixed_round_draft
+        )
     raise state_store.StateError("the v2 job has no first plan to prepare")
 
 
@@ -2317,7 +2349,7 @@ def run_worker(
                     worker,
                     lease_seconds=lease_seconds,
                     execute=execute,
-                    job_contract_version=2,
+                    job_contract_versions=state_store.FAMILY_JOB_CONTRACT_VERSIONS,
                     v2_worker_scope=True,
                 )
                 claimed_v2 = claimed is not None

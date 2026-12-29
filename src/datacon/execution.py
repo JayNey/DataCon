@@ -84,6 +84,7 @@ from datacon.verdict import (
     decide_verdict,
     reason_allowed,
     reason_allowed_v2,
+    reason_allowed_v3,
 )
 
 ARCHIVE_RESERVE_MAX = 60
@@ -204,39 +205,60 @@ class _ProvenanceCheckOutcome:
 _require_supported_contract_version = state._require_supported_contract_version
 
 
-def _is_v2_context(context: Any) -> bool:
-    """Return True when the job or frozen plan uses contract version 2."""
+def _context_contract_version(context: Any) -> int:
+    """Return the validated contract version (1, 2 or 3) for an execution context."""
     job = getattr(context, "job", None)
-    if (
-        isinstance(job, Mapping)
-        and job.get("job_contract_version") == contracts.SCHEMA_VERSION_V2
+    plan = getattr(context, "plan", None)
+    job_ver: int | None = None
+    if isinstance(job, Mapping) and "job_contract_version" in job:
+        job_ver = _require_supported_contract_version(job["job_contract_version"])
+    plan_ver: int | None = None
+    if isinstance(plan, Mapping) and "schema_version" in plan:
+        plan_ver = _require_supported_contract_version(
+            plan["schema_version"], label="plan.schema_version"
+        )
+    if job_ver is not None and plan_ver is not None and job_ver != plan_ver:
+        raise state.UnsupportedContractVersion(
+            f"job_contract_version ({job_ver}) disagrees with plan.schema_version ({plan_ver})"
+        )
+    if job_ver is not None:
+        return job_ver
+    if plan_ver is not None:
+        return plan_ver
+    return 1
+
+
+def _is_v2_context(context: Any) -> bool:
+    """Return True when the job or frozen plan uses a family contract (2 or 3)."""
+    job = getattr(context, "job", None)
+    if isinstance(job, Mapping) and state.is_family_contract(
+        job.get("job_contract_version")
     ):
         return True
     plan = getattr(context, "plan", None)
-    if (
-        isinstance(plan, Mapping)
-        and plan.get("schema_version") == contracts.SCHEMA_VERSION_V2
+    if isinstance(plan, Mapping) and state.is_family_contract(
+        plan.get("schema_version")
     ):
         return True
     return False
 
 
 def _request_mode(request: Any) -> str:
-    """Return the request's exploration mode (v2); anything else is fixed."""
+    """Return the request's exploration mode (v2/v3); anything else is fixed."""
     exploration = request.get("exploration") if isinstance(request, Mapping) else None
     mode = exploration.get("mode") if isinstance(exploration, Mapping) else None
-    return mode if mode in ("fixed", "guided") else "fixed"
+    return mode if mode in ("fixed", "guided", "targeted_repro") else "fixed"
 
 
 def _is_guided_job(job: Any, plan: Any) -> bool:
-    is_v2 = (
+    is_family = (
         isinstance(job, Mapping)
-        and job.get("job_contract_version") == contracts.SCHEMA_VERSION_V2
+        and state.is_family_contract(job.get("job_contract_version"))
     ) or (
         isinstance(plan, Mapping)
-        and plan.get("schema_version") == contracts.SCHEMA_VERSION_V2
+        and state.is_family_contract(plan.get("schema_version"))
     )
-    return bool(is_v2) and _request_mode(
+    return bool(is_family) and _request_mode(
         job.get("request") if isinstance(job, Mapping) else None
     ) == "guided"
 
@@ -1238,7 +1260,9 @@ def _load_context(
     job = state.load_job(dsn, job_id)
     if job is None:
         raise ExecutionBlocked("JOB_NOT_FOUND", "job does not exist")
-    _require_supported_contract_version(job.get("job_contract_version", 1))
+    job_version = _require_supported_contract_version(
+        job.get("job_contract_version", 1)
+    )
     if job["generation"] != generation:
         raise state.StaleGeneration("execution generation is no longer current")
     if job["state"] not in ("RUNNING", "ARCHIVING"):
@@ -1251,12 +1275,18 @@ def _load_context(
         raise ExecutionBlocked("PLAN_MISMATCH", "no frozen plan is available")
     plan = plan_row["plan"]
     if isinstance(plan, Mapping) and "schema_version" in plan:
-        _require_supported_contract_version(
+        plan_version = _require_supported_contract_version(
             plan["schema_version"], label="plan.schema_version"
         )
-    is_v2 = (
-        job.get("job_contract_version") == contracts.SCHEMA_VERSION_V2
-        or plan.get("schema_version") == contracts.SCHEMA_VERSION_V2
+        if plan_version != job_version:
+            raise ExecutionBlocked(
+                "PLAN_MISMATCH",
+                f"frozen plan schema_version ({plan_version}) does not match "
+                f"job_contract_version ({job_version})",
+            )
+    is_v2 = state.is_family_contract(job_version) or (
+        isinstance(plan, Mapping)
+        and state.is_family_contract(plan.get("schema_version"))
     )
     if review is None and is_v2 and job.get("family_id") is not None:
         family_id = job["family_id"]
@@ -3069,10 +3099,15 @@ def _budget_family_id(context: ExecutionContext) -> str | None:
     )
     plan = getattr(context, "plan", None)
     if isinstance(plan, Mapping) and "schema_version" in plan:
-        _require_supported_contract_version(
+        plan_version = _require_supported_contract_version(
             plan["schema_version"], label="plan.schema_version"
         )
-    if version != 2:
+        if plan_version != version:
+            raise state.UnsupportedContractVersion(
+                f"plan.schema_version ({plan_version}) does not match "
+                f"job_contract_version ({version})"
+            )
+    if not state.is_family_contract(version):
         return None
     if job.get("job_kind") not in ("campaign", "round"):
         return None
@@ -4265,15 +4300,8 @@ def _build_report(
     build_provenance_summary: Mapping[str, Any] | None = None,
     bundle_kind: str = "execution",
 ) -> tuple[dict[str, Any], str]:
-    job = getattr(context, "job", None)
-    if isinstance(job, Mapping) and "job_contract_version" in job:
-        _require_supported_contract_version(job["job_contract_version"])
-    plan = getattr(context, "plan", None)
-    if isinstance(plan, Mapping) and "schema_version" in plan:
-        _require_supported_contract_version(
-            plan["schema_version"], label="plan.schema_version"
-        )
-    is_v2 = _is_v2_context(context)
+    schema_version = _context_contract_version(context)
+    is_v2 = state.is_family_contract(schema_version)
     context_review = getattr(context, "review", None)
     plan_inputs = context.plan.get("inputs")
     report_inputs: dict[str, Any] | None
@@ -4287,7 +4315,7 @@ def _build_report(
     effective_verdict = None if (is_v2 and bundle_kind == "campaign") else verdict
     effective_reason = None if (is_v2 and bundle_kind == "campaign") else verdict_reason
     report: dict[str, Any] = {
-        "schema_version": contracts.SCHEMA_VERSION_V2 if is_v2 else 1,
+        "schema_version": schema_version,
         "job_id": context.job_id_text,
         "plan_digest": context.plan_digest,
         "cve_id": context.plan["cve_id"],
@@ -4324,7 +4352,7 @@ def _build_report(
             if context_review is not None
             else None
         ),
-        "signature": context.plan["asan_signature"],
+        "signature": context.plan.get("asan_signature"),
         "builds": [dict(item) for item in builds.values()],
         "replays": [dict(item) for item in runs],
         "rule": decision.as_dict() if decision else None,
@@ -5002,6 +5030,50 @@ def _blocked_evidence_root(run_root: Path | str | None) -> Path:
     return raw.resolve()
 
 
+_V3_MODEL_SUMMARY_CALL_KEYS = (
+    "call_id",
+    "output_kind",
+    "provider",
+    "model_version",
+    "prompt_version",
+    "allowed_fields_digest",
+    "redaction_version",
+    "outcome",
+    "record_digest",
+)
+
+
+def _v3_model_audit_report_summary(
+    model_audit_doc: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Project a v3 multi-call ``model/audit.json`` into ``report.model_audit``."""
+    calls = model_audit_doc.get("calls")
+    if not isinstance(calls, list) or not calls:
+        raise BundleError(
+            "INVALID_MANIFEST",
+            "v3 model/audit.json must contain a non-empty calls list",
+        )
+    summaries: list[dict[str, Any]] = []
+    for idx, call in enumerate(calls):
+        if not isinstance(call, Mapping):
+            raise BundleError(
+                "INVALID_MANIFEST", "v3 model/audit.json call must be an object"
+            )
+        missing = [key for key in _V3_MODEL_SUMMARY_CALL_KEYS if key not in call]
+        if missing:
+            raise BundleError(
+                "INVALID_MANIFEST",
+                f"v3 model/audit.json calls[{idx}] missing required field(s): "
+                + ", ".join(missing),
+            )
+        summaries.append({key: call[key] for key in _V3_MODEL_SUMMARY_CALL_KEYS})
+    return {
+        "schema_version": contracts.SCHEMA_VERSION_V3,
+        "calls_count": len(summaries),
+        "calls": summaries,
+    }
+
+
 def _blocked_report(
     job: Mapping[str, Any],
     *,
@@ -5011,6 +5083,12 @@ def _blocked_report(
     review: Mapping[str, Any] | None,
     expected_plan_digest: str | None = None,
     schema_version: int = 1,
+    intake_summary: Mapping[str, Any] | None = None,
+    model_audit_summary: Mapping[str, Any] | None = None,
+    detected_ecosystem: str | None = None,
+    has_intake_manifest: bool = False,
+    has_draft_audit: bool = False,
+    has_model_audit: bool = False,
 ) -> tuple[dict[str, Any], str | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Build a report for a terminal block that did not reach execution.
 
@@ -5020,12 +5098,10 @@ def _blocked_report(
     bundle records the block without pretending a complete plan existed (an
     expiry can leave only a plan, and submit-time rejection has neither).
     """
-    if type(schema_version) is not int or schema_version not in (1, 2):
-        # A report-shape error is a bundle error, not a programming ValueError:
-        # it must surface with the same typed reason as the rest of the
-        # blocked archive path.
+    if type(schema_version) is not int or schema_version not in (1, 2, 3):
         raise BundleError(
-            "INVALID_MANIFEST", "blocked report schema_version must be 1 or 2"
+            "INVALID_MANIFEST",
+            "blocked report schema_version must be 1, 2 or 3",
         )
     plan_doc: dict[str, Any] | None = dict(plan) if isinstance(plan, Mapping) else None
     plan_digest: str | None = None
@@ -5033,7 +5109,6 @@ def _blocked_report(
         try:
             plan_digest = contracts.plan_digest(plan_doc)
         except (KeyError, TypeError, ValueError, UnicodeError):
-            # A legacy/partial plan row cannot be bound to a manifest digest.
             plan_doc = None
             plan_digest = None
         else:
@@ -5082,6 +5157,12 @@ def _blocked_report(
         evidence_refs.append("plan.json")
     if review_doc is not None:
         evidence_refs.append("review.json")
+    if has_intake_manifest:
+        evidence_refs.append("intake/manifest.json")
+    if has_draft_audit:
+        evidence_refs.append("driver/draft_audit.json")
+    if has_model_audit:
+        evidence_refs.append("model/audit.json")
     report: dict[str, Any] = {
         "schema_version": schema_version,
         "job_id": str(job["job_id"]),
@@ -5109,8 +5190,20 @@ def _blocked_report(
         "cleanup_errors": [],
         "created_at": _utc_now(),
     }
-    if schema_version == contracts.SCHEMA_VERSION_V2:
+    if schema_version in (contracts.SCHEMA_VERSION_V2, contracts.SCHEMA_VERSION_V3):
         report["bundle_kind"] = "blocked"
+    if schema_version == contracts.SCHEMA_VERSION_V3:
+        report["build_provenance"] = None
+        report["dependency_provenance"] = None
+        report["intake"] = dict(intake_summary) if intake_summary is not None else None
+        report["oracle"] = None
+        report["build_diagnose"] = None
+        report["model_audit"] = (
+            dict(model_audit_summary) if model_audit_summary is not None else None
+        )
+        report["detected_ecosystem"] = (
+            detected_ecosystem if reason_code == "UNSUPPORTED_ECOSYSTEM" else None
+        )
     return report, plan_digest, plan_doc, review_doc
 
 
@@ -5125,38 +5218,50 @@ def archive_blocked(
     expected_plan_digest: str | None = None,
     run_root: Path | str | None = None,
     job_contract_version: int | None = None,
+    plan_summary: Mapping[str, Any] | None = None,
+    intake_manifest: Mapping[str, Any] | None = None,
+    driver_draft_audit: Mapping[str, Any] | None = None,
+    model_audit: Mapping[str, Any] | None = None,
+    detected_ecosystem: str | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Archive a terminal block without a lease or execution context.
 
-    This deliberately does not reuse ``_archive``: that helper requires the
-    job to be RUNNING/ARCHIVING and fences the write with a live lease. Submit,
-    review and analysis blocks have no such lease. The bundle still goes
-    through ``write_bundle(verify=verify_bundle)`` so hashes, paths, manifest
-    digest and report.md binding are enforced exactly like an execution
-    bundle.
+    Supports contract versions ``{1, 2, 3}``. For v3, enforces the §7.3.3/§8.1
+    ``child`` vs ``family`` BLOCKED bundle split:
+    - child BLOCKED bundles with a frozen ``llm_drafted`` first plan (or
+      pre-plan ``driver_prepare`` draft block) archive both
+      ``driver/draft_audit.json`` (with ``approved_by_review_digest=null``)
+      and ``model/audit.json``;
+    - family BLOCKED bundles (``job_kind == 'family'``) never carry
+      ``plan.json``, ``driver/draft_audit.json``, or ``model/audit.json``,
+      and conditionally archive ``intake/manifest.json`` when ``intake_records``
+      is present (and reason is not ``UNSUPPORTED_ECOSYSTEM``).
     """
     temporary: Path | None = None
     try:
         job_id = str(uuid.UUID(str(job["job_id"])))
-        # The job contract version, not the evidence manifest version, decides
-        # which reason-code table applies. A v1 job must not start producing
-        # v0.2-only terminal codes just because this shared archiver can also
-        # serve v2 jobs.
         version = (
             job.get("job_contract_version", 1)
             if job_contract_version is None
             else job_contract_version
         )
-        if type(version) is not int or version not in (1, 2):
+        if type(version) is not int or version not in (1, 2, 3):
             raise BundleError(
-                "INVALID_MANIFEST", "job_contract_version must be 1 or 2"
+                "INVALID_MANIFEST", "job_contract_version must be 1, 2 or 3"
             )
-        allowed = reason_allowed_v2 if version == 2 else reason_allowed
+        allowed = (
+            reason_allowed_v3
+            if version == contracts.SCHEMA_VERSION_V3
+            else reason_allowed_v2
+            if version == contracts.SCHEMA_VERSION_V2
+            else reason_allowed
+        )
         if not isinstance(reason_code, str) or not allowed(
             "BLOCKED", reason_code
         ):
             raise BundleError(
-                "INVALID_MANIFEST", f"reason_code {reason_code!r} is not a BLOCKED code"
+                "INVALID_MANIFEST",
+                f"reason_code {reason_code!r} is not a BLOCKED code",
             )
         evidence_root = _blocked_evidence_root(run_root)
         evidence_root.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -5178,14 +5283,127 @@ def archive_blocked(
         temporary = evidence_root / (
             f".{job_id}.blocked-{uuid.uuid4().hex}"
         )
+
+        # v3 child vs family BLOCKED split (§7.3.3 / §8.1).
+        is_v3 = version == contracts.SCHEMA_VERSION_V3
+        is_family_job = job.get("job_kind") == "family"
+        effective_plan = None if (is_v3 and is_family_job) else plan
+        effective_review = None if (is_v3 and is_family_job) else review
+        effective_expected_plan_digest = (
+            None if (is_v3 and is_family_job) else expected_plan_digest
+        )
+
+        intake_doc: dict[str, Any] | None = None
+        intake_digest: str | None = None
+        intake_summary: dict[str, Any] | None = None
+        if (
+            is_v3
+            and intake_manifest is not None
+            and reason_code != "UNSUPPORTED_ECOSYSTEM"
+        ):
+            norm_intake = contracts.validate_intake_manifest(intake_manifest)
+            intake_doc = dict(intake_manifest)
+            intake_digest = jsonutil.digest_json(intake_doc)
+            intake_summary = {
+                "cve_id": norm_intake["cve_id"],
+                "ecosystem": norm_intake["ecosystem"],
+                "intake_digest": intake_digest,
+                "artifact_source_kind": norm_intake["artifact_source"]["kind"],
+            }
+
+        # Pre-check whether plan is a valid frozen Plan v3 to decide child draft/model audit.
+        draft_doc: dict[str, Any] | None = None
+        model_audit_doc: dict[str, Any] | None = None
+        model_audit_summary: dict[str, Any] | None = None
+        if is_v3 and not is_family_job:
+            plan_is_valid = False
+            plan_is_llm_first = False
+            plan_is_derived = False
+            if isinstance(effective_plan, Mapping):
+                try:
+                    computed_pd = contracts.plan_digest(dict(effective_plan))
+                except (KeyError, TypeError, ValueError, UnicodeError):
+                    computed_pd = None
+                if computed_pd is not None and (
+                    effective_expected_plan_digest is None
+                    or effective_expected_plan_digest == computed_pd
+                ):
+                    plan_is_valid = True
+                    plan_is_derived = (
+                        effective_plan.get("parent_approval_digest") is not None
+                    )
+                    driver_spec = effective_plan.get("driver_spec")
+                    plan_is_llm_first = (
+                        isinstance(driver_spec, Mapping)
+                        and driver_spec.get("origin") == "llm_drafted"
+                        and not plan_is_derived
+                    )
+            if plan_is_valid and plan_is_llm_first:
+                raw_draft = (
+                    driver_draft_audit
+                    if driver_draft_audit is not None
+                    else (
+                        plan_summary.get("driver_draft_audit")
+                        if isinstance(plan_summary, Mapping)
+                        else None
+                    )
+                )
+                raw_model = (
+                    model_audit
+                    if model_audit is not None
+                    else (
+                        plan_summary.get("model_audit")
+                        if isinstance(plan_summary, Mapping)
+                        else None
+                    )
+                )
+                if not isinstance(raw_draft, Mapping) or not isinstance(
+                    raw_model, Mapping
+                ):
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        "child BLOCKED bundle with llm_drafted first plan requires "
+                        "driver_draft_audit and model_audit",
+                    )
+                draft_doc = dict(raw_draft)
+                draft_doc["approved_by_review_digest"] = None
+                model_audit_doc = dict(raw_model)
+                model_audit_summary = _v3_model_audit_report_summary(
+                    model_audit_doc
+                )
+            elif not plan_is_derived and (
+                driver_draft_audit is not None or model_audit is not None
+            ):
+                if not isinstance(
+                    driver_draft_audit, Mapping
+                ) or not isinstance(model_audit, Mapping):
+                    raise BundleError(
+                        "INVALID_MANIFEST",
+                        "pre-plan child BLOCKED bundle requires both "
+                        "driver_draft_audit and model_audit together",
+                    )
+                # Pre-plan driver_prepare llm_drafted block on a child.
+                draft_doc = dict(driver_draft_audit)
+                draft_doc["approved_by_review_digest"] = None
+                model_audit_doc = dict(model_audit)
+                model_audit_summary = _v3_model_audit_report_summary(
+                    model_audit_doc
+                )
+
         report, plan_digest, plan_doc, review_doc = _blocked_report(
             job,
             reason_code=reason_code,
             message=message,
-            plan=plan,
-            review=review,
-            expected_plan_digest=expected_plan_digest,
+            plan=effective_plan,
+            review=effective_review,
+            expected_plan_digest=effective_expected_plan_digest,
             schema_version=version,
+            intake_summary=intake_summary,
+            model_audit_summary=model_audit_summary,
+            detected_ecosystem=detected_ecosystem,
+            has_intake_manifest=intake_doc is not None,
+            has_draft_audit=draft_doc is not None,
+            has_model_audit=model_audit_doc is not None,
         )
         artifacts: dict[str, tuple[str, bytes]] = {}
         if plan_doc is not None:
@@ -5198,6 +5416,78 @@ def archive_blocked(
                 "review",
                 jsonutil.canonical_bytes(review_doc) + b"\n",
             )
+        if intake_doc is not None:
+            artifacts["intake/manifest.json"] = (
+                "intake_manifest",
+                jsonutil.canonical_bytes(intake_doc) + b"\n",
+            )
+        if draft_doc is not None:
+            artifacts["driver/draft_audit.json"] = (
+                "driver_draft_audit",
+                jsonutil.canonical_bytes(draft_doc) + b"\n",
+            )
+        if model_audit_doc is not None:
+            artifacts["model/audit.json"] = (
+                "model_audit",
+                jsonutil.canonical_bytes(model_audit_doc) + b"\n",
+            )
+
+        v3_manifest_kwargs: dict[str, Any] = {}
+        if is_v3:
+            if plan_doc is not None:
+                v3_manifest_kwargs = {
+                    "family_id": plan_doc.get("family_id"),
+                    "parent_job_id": plan_doc.get("parent_job_id"),
+                    "round_no": plan_doc.get("round_no"),
+                    "envelope_digest": plan_doc.get("envelope_digest"),
+                    "experiment_digest": plan_doc.get("experiment_digest"),
+                    "build_provenance_rules_version": plan_doc.get(
+                        "build_provenance_rules_version"
+                    ),
+                    "ecosystem": plan_doc.get("ecosystem"),
+                    "toolchain_profile": plan_doc.get("toolchain_profile"),
+                    "oracle_spec_digest": plan_doc.get("oracle_spec_digest"),
+                    "driver_digest": plan_doc.get("driver_digest"),
+                    "intake_digest": intake_digest,
+                }
+            else:
+                v3_ecosystem: str | None
+                if reason_code == "UNSUPPORTED_ECOSYSTEM":
+                    v3_ecosystem = None
+                elif intake_summary is not None:
+                    v3_ecosystem = intake_summary["ecosystem"]
+                else:
+                    v3_ecosystem = job.get("ecosystem")
+                v3_manifest_kwargs = {
+                    "family_id": (
+                        str(job["family_id"])
+                        if job.get("family_id") is not None
+                        else None
+                    ),
+                    "parent_job_id": (
+                        str(job["parent_job_id"])
+                        if job.get("parent_job_id") is not None
+                        else None
+                    ),
+                    "round_no": job.get("round_no"),
+                    "envelope_digest": None,
+                    "experiment_digest": None,
+                    "build_provenance_rules_version": None,
+                    "ecosystem": v3_ecosystem,
+                    "toolchain_profile": (
+                        None
+                        if reason_code == "UNSUPPORTED_ECOSYSTEM"
+                        else job.get("toolchain_profile")
+                    ),
+                    "oracle_spec_digest": None,
+                    "driver_digest": (
+                        draft_doc.get("driver_digest")
+                        if draft_doc is not None
+                        else None
+                    ),
+                    "intake_digest": intake_digest,
+                }
+
         info = write_bundle(
             temporary,
             job_id=job_id,
@@ -5211,6 +5501,7 @@ def archive_blocked(
             dir_mode=0o755,
             file_mode=0o444,
             schema_version=version,
+            **v3_manifest_kwargs,
         )
         temporary.rename(bundle)
         return info.manifest_digest, str(bundle.resolve()), None
@@ -5238,6 +5529,9 @@ def record_blocked(
     review: Mapping[str, Any] | None = None,
     generation: int | None = None,
     run_root: Path | str | None = None,
+    driver_draft_audit: Mapping[str, Any] | None = None,
+    model_audit: Mapping[str, Any] | None = None,
+    detected_ecosystem: str | None = None,
 ) -> bool:
     """Archive a blocked bundle and record it on the job.
 
@@ -5249,39 +5543,73 @@ def record_blocked(
     job = state.load_job(dsn, job_id)
     if job is None:
         return False
-    _require_supported_contract_version(job.get("job_contract_version", 1))
+    job_version = _require_supported_contract_version(
+        job.get("job_contract_version", 1)
+    )
     if job.get("state") != "BLOCKED":
         return False
     expected_generation = job["generation"] if generation is None else generation
     if job["generation"] != expected_generation:
         return False
     expected_plan_digest = None
+    plan_summary: Mapping[str, Any] | None = None
     if plan is None:
         plan_row = state.get_plan(dsn, job_id)
         if plan_row is not None:
             plan = plan_row["plan"]
             expected_plan_digest = plan_row["plan_digest"]
+            if isinstance(plan_row.get("summary"), Mapping):
+                plan_summary = plan_row["summary"]
+    else:
+        plan_row = state.get_plan(dsn, job_id)
+        if plan_row is not None and isinstance(plan_row.get("summary"), Mapping):
+            plan_summary = plan_row["summary"]
     if isinstance(plan, Mapping) and "schema_version" in plan:
-        _require_supported_contract_version(
+        plan_version = _require_supported_contract_version(
             plan["schema_version"], label="plan.schema_version"
         )
+        if plan_version != job_version:
+            raise state.UnsupportedContractVersion(
+                f"plan.schema_version ({plan_version}) does not match "
+                f"job_contract_version ({job_version})"
+            )
     if review is None:
         review_job_id = job_id
         family_id = job.get("family_id")
         if (
-            job.get("job_contract_version") == 2
+            state.is_family_contract(job_version)
             and job.get("job_kind") in ("campaign", "round")
             and family_id is not None
         ):
-            # D36/§8: human reviews live on the family row while the first plan
-            # lives on the first child. Look up the family's review so a
-            # rejected first child archives review.json and report.review bound
-            # by plan_digest; later rounds carry a different plan_digest, so
-            # _blocked_report ignores the first-round review automatically.
             review_job_id = (
                 UUID(family_id) if isinstance(family_id, str) else family_id
             )
         review = state.get_review(dsn, review_job_id)
+
+    intake_manifest: Mapping[str, Any] | None = None
+    resolved_detected_ecosystem = detected_ecosystem
+    if job_version == contracts.SCHEMA_VERSION_V3:
+        family_id = job.get("family_id")
+        if family_id is not None and reason_code != "UNSUPPORTED_ECOSYSTEM":
+            intake_record = state.get_intake_record(dsn, family_id)
+            if intake_record is not None and isinstance(
+                intake_record.get("manifest_json"), Mapping
+            ):
+                intake_manifest = intake_record["manifest_json"]
+        if (
+            reason_code == "UNSUPPORTED_ECOSYSTEM"
+            and resolved_detected_ecosystem is None
+        ):
+            audit_detail = state.latest_blocked_audit_detail(dsn, job_id)
+            if audit_detail is not None and isinstance(
+                audit_detail.get("detected_ecosystem"), str
+            ):
+                resolved_detected_ecosystem = audit_detail["detected_ecosystem"]
+            elif job.get("job_kind") == "family":
+                resolved_detected_ecosystem = (
+                    state.latest_family_blocked_detected_ecosystem(dsn, job_id)
+                )
+
     digest, path, error = archive_blocked(
         job,
         generation=expected_generation,
@@ -5291,7 +5619,12 @@ def record_blocked(
         review=review,
         expected_plan_digest=expected_plan_digest,
         run_root=run_root,
-        job_contract_version=job.get("job_contract_version", 1),
+        job_contract_version=job_version,
+        plan_summary=plan_summary,
+        intake_manifest=intake_manifest,
+        driver_draft_audit=driver_draft_audit,
+        model_audit=model_audit,
+        detected_ecosystem=resolved_detected_ecosystem,
     )
     recorded = state.record_blocked_evidence(
         dsn,
@@ -5303,8 +5636,6 @@ def record_blocked(
         reason_code=reason_code,
     )
     if not recorded:
-        # The row changed between the read and the terminal write. Do not
-        # leave a bundle that no task record references.
         _discard_blocked_bundle(path)
     return recorded
 
